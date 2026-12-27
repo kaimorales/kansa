@@ -1,0 +1,96 @@
+# Example configuration for verdict
+# Copy to:
+#   Windows: %APPDATA%\verdict\config.toml
+#   macOS:   ~/Library/Application Support/verdict/config.toml
+#   Linux:   ~/.config/verdict/config.toml
+
+[github]
+# GitHub users and/or organizations whose repositories you want reviewed.
+owners = ["your-username"]
+
+# Repos to always skip ("owner/repo").
+exclude_repos = []
+
+# Skip forked repositories by default.
+include_forks = false
+
+# Skip draft PRs by default.
+include_drafts = false
+
+# Skip PRs opened by bots.
+ignore_authors = ["dependabot[bot]", "renovate[bot]", "github-actions[bot]"]
+
+# Poll interval in seconds when running `verdict daemon`.
+poll_interval_secs = 60
+
+# Only review PRs updated within this window (prevents reviewing stale PRs).
+max_pr_age_hours = 72
+
+# Cap reviews per poll cycle to keep bursts gentle on rate limits.
+max_reviews_per_poll = 3
+
+# On a brand-new database, mark all currently-open PR head SHAs as seeded
+# so verdict only reviews NEW PRs and NEW pushes going forward.
+seed_existing_on_first_run = true
+
+# Skip massive generated diffs above this byte threshold (0 = unlimited).
+max_diff_bytes = 250000
+
+# Binary paths (override if not on PATH).
+gh_bin = "gh"
+git_bin = "git"
+
+[storage]
+# Directory for SQLite state, bare git mirrors, ephemeral worktrees, and logs.
+# Leave empty to use the platform default data directory.
+data_dir = ""
+
+[reviewer]
+# Backend: "agy" | "codex" | "claude" | "custom"
+backend = "agy"
+
+# Path to the CLI binary (e.g. "agy" or full path on Windows).
+bin = "agy"
+
+# Primary model (fast, high-headroom model for every PR push).
+model = "gemini-helium"
+
+# Optional effort/thinking level ("low", "medium", "high", "xhigh").
+effort = "xhigh"
+
+# Hard timeout per review run in seconds.
+timeout_secs = 300
+
+# Drop findings below this confidence score (0.0 - 1.0).
+min_confidence = 0.75
+
+# Cap inline comments per review to avoid wall-of-text spam.
+max_comments = 10
+
+# Maximum failed attempts per (repo, pr, head_sha) before skipping.
+max_failures_per_sha = 2
+
+# Post a brief summary comment even when no findings meet min_confidence.
+post_when_clean = false
+
+# Never post to GitHub; print reviews locally instead.
+dry_run = false
+
+# Optional extra repo-agnostic instructions appended to the review prompt.
+extra_instructions = ""
+
+# Optional custom backend command template (used only when backend = "custom").
+# Available placeholders: {prompt_file}, {schema_file}, {worktree}
+custom_command = []
+
+[escalation]
+# Optional second-pass reviewer triggered only for critical/high findings
+# or sensitive file paths (e.g. escalate from Gemini Helium to Gemini Neon or Codex Astra).
+enabled = false
+backend = "agy"
+bin = "agy"
+model = "gemini-4-neon"
+effort = "high"
+timeout_secs = 360
+trigger_severities = ["critical", "high"]
+trigger_paths = ["**/auth/**", "**/security/**", "**/migrations/**", "**/*.sql"]
