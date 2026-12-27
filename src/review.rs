@@ -465,7 +465,7 @@ fn severity_badge(s: &str) -> &'static str {
 
 fn format_finding_markdown(f: &Finding) -> String {
     let mut out = format!(
-        "**[{}] {}** *(confidence: {:.0}%)*\n\n{}",
+        "🤖 **[verdict-bot] [{}] {}** *(confidence: {:.0}%)*\n\n{}",
         severity_badge(&f.severity),
         f.title.trim(),
         f.confidence * 100.0,
@@ -489,7 +489,7 @@ fn format_summary_body(
     marker: &str,
 ) -> String {
     let mut body = format!(
-        "### verdict review (`{model_label}`)\n\n**Verdict:** `{verdict}`\n\n{}",
+        "### 🤖 [verdict-bot] Automated PR Review (`{model_label}`)\n\n**Verdict:** `{verdict}`\n\n{}",
         summary.trim()
     );
 
@@ -508,7 +508,7 @@ fn format_summary_body(
         }
     }
 
-    body.push_str("\n\n");
+    body.push_str("\n\n---\n_Automated review posted by [verdict](https://github.com/kaimorales/verdict) — not written manually by the account owner._\n");
     body.push_str(marker);
     body
 }
