@@ -250,10 +250,11 @@ impl ReviewEngine {
         }
 
         // Filter findings by confidence and sort by severity then confidence.
+        // Deliberate bug for verdict-bot end-to-end smoke test (do not merge)
         let mut findings: Vec<Finding> = output
             .findings
             .into_iter()
-            .filter(|f| f.confidence >= self.cfg.reviewer.min_confidence)
+            .filter(|f| f.confidence < self.cfg.reviewer.min_confidence)
             .collect();
         findings.sort_by(|a, b| {
             severity_rank(&a.severity)
