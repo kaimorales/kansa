@@ -46,12 +46,13 @@ impl ReviewEngine {
                 }
             }
         }
+        self.db.mark_initialized()?;
         info!(seeded, "seeded currently-open PR head SHAs");
         Ok(seeded)
     }
 
     pub fn poll_once(&self) -> Result<usize> {
-        if self.cfg.github.seed_existing_on_first_run && self.db.is_empty()? {
+        if self.cfg.github.seed_existing_on_first_run && !self.db.is_initialized()? {
             info!("fresh database detected with seed_existing_on_first_run=true; seeding existing open PRs");
             self.seed_open_prs()?;
             return Ok(0);

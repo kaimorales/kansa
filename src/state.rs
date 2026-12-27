@@ -69,16 +69,41 @@ impl StateDb {
                  updated_at TEXT NOT NULL,
                  PRIMARY KEY (repo, pr_number, head_sha)
              );
+             CREATE TABLE IF NOT EXISTS meta (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );
              CREATE INDEX IF NOT EXISTS idx_reviews_updated ON reviews(updated_at DESC);",
         )?;
         Ok(Self { conn })
     }
 
-    pub fn is_empty(&self) -> Result<bool> {
+    pub fn is_initialized(&self) -> Result<bool> {
+        let has_flag: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'initialized'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if has_flag.is_some() {
+            return Ok(true);
+        }
         let count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM reviews", [], |row| row.get(0))?;
-        Ok(count == 0)
+        Ok(count > 0)
+    }
+
+    pub fn mark_initialized(&self) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('initialized', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![now],
+        )?;
+        Ok(())
     }
 
     pub fn get(&self, repo: &str, pr_number: u64, head_sha: &str) -> Result<Option<ReviewRecord>> {
@@ -270,7 +295,9 @@ mod tests {
     #[test]
     fn circuit_breaker_and_seeding_work() {
         let db = StateDb::open_in_memory().unwrap();
-        assert!(db.is_empty().unwrap());
+        assert!(!db.is_initialized().unwrap());
+        db.mark_initialized().unwrap();
+        assert!(db.is_initialized().unwrap());
         assert!(!db.should_skip("a/b", 1, "sha1", 2).unwrap());
 
         assert_eq!(db.record_failure("a/b", 1, "sha1", "timeout").unwrap(), 1);

@@ -57,9 +57,9 @@ verdict daemon
 Register a per-user Task Scheduler job that launches `verdict.exe daemon` at logon (no WSL or admin required):
 
 ```powershell
-$action = New-ScheduledTaskAction -Execute "C:\Users\$env:USERNAME\verdict\verdict.exe" -Argument "daemon"
-$trigger = New-ScheduledTaskTrigger -AtLogOn
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
+$action = New-ScheduledTaskAction -Execute "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"C:\Users\$env:USERNAME\verdict\run-daemon.ps1`""
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
 Register-ScheduledTask -TaskName "VerdictPRReviewer" -Action $action -Trigger $trigger -Settings $settings -Force
 Start-ScheduledTask -TaskName "VerdictPRReviewer"
 ```

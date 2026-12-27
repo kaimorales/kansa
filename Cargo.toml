@@ -1,6 +1,6 @@
 [package]
 name = "verdict"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Self-hosted, local-checkout AI PR reviewer powered by your own CLI subscriptions (agy, codex, claude)"
 license = "MIT"
