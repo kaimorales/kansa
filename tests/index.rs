@@ -332,3 +332,45 @@ fn a_receiver_method_is_not_paired_with_a_namesake_in_another_package() {
     let plan = explain(dir, store.path(), "");
     assert!(!plan.contains("Cross-file contracts"), "{plan}");
 }
+
+#[test]
+fn excerpt_budget_preserves_complete_pairs_and_unicode_boundaries() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    let store = tempfile::tempdir().unwrap();
+    git(dir, &["init", "-b", "main"]);
+    let producers = |token: &str| {
+        (0..10)
+            .map(|n| format!("def label{n}():\n    return '{token}'\n"))
+            .collect::<String>()
+    };
+    let usage = (0..10)
+        .map(|n| format!("def report{n}():\n    return label{n}()\n"))
+        .collect::<String>();
+    fs::write(
+        dir.join("localized_descriptions_for_print_and_digital_catalogue_labels.py"),
+        producers("previous"),
+    )
+    .unwrap();
+    fs::write(dir.join("report.py"), usage).unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "Start"]);
+    git(dir, &["switch", "-c", "feature"]);
+    for (token, expected) in [("current".to_owned(), 3), ("🟢".repeat(250), 2)] {
+        fs::write(
+            dir.join("localized_descriptions_for_print_and_digital_catalogue_labels.py"),
+            producers(&token),
+        )
+        .unwrap();
+        git(dir, &["commit", "-am", "Update labels"]);
+        let plan = explain(dir, store.path(), "");
+        let (_, pairs) = plan
+            .split_once("A changed contract alone is not a bug.")
+            .unwrap();
+        assert!(pairs.len() <= 1800);
+        assert_eq!(pairs.matches("definition edited").count(), expected);
+        assert_eq!(pairs.matches("report.py:").count(), expected);
+        assert_eq!(pairs.matches("labels.py:").count(), expected);
+        assert_eq!(pairs.contains('…'), token.len() > 120);
+    }
+}
