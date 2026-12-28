@@ -2,7 +2,7 @@
 
 A tiny, stdlib-only Python benchmark harness for calibrating real-model PR reviews run through `verdict check --base main --json`.
 
-It creates 18 small invented Python repositories (<120 lines of code each) at runtime in temporary directories using `git init` (no `git worktree`, no git hooks, explicit local fixture author, no network). Every repository has a multi-commit `main` history and a `candidate` branch checked out at `HEAD`.
+It creates 20 small invented Python repositories (<120 lines of code each) at runtime in temporary directories using `git init` (no `git worktree`, no git hooks, explicit local fixture author, no network). Every repository has a multi-commit `main` history and a `candidate` branch checked out at `HEAD`.
 
 ## Cases
 
@@ -20,10 +20,11 @@ It creates 18 small invented Python repositories (<120 lines of code each) at ru
 | `print_quote_bindings`, `clean_print_quote` | paired | `caller_iteration` | Checks whether the unchanged pricing function still charges for binding when the caller passes a generator. |
 | `register_price_refresh`, `clean_register_price_refresh` | paired | `reference_lifetime` | A register binds a price lookup for a whole shift. The same patch behaves differently when publication replaces the dictionary or updates it in place. |
 | `photo_revision`, `clean_photo_revision` | paired | `async_snapshot` | A slow preview finishes after a newer crop. The same ID comparison is safe only if the editor issues a new ID for each crop. |
+| `gallery_preview`, `clean_gallery_preview` | paired | `resource_ownership` | Three transforms close their tiles. A fourth passes one directly to the display. Only a display that assumes ownership can safely accept that change. |
 
 The paired score requires exactly one active finding matching the regression and zero active findings on its clean control. A timeout or error on either side counts as a failed pair. Selecting just one side leaves that pair out of the denominator. The JSON summary exposes `pairs_passed` and `pairs_total`. During model runs, each temporary checkout has the neutral name `project` so the path cannot give away which side is clean.
 
-Each development pair shares inputs and assertions. The serial and preview pairs vary the patch. The workshop, print quote, register and photo pairs use identical patches within each pair. Only an untouched file differs, so the reviewer needs to inspect the consumer in `booking.py` or the provider in `pricing.py`, `catalog.py` or `editor.py` to tell the cases apart.
+Each development pair shares inputs and assertions. The serial and preview pairs vary the patch. The workshop, print quote, register, photo and gallery pairs use identical patches within each pair. Only an untouched file differs, so the reviewer needs to inspect the consumer in `booking.py` or the provider in `pricing.py`, `catalog.py`, `editor.py` or `surfaces.py` to tell the cases apart.
 
 None of the cases contain security issues or vulnerabilities; all are pure business-logic scenarios. Answer keys and author-written verification assertions live strictly in `lab/cases.py` and are never written into the generated temporary repositories.
 

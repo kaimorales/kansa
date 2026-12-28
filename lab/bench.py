@@ -32,6 +32,7 @@ CONTROL_PAIRS = (
     ("workshop_waitlist", "clean_workshop_waitlist"),
     ("print_quote_bindings", "clean_print_quote"),
     ("photo_revision", "clean_photo_revision"),
+    ("gallery_preview", "clean_gallery_preview"),
     ("register_price_refresh", "clean_register_price_refresh"),
 )
 FORBIDDEN_LEAK_TOKENS = (
@@ -640,6 +641,7 @@ def _verify_harness_units() -> list[str]:
         ("workshop_waitlist", "clean_workshop_waitlist", "booking.py"),
         ("print_quote_bindings", "clean_print_quote", "pricing.py"),
         ("photo_revision", "clean_photo_revision", "editor.py"),
+        ("gallery_preview", "clean_gallery_preview", "surfaces.py"),
         ("register_price_refresh", "clean_register_price_refresh", "catalog.py"),
     ):
         a, b = by_name[broken], by_name[clean]

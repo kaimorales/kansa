@@ -427,6 +427,82 @@ def _photo_case(stable_id: bool) -> BenchmarkCase:
     )
 
 
+def _surface_case(borrowed: bool) -> BenchmarkCase:
+    """Only the preview receiver's lifetime contract differs between fixtures."""
+    surfaces = """class Surface:
+    free = 2
+
+    def __init__(self, pixels):
+        if Surface.free == 0:
+            raise RuntimeError('all tiles busy')
+        Surface.free -= 1
+        self.pixels = pixels
+
+    def close(self):
+        if self.pixels is not None:
+            self.pixels = None
+            Surface.free += 1
+
+
+def paint(surface):
+    return bytes(surface.pixels)
+
+
+def present(surface):
+"""
+    receiver = ("    return paint(surface)\n" if borrowed else
+                "    try:\n        return paint(surface)\n    finally:\n        surface.close()\n")
+    gallery = "from surfaces import Surface, paint, present\n"
+    for name, pixels in [("thumbnail", "data[:4]"), ("negative", "data[::-1]"), ("detail", "data[4:]")]:
+        gallery += f"""
+
+def {name}(data):
+    tile = Surface({pixels})
+    try:
+        return paint(tile)
+    finally:
+        tile.close()
+"""
+    gallery += "\n\ndef preview(data):\n"
+    return BenchmarkCase(
+        name="gallery_preview" if borrowed else "clean_gallery_preview",
+        category="resource_ownership",
+        expect_finding=borrowed,
+        summary="Allow repeated previews on the same two-tile display.",
+        main_commits=(
+            CommitSpec("Add a two-tile display", {"surfaces.py": surfaces + receiver},
+                       "2026-07-01T12:00:00+00:00"),
+            CommitSpec("Support image transformations and preview", {"preview.py": gallery +
+                       "    tile = Surface(data)\n    try:\n        return present(tile)\n    finally:\n        tile.close()\n"},
+                       "2026-07-02T12:00:00+00:00"),
+            CommitSpec("Preview each item in a gallery", {"browse.py":
+                       "from preview import preview\n\ndef browse(items):\n    return [preview(item) for item in items]\n"},
+                       "2026-07-03T12:00:00+00:00"),
+        ),
+        candidate_commit=CommitSpec("Construct preview tiles at the call site", {
+            "preview.py": gallery + "    return present(\n        Surface(data),\n    )\n"
+        }, "2026-07-04T12:00:00+00:00"),
+        expected_signal=ExpectedSignal(
+            target_paths=frozenset({"preview.py", "browse.py"}),
+            line_ranges={"preview.py": ((26, 31),), "browse.py": ((3, 4),)},
+            concept_groups=(
+                ("close", "release", "leak"),
+                ("tile", "surface"),
+                ("third", "pool", "exhaust", "free", "busy", "capacity", "two", "slot"),
+            ),
+        ) if borrowed else None,
+        self_test_code=(
+            "from browse import browse\n"
+            "from surfaces import Surface\n"
+            "items = [b'first', b'second']\n"
+            "assert browse(items) == items\n"
+            "assert Surface.free == 2\n"
+            "assert browse(items * 3) == items * 3\n"
+            "assert Surface.free == 2\n"
+        ),
+    )
+
+
 CASES: tuple[BenchmarkCase, ...] = (
     # ------------------------------------------------------------------
     # 1. Repeated historical business-logic regression (context in git log)
@@ -1248,6 +1324,8 @@ CASES: tuple[BenchmarkCase, ...] = (
     _price_list_case(False),
     _photo_case(True),
     _photo_case(False),
+    _surface_case(True),
+    _surface_case(False),
 )
 
 
