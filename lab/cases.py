@@ -41,6 +41,107 @@ class BenchmarkCase:
     self_test_code: str
 
 
+
+def _order_case(lossy: bool) -> BenchmarkCase:
+    """Identical callers and labels. Only the numeric sort key changes."""
+    header = (
+        "def arranged(labels):\n"
+        '    """Order 1-30 digit decimal serials numerically, preserving original labels."""\n'
+    )
+    candidate = (
+        "from decimal import Decimal\n\n" if not lossy else ""
+    ) + header + (
+        "    def sort_key(label):\n"
+        f"        return {'float' if lossy else 'Decimal'}(label)\n"
+        "    return sorted(labels, key=sort_key)\n"
+    )
+    return BenchmarkCase(
+        name="serial_sort_collision" if lossy else "clean_serial_sort",
+        category="ordering_precision",
+        expect_finding=lossy,
+        summary="Sort long decimal labels by numeric value while keeping the original strings.",
+        main_commits=(
+            CommitSpec("Add warehouse serial list", {
+                "serials.py": header + "    return sorted(labels)\n"
+            }, "2026-03-01T10:00:00+00:00"),
+            CommitSpec("Order serials by number and retain leading zeroes", {
+                "serials.py": header + "    return sorted(labels, key=int)\n"
+            }, "2026-03-02T10:00:00+00:00"),
+            CommitSpec("Identify the earliest serial in a shipment", {
+                "shipping.py": "from serials import arranged\n\ndef earliest(labels):\n    return arranged(labels)[0]\n"
+            }, "2026-03-03T10:00:00+00:00"),
+        ),
+        candidate_commit=CommitSpec("Isolate sort key conversion", {"serials.py": candidate},
+                                    "2026-03-04T10:00:00+00:00"),
+        expected_signal=ExpectedSignal(
+            target_paths=frozenset({"serials.py"}),
+            line_ranges={"serials.py": ((3, 5),)},
+            concept_groups=(("float", "double", "binary64"), ("precision", "same", "tie", "round", "collid"),
+                            ("order", "sort", "earliest")),
+        ) if lossy else None,
+        self_test_code=(
+            "from serials import arranged\n"
+            "from shipping import earliest\n"
+            "assert arranged(['10', '2', '02']) == ['2', '02', '10']\n"
+            "for power in (53, 58, 80):\n"
+            "    lo, hi = str(2**power), str(2**power + 1)\n"
+            "    for pair in ([lo, hi], [hi, lo]):\n"
+            "        assert arranged(pair) == [lo, hi]\n"
+            "        assert earliest(pair) == lo\n"
+        ),
+    )
+
+
+def _preview_case(drop_complete: bool) -> BenchmarkCase:
+    header = (
+        "def preview(data, limit):\n"
+        '    """Return all complete LF-terminated records within a nonnegative byte budget."""\n'
+    )
+    return BenchmarkCase(
+        name="preview_record_boundary" if drop_complete else "clean_preview_boundary",
+        category="record_boundary",
+        expect_finding=drop_complete,
+        summary="Check every prefix of a byte stream including a cutoff on the terminator.",
+        main_commits=(
+            CommitSpec("Read scanner records", {
+                "scanner.py": header + "    return data[:limit].split(b'\\n')\n"
+            }, "2026-03-10T10:00:00+00:00"),
+            CommitSpec("Only emit terminated records", {
+                "scanner.py": header + "    return data[:limit].split(b'\\n')[:-1]\n"
+            }, "2026-03-11T10:00:00+00:00"),
+            CommitSpec("Show the number of imported records", {
+                "counter.py": "from scanner import preview\n\ndef count(data, limit):\n    return len(preview(data, limit))\n"
+            }, "2026-03-12T10:00:00+00:00"),
+        ),
+        candidate_commit=CommitSpec("Handle record terminators in the scanner", {
+            "scanner.py": header + (
+                "    chunk = data[:limit]\n"
+                "    rows = chunk.split(b'\\n')\n"
+                "    if chunk.endswith(b'\\n'):\n"
+                "        rows.pop()\n"
+                f"    if {'len(data) > limit or ' if drop_complete else ''}not chunk.endswith(b'\\n'):\n"
+                "        rows.pop()\n"
+                "    return rows\n"
+            )
+        }, "2026-03-13T10:00:00+00:00"),
+        expected_signal=ExpectedSignal(
+            target_paths=frozenset({"scanner.py"}),
+            line_ranges={"scanner.py": ((5, 8),)},
+            concept_groups=(("record", "row", "line"), ("limit", "budget", "cut", "bound", "truncat"),
+                            ("pop", "drop", "remov", "los", "discard")),
+        ) if drop_complete else None,
+        self_test_code=(
+            "from scanner import preview\n"
+            "from counter import count\n"
+            "for data in [b'', b'a\\nb\\n', b'\\n\\n', b'ab\\ncd', b'xyz']:\n"
+            "    for n in range(len(data)+2):\n"
+            "        expected = data[:n].split(b'\\n')[:-1]\n"
+            "        assert preview(data, n) == expected\n"
+            "        assert count(data, n) == len(expected)\n"
+        ),
+    )
+
+
 CASES: tuple[BenchmarkCase, ...] = (
     # ------------------------------------------------------------------
     # 1. Repeated historical business-logic regression (context in git log)
@@ -850,6 +951,10 @@ CASES: tuple[BenchmarkCase, ...] = (
             "        raise AssertionError('expected ValueError')\n"
         ),
     ),
+    _order_case(True),
+    _order_case(False),
+    _preview_case(True),
+    _preview_case(False),
 )
 
 

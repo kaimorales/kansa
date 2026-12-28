@@ -2,7 +2,7 @@
 
 A tiny, stdlib-only Python benchmark harness for calibrating real-model PR reviews run through `verdict check --base main --json`.
 
-It creates 6 small invented Python repositories (<120 lines of code each) at runtime in temporary directories using `git init` (no `git worktree`, no git hooks, explicit local fixture author, no network). Every repository has a multi-commit `main` history and a `candidate` branch checked out at `HEAD`.
+It creates 10 small invented Python repositories (<120 lines of code each) at runtime in temporary directories using `git init` (no `git worktree`, no git hooks, explicit local fixture author, no network). Every repository has a multi-commit `main` history and a `candidate` branch checked out at `HEAD`.
 
 ## Cases
 
@@ -14,6 +14,10 @@ It creates 6 small invented Python repositories (<120 lines of code each) at run
 | `checkpoint_replay_regression` | regression | `historical_regression_ordering` | Coalesces cursor persistence into `finally` using `pending[-1].seq`, skipping failed/unprocessed events on replay despite an earlier fix on `main`. |
 | `clean_ledger_extract` | clean control | `clean_lookalike` | Extracts a percentage-fee helper in a module with prior rounding-fix history while preserving identical math and validation. |
 | `clean_contract_migration` | clean control | `clean_lookalike` | Migrates `latency_summary` from a tuple to a `LatencyStats` dataclass and updates every caller (`alerts.py`, `reporter.py`). |
+| `serial_sort_collision`, `clean_serial_sort` | paired | `ordering_precision` | Sorts neighboring long decimal labels in both input orders and checks which one the caller selects. |
+| `preview_record_boundary`, `clean_preview_boundary` | paired | `record_boundary` | Checks every byte cutoff, including the newline, empty records, and incomplete final records. |
+
+The last four cases are development controls. Each pair uses identical input, callers and assertions. The candidate differs in how it converts a value or handles a boundary. The checks run against invented code only.
 
 None of the cases contain security issues or vulnerabilities; all are pure business-logic scenarios. Answer keys and author-written verification assertions live strictly in `lab/cases.py` and are never written into the generated temporary repositories.
 
@@ -88,7 +92,7 @@ Useful flags:
 
 ## Local MLX run
 
-The [recorded run](gemma-12b.json) used the six synthetic cases with local 4-bit Gemma 4 12B instruction weights on Apple silicon. The model saw the prompt, schema, diff and all Python source files in each tiny checkout. It had no access to the scoring rules. Four regression findings matched the strict rules and both clean cases produced zero active findings. This run cannot tell us how a different backend would perform, how much history alone helped, or how Verdict compares with a commercial reviewer.
+The [recorded run](gemma-12b.json) used the original six synthetic cases with local 4-bit Gemma 4 12B instruction weights on Apple silicon. The model saw the prompt, schema, diff and all Python source files in each tiny checkout. It had no access to the scoring rules. Four regression findings matched the strict rules and both clean cases produced zero active findings. This run cannot tell us how a different backend would perform, how much history alone helped, or how Verdict compares with a commercial reviewer.
 
 To repeat the experiment with your own local MLX weights, install MLX LM in a Python environment on Apple silicon. Put the following in a separate configuration file, replacing all three absolute paths. Use this small-repository adapter only with the lab. The ordinary CLI backends can navigate a full checkout.
 
