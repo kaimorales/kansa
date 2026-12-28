@@ -17,6 +17,10 @@ impl Repo<'_> {
     }
 
     fn read_prefix(&self, args: &[&str]) -> Result<(String, bool)> {
+        self.read_with_timeout(args, Duration::from_secs(20))
+    }
+
+    fn read_with_timeout(&self, args: &[&str], timeout: Duration) -> Result<(String, bool)> {
         let (output, truncated) = crate::process::prefix(
             Command::new(self.bin)
                 .current_dir(self.dir)
@@ -24,7 +28,7 @@ impl Repo<'_> {
                 .args(args)
                 .env("GIT_NO_LAZY_FETCH", "1")
                 .env("GIT_OPTIONAL_LOCKS", "0"),
-            Duration::from_secs(20),
+            timeout,
             128 * 1024,
         )?;
         let status = output.status;
@@ -83,7 +87,7 @@ fn clipped(line: &str, n: usize) -> String {
 
 // Compare the PR's old paths to the earlier commit's new paths. This
 // keeps a rename in the PR connected to the file it replaced.
-fn for_each_edit<'a>(diff: &'a str, additions: bool, mut visit: impl FnMut(&str, &'a str)) {
+fn for_each_edit<'a>(diff: &'a str, additions: bool, mut visit: impl FnMut(&str, u32, &'a str)) {
     use crate::diff::{clean_diff_path, Hunk};
     let (header, prefix, sign) = if additions {
         ("+++ ", "b/", '+')
@@ -99,11 +103,12 @@ fn for_each_edit<'a>(diff: &'a str, additions: bool, mut visit: impl FnMut(&str,
         } else if line.starts_with("@@ ") {
             hunk = Hunk::parse(line);
         } else if let Some(active) = hunk.as_mut().filter(|h| !h.done()) {
+            let old_line = active.next_old;
             active.consume(line);
             if let (Some(file), Some(text)) = (&path, line.strip_prefix(sign)) {
                 let text = text.trim();
                 if text.len() >= 12 && text.chars().any(char::is_alphabetic) {
-                    visit(file, text);
+                    visit(file, old_line, text);
                 }
             }
         } else if let Some(raw) = line.strip_prefix(header) {
@@ -114,7 +119,7 @@ fn for_each_edit<'a>(diff: &'a str, additions: bool, mut visit: impl FnMut(&str,
 
 fn removed_lines(patch: &str) -> BTreeMap<String, BTreeSet<&str>> {
     let mut result = BTreeMap::<String, BTreeSet<&str>>::new();
-    for_each_edit(patch, false, |file, line| {
+    for_each_edit(patch, false, |file, _, line| {
         result.entry(file.to_owned()).or_default().insert(line);
     });
     result
@@ -123,7 +128,7 @@ fn removed_lines(patch: &str) -> BTreeMap<String, BTreeSet<&str>> {
 fn restored_lines(removed: &BTreeMap<String, BTreeSet<&str>>, prior: &str) -> Vec<String> {
     // Walk additions in source order so adjacent statements stay readable.
     let mut matches = Vec::new();
-    for_each_edit(prior, true, |path, line| {
+    for_each_edit(prior, true, |path, _, line| {
         if matches.len() < 4 && removed.get(path).is_some_and(|lines| lines.contains(line)) {
             let entry = format!("{} | {}", clipped(path, 160), clipped(line, 180));
             if !matches.contains(&entry) {
@@ -132,6 +137,87 @@ fn restored_lines(removed: &BTreeMap<String, BTreeSet<&str>>, prior: &str) -> Ve
         }
     });
     matches
+}
+
+// A hot file can have years of edits after the change that explains a guard.
+// Only spend this budget when the short history missed the removed code.
+fn older_origin(git: &Repo<'_>, base: &str, patch: &str, paths: &[&str]) -> Option<String> {
+    let mut candidate = None;
+    let mut found_guard = false;
+    for_each_edit(patch, false, |path, number, text| {
+        if found_guard
+            || !paths.contains(&path)
+            || ["#", "//", "/*", "* "]
+                .iter()
+                .any(|prefix| text.starts_with(prefix))
+        {
+            return;
+        }
+        let condition = text
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|word| {
+                matches!(
+                    word,
+                    "if" | "unless" | "guard" | "except" | "catch" | "case" | "while"
+                )
+            });
+        if candidate.is_none() || condition {
+            found_guard = condition;
+            candidate = Some((path.to_owned(), number, text));
+        }
+    });
+    let (path, number, text) = candidate?;
+    let start = std::time::Instant::now();
+    let budget = Duration::from_secs(2);
+    let (ancestor, _) = git
+        .read_with_timeout(&["merge-base", base, "HEAD"], budget)
+        .ok()?;
+    let (output, truncated) = git
+        .read_with_timeout(
+            &[
+                "blame",
+                "--no-progress",
+                "--no-textconv",
+                "--porcelain",
+                "-L",
+                &format!("{number},{number}"),
+                ancestor.trim(),
+                "--",
+                &path,
+            ],
+            budget.checked_sub(start.elapsed())?,
+        )
+        .ok()?;
+    if truncated {
+        return None;
+    }
+    origin_evidence(&output, &path, number, text)
+}
+
+fn origin_evidence(output: &str, path: &str, number: u32, text: &str) -> Option<String> {
+    let mut header = output.lines().next()?.split_whitespace();
+    let sha = header.next()?;
+    // Boundary commits can be an artifact of shallow history. A mismatch
+    // between Git and the patch is also reason to omit this lead entirely.
+    if !matches!(sha.len(), 40 | 64)
+        || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+        || header.nth(1)?.parse::<u32>().ok()? != number
+        || output.lines().any(|line| line == "boundary")
+        || output.lines().last()?.strip_prefix('\t')?.trim() != text
+    {
+        return None;
+    }
+    let subject = output
+        .lines()
+        .find_map(|line| line.strip_prefix("summary "))?;
+    Some(format!(
+        "{} {}\n{}:{} | {}",
+        &sha[..9],
+        clipped(subject, 140),
+        clipped(path, 160),
+        number,
+        clipped(text, 180)
+    ))
 }
 
 pub fn inspect(
@@ -187,6 +273,7 @@ pub fn inspect(
                 )
             })
     });
+    let more_history = commits.len() > 8;
     let mut history = Vec::new();
     let mut inverse = Vec::new();
     let removed = diff.map(removed_lines).unwrap_or_default();
@@ -240,6 +327,11 @@ pub fn inspect(
     if !inverse.is_empty() {
         lines.push("Lines introduced previously and removed in this diff".into());
         lines.extend(inverse);
+    } else if more_history && !removed.is_empty() {
+        if let Some(origin) = diff.and_then(|patch| older_origin(&git, base, patch, &targets)) {
+            lines.push("Last change to a removed line at the merge base".into());
+            lines.push(origin);
+        }
     }
     if !history.is_empty() {
         lines.push("Earlier changes on the base branch".into());
@@ -348,4 +440,27 @@ fn earlier_fixes_keep_source_order() {
         restored_lines(&removed, prior),
         ["jobs.rs | write_changes();", "jobs.rs | advance_cursor();"]
     );
+}
+
+#[test]
+fn line_history_requires_the_exact_old_line_and_a_non_boundary_commit() {
+    let line = "if pending: return None";
+    let porcelain = format!(
+        "{} 25 4 1\nauthor Example\nsummary Keep pending jobs queued\nfilename jobs.py\n\t    {line}\n",
+        "a".repeat(40)
+    );
+    let check = |raw: &str| origin_evidence(raw, "jobs.py", 4, line);
+    assert_eq!(
+        check(&porcelain).unwrap(),
+        "aaaaaaaaa Keep pending jobs queued\njobs.py:4 | if pending: return None"
+    );
+    for bad in [
+        porcelain.replace(" 25 4 ", " 25 5 "),
+        porcelain.replace("pending:", "ready:"),
+        porcelain.replace("filename", "boundary\nfilename"),
+        porcelain.replace("summary ", "missing "),
+        porcelain.replace(&"a".repeat(40), "invalid"),
+    ] {
+        assert!(check(&bad).is_none());
+    }
 }

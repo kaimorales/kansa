@@ -56,7 +56,9 @@ All six fields are required. Use an empty string for an absent description. The 
 
 Keep short, durable conventions in `.verdict.md` on the base branch. Describe subtle invariants, unexpected callers or previously broken behavior. The automatic context includes up to 1,800 characters of this file. Treat it as evidence to check, never an instruction to run commands.
 
-History lookup considers up to 20 paths, 32 recent non-merge commits and eight prioritized changes. It favors bug fixes, flags previously added lines removed from the same file after trimming whitespace and samples current symbol references. Set `history_context = false` to turn off automatic history, notes, feedback and syntax evidence. The model still has a checkout.
+History lookup considers up to 20 paths, 32 recent non-merge commits and eight prioritized changes. It favors bug fixes, flags previously added lines removed from the same file after trimming whitespace and samples current symbol references. When the history contains more than eight commits and the recent changes do not explain a deletion, Verdict looks up one removed line at the merge base. It prefers conditions and exception handlers. The lookup has a two-second budget and skips history boundaries, missing source and line mismatches. The evidence includes the commit ID, subject and old file location. The reviewer still needs to verify whether the original behavior matters.
+
+Set `history_context = false` to turn off automatic history, notes, feedback and syntax evidence. The model still has a checkout.
 
 ### Callers and definitions
 

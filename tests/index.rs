@@ -682,3 +682,51 @@ fn earlier_source_limits_large_functions_and_skips_tests() {
     assert_eq!(old.matches("302 |     return n * 2").count(), 3, "{old}");
     assert!(!old.contains("0.test.js") && !old.contains("d.py") && old.len() <= 1800);
 }
+
+#[test]
+fn branch_removing_an_old_guard_recovers_its_origin_at_the_merge_base() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    let store = tempfile::tempdir().unwrap();
+    setup(dir);
+    let guard = "    if total is None: return 0";
+    let guarded = format!("def amount(total):\n{guard}\n    return total * 2\n");
+    fs::write(dir.join("rates.py"), &guarded).unwrap();
+    git(
+        dir,
+        &[
+            "commit",
+            "-am",
+            "Prevent pending invoices failing before settlement",
+        ],
+    );
+    // Age the fix beyond both the eight displayed commits and the 32 scanned.
+    for n in 0..33 {
+        fs::write(dir.join("rates.py"), format!("{guarded}# revision {n}\n")).unwrap();
+        git(
+            dir,
+            &["commit", "-am", "Refresh unrelated accounting notes"],
+        );
+    }
+    git(dir, &["switch", "-c", "branch"]);
+    git(dir, &["mv", "rates.py", "prices.py"]);
+    fs::write(
+        dir.join("prices.py"),
+        "def amount(total):\n    return total * 2\n# revision 32\n",
+    )
+    .unwrap();
+    git(dir, &["commit", "-am", "Simplify invoice calculations"]);
+    // The current base tip no longer has the old line at this location.
+    git(dir, &["switch", "main"]);
+    fs::write(dir.join("rates.py"), format!("# moved on main\n{guarded}")).unwrap();
+    git(dir, &["commit", "-am", "Move rates on main"]);
+    git(dir, &["switch", "branch"]);
+    let plan = explain(dir, store.path(), "syntax_index=false");
+    let origin = "Prevent pending invoices failing before settlement";
+    assert!(plan.contains(origin), "{plan}");
+    assert!(
+        plan.contains("rates.py:2 | if total is None: return 0"),
+        "{plan}"
+    );
+    assert!(!explain(dir, store.path(), "history_context=false").contains(origin));
+}
