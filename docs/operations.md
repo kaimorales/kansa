@@ -143,6 +143,25 @@ To experiment, set `specialists = 2` under `[reviewer]` and preview the plan. If
 
 Any proposals from a panel trigger a required verifier on the primary backend. Verification and escalation prompts ask for specific counterevidence when rejecting a claim. If the evidence is inconclusive, the reviewer is instructed to note the uncertainty in its summary and avoid approval. Verdict does not independently validate these explanations. Set `judge_model` to override its model on a named CLI. Custom adapters receive the proposals in their prompt file. A verifier or specialist error prevents publication of a partial result. Each model call has its own timeout. Existing optional escalation runs afterward and can add one more call. With two specialists and escalation, a review can use five calls and take up to two reviewer timeout periods plus the escalation timeout and local work. Leave `second_model` unset, keep adaptive investigations and specialists off and use trace mode `off` or `record` to preserve the original call budget.
 
+## Review budgets
+
+Choose `--mode fast`, `--mode verified`, or `--mode deep` on `check`, `review`, `once`, or `daemon`. A flag overrides `[reviewer].mode` for this invocation. It never edits your TOML. With no mode set, existing review routing is unchanged.
+
+```sh
+verdict check --base main --mode deep --explain --json
+verdict review owner/project#42 --mode verified --dry-run
+```
+
+The first command previews the evidence, model and maximum number of calls. The second inspects a PR without posting a comment. Automatic polling still applies your normal eligibility, repeat suppression and delivery rules. Switching mode alone does not force a previously reviewed commit to run again.
+
+- **Fast** runs the primary once.
+- **Verified** runs the primary and then checks its proposals against source. The verifier also checks for missed behavior when the proposal list is empty.
+- **Deep** starts two independent calls with the same configured model and prompt, then verifies the combined evidence. Use a named CLI backend. Codex and Claude also accept the starter `default` model. Two runs can make the same mistake.
+
+Only the final response enters the normal finding filters. Required calls must succeed, so a verifier failure cannot publish an unverified draft. Each call gets its own `timeout_secs`. Allow up to two model timeouts plus checkout and indexing time for Verified and Deep.
+
+Fixed modes use a predictable call budget per reviewed PR. Leave `adaptive` off, `specialists` at zero, `trace_mode` off and escalation disabled. Omit `second_model` and `judge_model`. Verdict rejects combinations that would conflict with a fixed budget. To choose different models or use specialized reviews, leave `mode` unset and use the individual options below. The usual history, indexing, base comparison, and targeted check settings remain available.
+
 ## Two independent reviews
 
 Use this optional mode to inspect the change twice before verification. Both reviews use the same named CLI. Set these fields in the existing `[reviewer]` section. Replace any conflicting `bin` override when switching backends.

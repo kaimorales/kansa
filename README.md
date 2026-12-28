@@ -48,6 +48,24 @@ verdict check --base main
 
 For a script or CI job, run `verdict check --base origin/main --json --fail-on high`. Fetch the base and full history first. Exit 0 means the threshold was not met, 2 means an eligible finding met it, and 1 indicates a runtime error. Invalid command syntax can also exit 2, so check for a JSON report.
 
+### Pick a review mode
+
+| Mode | Calls per PR | What gets checked |
+| --- | ---: | --- |
+| `fast` | 1 | One reviewer follows the change into related code. |
+| `verified` | 2 | A fresh pass checks the evidence and looks for a missed regression, even after a clean review. |
+| `deep` | 3 | Two independent reviews run in parallel. One verifier checks their combined findings. |
+
+```sh
+verdict check --mode fast
+verdict check --mode verified
+verdict check --mode deep --explain
+```
+
+`--explain` previews the plan without calling a model. Remove it to run the review. The modes share your configured model. Both Verified and Deep have two sequential stages, so the extra call in Deep does not necessarily add another full wait.
+
+Set `mode = "verified"` under `[reviewer]` to save a preference. Omitting the mode preserves existing settings. See [review budgets](docs/operations.md#review-budgets) for automatic reviews and custom routing.
+
 To let the reviewer ask for earlier code, callers and history for a specific suspicion, try [adaptive investigations](docs/operations.md#adaptive-investigations). Up to three questions share one verification call.
 
 For two independent reviews, set [`second_model`](docs/operations.md#two-independent-reviews) to the same explicit model name or another model on your CLI. A third call checks the claims against source, even if both reviewers reported nothing. Preview the model names and maximum call count with `verdict check --base main --explain`.
