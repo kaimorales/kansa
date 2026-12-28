@@ -24,7 +24,7 @@ pub const REVIEW_JSON_SCHEMA: &str = r#"{
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["path", "line", "severity", "confidence", "title", "body", "suggestion"],
+        "required": ["path", "line", "severity", "confidence", "title", "body", "suggestion","source_line"],
         "properties": {
           "path": { "type": "string", "description": "Repo-relative POSIX path, e.g. src/auth.rs" },
           "line": { "type": "integer", "minimum": 1, "description": "1-based line number in the new version of the file" },
@@ -32,6 +32,7 @@ pub const REVIEW_JSON_SCHEMA: &str = r#"{
           "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
           "title": { "type": "string" },
           "body": { "type": "string" },
+          "source_line": {"type":["string","null"],"description":"Exact single line copied from the reviewed version at this location, without the diff prefix. Use null only if unavailable."},
           "suggestion": { "type": ["string","null"] }
         }
       }
@@ -58,6 +59,8 @@ pub struct Finding {
     pub body: String,
     #[serde(default)]
     pub suggestion: Option<String>,
+    #[serde(default)]
+    pub source_line: Option<String>,
 }
 
 // Some local CLIs quote JSON numbers even under a schema. Accept exact

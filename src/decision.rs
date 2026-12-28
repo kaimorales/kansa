@@ -27,6 +27,8 @@ pub struct Item {
     pub withheld: Option<String>,
     pub code: Option<String>,
     pub line_verified: bool,
+    #[serde(skip)]
+    scope: Option<String>,
 }
 
 impl Decision {
@@ -67,6 +69,7 @@ impl Decision {
                     withheld,
                     code,
                     line_verified: inline,
+                    scope: None,
                 }
             })
             .collect();
@@ -84,37 +87,66 @@ impl Decision {
         }
     }
 
-    /// Resolve out-of-hunk locations against Git objects, never symlinks in
-    /// the checkout. A real file with an invalid line keeps a file-only note.
-    pub fn validate_sources(&mut self, bin: &str, dir: &std::path::Path) {
+    /// Check evidence against committed blobs, without traversing checkout
+    /// symlinks. Repair a misplaced citation only on a unique literal match.
+    pub fn validate_sources(&mut self, bin: &str, dir: &std::path::Path, diff: &DiffMap) {
         let mut files = std::collections::HashMap::new();
-        for item in self
-            .items
-            .iter_mut()
-            .filter(|i| !i.inline && i.withheld.is_none())
-        {
+        for item in self.items.iter_mut().filter(|i| i.withheld.is_none()) {
             let f = &mut item.finding;
-            if files.len() >= 24 && !files.contains_key(&f.path) {
+            if files.len() >= 32 && !files.contains_key(&f.path) {
                 item.withheld = Some("Source verification budget".into());
                 continue;
             }
-            let text = files
+            let src = files
                 .entry(f.path.clone())
                 .or_insert_with(|| crate::context::source(bin, dir, &f.path).ok());
-            if let Some(src) = text {
-                item.code = src
-                    .lines()
-                    .nth(f.line as usize - 1)
-                    .map(|s| s.chars().take(240).collect());
-                item.line_verified = item.code.is_some();
-                if !item.line_verified {
-                    let citation = format!("{}:{}", f.path, f.line);
-                    for text in [&mut self.summary, &mut f.title, &mut f.body] {
-                        *text = text.replace(&citation, &f.path);
+            let Some(src) = src else {
+                item.withheld = Some("Source file unavailable".into());
+                continue;
+            };
+            let old = f.line;
+            let lines: Vec<_> = src.lines().collect();
+            let stated = lines.get(old as usize - 1).copied();
+            let quote = f
+                .source_line
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let evidence = quote.or_else(|| stated.map(str::trim));
+            let mut at = stated.map(|_| old);
+            if let Some(text) = evidence {
+                let mut hits = lines
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| l.trim() == text)
+                    .map(|(n, _)| n);
+                let index = hits.next();
+                let unique = index.filter(|_| {
+                    hits.next().is_none() && text.len() >= 8 && src.len() < 128 * 1024 - 512
+                });
+                if quote.is_some() && stated.map(str::trim) != quote {
+                    at = unique.map(|n| n as u32 + 1);
+                    if at.is_none() {
+                        item.withheld = Some("Source quote did not match".into());
+                        continue;
                     }
                 }
-            } else {
-                item.withheld = Some("Source file unavailable".into());
+                if let Some(n) = unique {
+                    item.scope = Some(lines[n.saturating_sub(2)..n].join("\n"));
+                }
+            }
+            item.line_verified = at.is_some();
+            item.inline = at.is_some_and(|n| diff.right_path(&f.path, n).as_ref() == Some(&f.path));
+            item.code = at.map(|n| lines[n as usize - 1].chars().take(240).collect());
+            if at != Some(old) {
+                let before = format!("{}:{}", f.path, old);
+                let after = at
+                    .map(|n| format!("{}:{}", f.path, n))
+                    .unwrap_or_else(|| f.path.clone());
+                for text in [&mut self.summary, &mut f.title, &mut f.body] {
+                    *text = text.replace(&before, &after);
+                }
+                f.line = at.unwrap_or(old);
             }
         }
     }
@@ -136,9 +168,7 @@ impl Decision {
         );
         ensure!(
             current.head_ref_oid == self.head && current.base_ref_oid == self.base,
-            "PR head or base changed. Run verdict review {}#{} again.",
-            self.repo,
-            self.pr
+            crate::git::RevisionChanged
         );
         Ok(())
     }
@@ -270,7 +300,7 @@ impl Item {
             .join(" ")
             .to_lowercase();
         let mut h = DefaultHasher::new();
-        (&f.path, line, title, &f.severity).hash(&mut h);
+        (&f.path, line, title, &f.severity, self.scope.as_ref()?).hash(&mut h);
         Some(h.finish())
     }
 }
@@ -318,15 +348,21 @@ mod tests {
     #[test]
     fn suppresses_repeated_anchors_before_the_cap() {
         let mut a = demo();
+        a.items[0].scope = Some("checkout".into());
         let prior = a.filter(&HashSet::new(), 1);
         assert_eq!(a.count(), 1);
         let mut b = demo();
+        b.items[0].scope = Some("checkout".into());
         b.items[0].finding.line += 5;
         b.filter(&prior, 1);
         assert_eq!(b.items[0].withheld.as_deref(), Some("Already reported"));
         assert!(b.items[1].withheld.is_none());
         assert!(!b.blocks("high"));
         assert!(b.blocks("medium"));
+        let mut other = demo();
+        other.items[0].scope = Some("different function".into());
+        other.filter(&prior, 1);
+        assert!(other.blocks("high"));
         let mut c = demo();
         c.items[0].code = Some("const key = retry.getNewId()".into());
         c.filter(&prior, 1);

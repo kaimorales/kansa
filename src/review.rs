@@ -129,6 +129,9 @@ impl ReviewEngine {
                         reviewed += 1;
                     }
                 }
+                Err(e) if e.is::<crate::git::RevisionChanged>() => {
+                    info!(repo=%cand.repo,pr=detail.number,"Revision moved. Retry next poll without charging the failure budget");
+                }
                 Err(e) => {
                     let failures = self.db.record_failure(
                         &cand.repo,
@@ -401,7 +404,7 @@ impl ReviewEngine {
             self.cfg.reviewer.min_confidence,
         );
 
-        decision.validate_sources(&self.cfg.github.git_bin, path);
+        decision.validate_sources(&self.cfg.github.git_bin, path, &diff_map);
         Ok(decision)
     }
 
@@ -470,7 +473,7 @@ fn build_review_prompt(
          1. Read `.verdict/pr.diff` first, then inspect surrounding files/callers/types in the repo to verify real blast radius.\n\
          2. Trace one concrete failing input through a changed function and an actual caller. Check empty results, retries, partial writes and contract changes. Discard claims disproved by guards or tests. Report ONLY concrete, high-signal defects: bugs, logic/edge-case errors, security/auth flaws, race conditions, resource leaks, broken API/type contracts, or data-loss risks.\n\
          3. Zero style, formatting, naming, or speculative nitpicks. If the PR is solid, return an empty `findings` array.\n\
-         4. Every finding must use a repo-relative POSIX `path` and accurate 1-based `line` in the new file. Prefer the line in the diff that causes the regression. For unchanged callers, verify the exact line number before citing it, with honest `confidence` (0.0-1.0).\n\
+         4. Every finding must use a repo-relative POSIX `path` and accurate 1-based `line` in the new file. Prefer the line in the diff that causes the regression. Copy the exact source line into source_line. For unchanged callers, verify the exact line number before citing it, with honest `confidence` (0.0-1.0).\n\
          5. Give the trigger, failure and a specific fix. Name the affected caller or test in the body. Use a stable short title for the same defect across runs. Include a short `suggestion` code snippet only when it is a clean drop-in fix.\n\
          6. Respond strictly matching the provided JSON schema.",
         num = detail.number,

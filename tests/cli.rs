@@ -48,6 +48,10 @@ fn automatic_reviews_follow_pushes_and_suppress_repeats() {
         String::from_utf8(r.stdout).unwrap().trim().to_string()
     };
     git(&["init", "-b", "main"]);
+    fs::create_dir(dir.join("src")).unwrap();
+    let code=format!("{}  return retry(async () => {{\n    const key = randomUUID();\n    const response = await charge(order, key);\n    if (!response.ok) return null;\n    return response.receipt;\n  }});","\n".repeat(36));
+    fs::write(dir.join("src/checkout.ts"), code).unwrap();
+    git(&["add", "src/checkout.ts"]);
     fs::write(dir.join("sample"), "before").unwrap();
     git(&["add", "sample"]);
     git(&[

@@ -4,6 +4,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tracing::warn;
 
+#[derive(Debug)]
+pub struct RevisionChanged;
+impl std::fmt::Display for RevisionChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "PR head or base moved during review. Retry on the current revision."
+        )
+    }
+}
+impl std::error::Error for RevisionChanged {}
+
 pub struct GitWorkspace {
     git_bin: String,
     gh_bin: String,
@@ -139,7 +151,7 @@ impl GitWorkspace {
             .output()?;
         anyhow::ensure!(
             fetched.status.success() && String::from_utf8_lossy(&fetched.stdout).trim() == head_sha,
-            "PR moved during checkout. Retry the review."
+            RevisionChanged
         );
         let short_sha = &head_sha[..8];
         let wt_path = self.worktrees_dir.join(format!(
