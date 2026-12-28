@@ -1,11 +1,33 @@
 use crate::config::GithubConfig;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+#[derive(Debug)]
+pub struct RateLimited;
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GitHub rate limit reached")
+    }
+}
+impl std::error::Error for RateLimited {}
+
+fn check_exit(out: &std::process::Output, operation: &str) -> Result<()> {
+    if out.status.success() {
+        return Ok(());
+    }
+    let message = String::from_utf8_lossy(&out.stderr);
+    let lower = message.to_ascii_lowercase();
+    let err = anyhow::anyhow!("{operation} failed ({}): {}", out.status, message.trim());
+    if lower.contains("http 429") || lower.contains("rate limit") {
+        return Err(err.context(RateLimited));
+    }
+    Err(err)
+}
 
 #[derive(Debug, Clone)]
 pub struct OpenPrCandidate {
@@ -330,11 +352,7 @@ impl GithubClient {
             );
             return Ok(None);
         }
-        ensure!(
-            out.status.success(),
-            "gh pr diff failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        check_exit(&out, "gh pr diff")?;
         Ok(Some(
             String::from_utf8(out.stdout).context("Invalid diff encoding")?,
         ))
@@ -429,14 +447,7 @@ impl GithubClient {
             Duration::from_secs(90),
             4 * 1024 * 1024,
         )?;
-        if !out.status.success() {
-            bail!(
-                "gh api POST {} failed: {}",
-                endpoint,
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-
+        check_exit(&out, "gh api POST review")?;
         parse_receipt(&out.stdout, head_sha)
     }
 
@@ -449,15 +460,7 @@ impl GithubClient {
             Duration::from_secs(120),
             64 * 1024 * 1024,
         )?;
-        if !out.status.success() {
-            bail!(
-                "`{} {}` failed ({}): {}",
-                self.gh_bin,
-                args.join(" "),
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
+        check_exit(&out, &format!("gh {}", args.first().unwrap_or(&"")))?;
         String::from_utf8(out.stdout).context("GitHub returned invalid UTF-8")
     }
 }

@@ -31,7 +31,7 @@ STUB = r"""#!/bin/sh
 set -eu
 case "$1 $2" in
   "repo clone") exec git clone --bare "$FIX/repo" "$4" ;;
-  "pr view") cat "$FIX/details" ;;
+  "pr view") echo request >> "$FIX/views"; cat "$FIX/details" ;;
   "pr diff") cat "$FIX/diff" ;;
   "api graphql") cat "$FIX/repos" ;;
   "api user") echo reviewer ;;
@@ -318,8 +318,11 @@ def recovery(f):
 
 
 def outage(f):
+    f.search([f.pull, dict(f.pull, number=8)])
     (f.path / "outage").touch()
     codes = [f.once(allow_failure=True).returncode for _ in range(3)]
+    check(f.count("views") == 3, "Continued making requests after a rate limit")
+    f.search([f.pull])
     check(f.count("failures") >= 3, "Transport failures exhausted the SHA budget")
     check(codes == [1, 1, 1], "Partial scan failure reported as success")
     check(not f.count("posts") and not f.count("models"), "Ignored failed marker lookup")

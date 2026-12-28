@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::decision::Decision;
 use crate::diff::DiffMap;
 use crate::git::GitWorkspace;
-use crate::github::{GithubClient, PrDetail};
+use crate::github::{GithubClient, PrDetail, RateLimited};
 use crate::runner::{ensure_schema_file, run_reviewer, ReviewOutput, RunnerSpec};
 use crate::state::StateDb;
 use anyhow::{Context, Result};
@@ -74,6 +74,7 @@ impl ReviewEngine {
                         seeded += 1;
                     }
                 }
+                Err(e) if e.is::<RateLimited>() => return Err(e),
                 Err(e) => {
                     failed += 1;
                     warn!(repo = %cand.repo, pr = cand.number, error = %e, "failed to fetch PR during seed");
@@ -118,6 +119,7 @@ impl ReviewEngine {
 
             let detail = match self.gh.get_pr_detail(&cand.repo, cand.number) {
                 Ok(d) => d,
+                Err(e) if e.is::<RateLimited>() => return Err(e),
                 Err(e) => {
                     errors += 1;
                     warn!(repo = %cand.repo, pr = cand.number, error = %e, "failed to load PR details");
@@ -133,6 +135,9 @@ impl ReviewEngine {
             }
             if !self.cfg.reviewer.dry_run {
                 if let Err(e) = self.reconcile(&cand.repo, &detail, false) {
+                    if e.is::<RateLimited>() {
+                        return Err(e);
+                    }
                     errors += 1;
                     error!(repo=%cand.repo,pr=detail.number,error=%format!("{e:#}"),"Cannot confirm delivery");
                     continue;
@@ -164,6 +169,7 @@ impl ReviewEngine {
                 Err(e) if e.is::<crate::git::RevisionChanged>() => {
                     info!(repo=%cand.repo,pr=detail.number,"Revision moved. Retry next poll without charging the failure budget");
                 }
+                Err(e) if e.is::<RateLimited>() => return Err(e),
                 Err(e) if !e.is::<ModelFailure>() => {
                     errors += 1;
                     error!(repo=%cand.repo, pr=detail.number, error=%format!("{e:#}"),"Operational failure. Review budget preserved");
@@ -204,7 +210,8 @@ impl ReviewEngine {
         if !(dry_run || self.cfg.reviewer.dry_run) {
             self.reconcile(repo, &detail, force)?;
         }
-        self.review_pr_detail(repo, &detail, dry_run, force, &mut 0)?;
+        let mut attempts = 0;
+        self.review_pr_detail(repo, &detail, dry_run, force, &mut attempts)?;
         Ok(())
     }
 

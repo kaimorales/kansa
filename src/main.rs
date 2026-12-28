@@ -206,11 +206,17 @@ fn main() -> Result<()> {
                 "starting verdict daemon"
             );
             let engine = ReviewEngine::new(cfg)?;
+            let mut delay = interval;
             loop {
-                if let Err(e) = engine.poll_once() {
-                    error!(error = %format!("{e:#}"), "poll cycle error");
+                let result = engine.poll_once();
+                let limited = result
+                    .as_ref()
+                    .is_err_and(|e| e.is::<github::RateLimited>());
+                delay = poll_delay(interval, delay, limited);
+                if let Err(e) = result {
+                    error!(error = %format!("{e:#}"),retry_secs=delay.as_secs(),"poll cycle error");
                 }
-                thread::sleep(interval);
+                thread::sleep(delay);
             }
         }
         Commands::Review {
@@ -274,6 +280,17 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+fn poll_delay(interval: Duration, previous: Duration, limited: bool) -> Duration {
+    if limited {
+        previous
+            .saturating_mul(2)
+            .clamp(Duration::from_secs(60), Duration::from_secs(900))
+            .max(interval)
+    } else {
+        interval
     }
 }
 
@@ -370,6 +387,22 @@ fn doctor(cfg: &Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn throttled_daemon_backs_off_and_resets() {
+        let seconds = Duration::from_secs;
+        let base = seconds(15);
+        let mut delay = base;
+        for n in [60, 120, 240, 480, 900, 900] {
+            delay = poll_delay(base, delay, true);
+            assert_eq!(delay, seconds(n));
+        }
+        assert_eq!(poll_delay(base, delay, false), base);
+        assert_eq!(
+            poll_delay(seconds(1800), seconds(1800), true),
+            seconds(1800)
+        );
+    }
 
     #[test]
     fn parses_pr_target() {
