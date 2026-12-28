@@ -11,6 +11,8 @@ Each scenario creates a disposable Git repository, an isolated home and a fresh 
 
 | Scenario | Expected behavior |
 | --- | --- |
+| Kill during inference | The next worker removes the abandoned checkout, leaves an unrelated directory intact and retries the interrupted review. |
+| SQLite write errors | Injected transaction failures block the POST before journaling and preserve the pending record after submission. Recovery sends no duplicate and SQLite reports a clean integrity check. |
 | Kill during submission | A competing worker refuses the busy store. The daemon is killed after the simulated server reads the POST but before the response. Restarting with a missing marker leaves the delivery pending. Incorrect author, commit, delivery or review state cannot confirm it. The real marker reconciles it without another POST, and the next push remembers the finding. |
 | Lost response and late confirmation | A newer fix gets reviewed while an older submission remains unresolved. When the old receipt appears, the same bug reintroduced on a third revision is still reported. |
 | Operator recovery | Malformed receipts stay pending. The CLI rejects a mismatched SHA and failed lookup. A remote match overrides a release request. Explicit recovery never posts. A forced retry that finds its previous delivery stops after confirmation. |

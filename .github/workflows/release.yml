@@ -98,7 +98,7 @@ jobs:
           fi
 
           help_out="$("./${ASSET}" --help)"
-          for cmd in check context demo doctor init seed once daemon review status; do
+          for cmd in check context demo doctor init seed once daemon review resolve status; do
             if ! printf '%s\n' "$help_out" | grep -Eq "^[[:space:]]+${cmd}([[:space:]]|$)"; then
               echo "Missing expected subcommand '${cmd}' in --help output" >&2
               exit 1

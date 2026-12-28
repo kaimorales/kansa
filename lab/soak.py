@@ -75,6 +75,14 @@ case "$1 $2" in
     test -s .verdict/pr.diff
     grep -q 'jobs.pop(0)' queue.py
     echo run >> "$FIX/models"
+    if test -f "$FIX/pause_model"; then
+      i=0
+      while test -f "$FIX/pause_model" && test "$i" -lt 400; do
+        sleep 0.05
+        i=$((i+1))
+      done
+      touch "$FIX/model_released"
+    fi
     cat "$FIX/model" ;;
   *) echo "unexpected command: $*" >&2; exit 73 ;;
 esac
@@ -207,6 +215,57 @@ custom_command=[{json.dumps(str(stub))},"model","review"]
     def start_daemon(self, log):
         return subprocess.Popen([*self.cmd, "daemon"], cwd=self.path, env=self.env,
                                 stdout=log, stderr=log)
+
+
+def interrupted_checkout(f):
+    gate = f.path / "pause_model"
+    gate.touch()
+    trees = f.path / "store" / "worktrees"
+    keep = trees / "unrelated"
+    keep.mkdir()
+    (keep / "notes").write_text("keep me")
+    with (f.path / "interrupted.log").open("w") as log:
+        daemon = f.start_daemon(log)
+        try:
+            wait_for(lambda: f.count("models") or daemon.poll() is not None, "model start")
+            check(daemon.poll() is None and len(list(trees.iterdir())) == 2,
+                  "Expected an active temporary checkout")
+        finally:
+            daemon.kill()
+            daemon.wait(timeout=5)
+            gate.unlink()
+    wait_for(lambda: (f.path / "model_released").exists(), "model release")
+    check(not f.count("posts"), "Unexpected post before inference finished")
+    f.once()
+    check(list(trees.iterdir()) == [keep] and (keep / "notes").read_text() == "keep me",
+          "Restart should reclaim only the interrupted checkout")
+    check(f.state() == ("posted",) and f.count("posts") == 1, "Stuck after interruption")
+
+
+def database_failures(f):
+    # Abort specific SQLite writes deterministically without filling the host disk.
+    db = sqlite3.connect(f.path / "store" / "verdict.db")
+    try:
+        db.execute("""CREATE TRIGGER fail_before BEFORE INSERT ON reviews
+                      WHEN NEW.status='pending' BEGIN SELECT RAISE(ABORT,'simulated write failure'); END""")
+        check(f.once(allow_failure=True).returncode == 1, "Lost a pre-send write error")
+        check(f.state() is None and not f.count("posts"), "Sent before durable journal entry")
+        check(db.execute("SELECT count(*) FROM deliveries").fetchone() == (0,),
+              "Failed to roll back incomplete journal entry")
+        db.execute("DROP TRIGGER fail_before")
+        db.execute("""CREATE TRIGGER fail_after BEFORE UPDATE ON reviews
+                      WHEN NEW.status='posted' BEGIN SELECT RAISE(ABORT,'simulated write failure'); END""")
+        check(f.once(allow_failure=True).returncode == 1, "Lost a post-send write error")
+        check(f.state() == ("pending",) and f.count("posts") == 1, "Lost pending receipt")
+        check(db.execute("SELECT count(*) FROM deliveries").fetchone() == (1,),
+              "Acknowledgement rollback lost the delivery marker")
+        db.execute("DROP TRIGGER fail_after")
+        f.write("reviews", f.accepted())
+        f.once()
+        check(f.state() == ("posted",) and f.count("posts") == 1, "Recovery posted twice")
+        check(db.execute("PRAGMA integrity_check").fetchone() == ("ok",), "Invalid database")
+    finally:
+        db.close()
 
 
 def crash(f):
@@ -422,6 +481,8 @@ def main():
         parser.error("requires POSIX, positive --cycles and nonnegative --daemon-cycles")
     binary = args.verdict.resolve(strict=True)
     cases = {
+        "kill during inference + checkout reclamation": interrupted_checkout,
+        "transaction rollback before and after POST": database_failures,
         "crash + contention + delayed marker": crash,
         "lost response + superseding revisions": superseded,
         "malformed receipts + operator recovery": recovery,
