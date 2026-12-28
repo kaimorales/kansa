@@ -50,7 +50,7 @@ For a script or CI job, run `verdict check --base origin/main --json --fail-on h
 
 To let the reviewer ask for earlier code, callers and history for a specific suspicion, try [adaptive investigations](docs/operations.md#adaptive-investigations). Up to three questions share one verification call.
 
-For two independent reviews, set [`second_model`](docs/operations.md#two-independent-reviews) in your reviewer config. A third call checks the claims against source, even if both reviewers reported nothing. Preview the model names and maximum call count with `verdict check --base main --explain`.
+For two independent reviews, set [`second_model`](docs/operations.md#two-independent-reviews) to the same explicit model name or another model on your CLI. A third call checks the claims against source, even if both reviewers reported nothing. Preview the model names and maximum call count with `verdict check --base main --explain`.
 
 ### Give your coding agent a second review
 

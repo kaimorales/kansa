@@ -145,7 +145,7 @@ Any proposals from a panel trigger a required verifier on the primary backend. V
 
 ## Two independent reviews
 
-Use this optional mode when you want a second model to inspect the entire change. Both models must be available through the same named CLI. Set these fields in the existing `[reviewer]` section. Replace any conflicting `bin` override when switching backends.
+Use this optional mode to inspect the change twice before verification. Both reviews use the same named CLI. Set these fields in the existing `[reviewer]` section. Replace any conflicting `bin` override when switching backends.
 
 ```toml
 [reviewer]
@@ -159,9 +159,11 @@ timeout_secs = 900
 dry_run = true
 ```
 
+For two runs of the same model, give `model` and `second_model` the same explicit value. For example, change `model` above to `"gpt-6.3-astra"`. The report shows `×2` next to the model name. This launches two new CLI calls. Their findings can overlap completely. Identical settings do not guarantee independent mistakes or improved coverage.
+
 Start with `verdict check --base main --explain`. With specialists and escalation disabled, this schedules two concurrent calls and one verification call. Each call has its own timeout, so the example can take up to 30 minutes plus local work. The primary model verifies by default when `judge_model` is omitted. To return to one call, remove both optional model fields and disable adaptive investigations, specialists, trace verification and escalation.
 
-The two reviewers work from the same checkout, without seeing each other's answers. They have separate prompt files and share the configured CLI and timeout. Codex and Antigravity receive the same configured effort on every call. Claude uses its own effort settings. Both first-pass model names must be explicit and distinct. Custom adapters are unsupported in this mode. Reviewers need to be safe to run concurrently.
+The two reviewers work from the same checkout, without seeing each other's answers. They have separate prompt files and share the configured CLI and timeout. Codex and Antigravity receive the same configured effort on every call. Claude uses its own effort settings. Neither model name can be blank or `default`. For matching first-pass prompts, leave specialists and adaptive investigations off. The primary alone can request adaptive lookups, and only the primary delegates checks to specialists. Custom adapters are unsupported in this mode. Reviewers need to be safe to run concurrently.
 
 The verifier receives the path, line, title and description of each proposed issue. Verdict omits model names, verdicts, confidence, severity and suggested patches from that evidence. With traces enabled it also sends the examples and preserves their finding references. The verifier checks the claims against callers and prior behavior and looks for a missed regression even when the list is empty. Only its final findings proceed through the usual checks. A failed model call stops the review.
 
