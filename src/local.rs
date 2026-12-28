@@ -66,9 +66,13 @@ pub fn check(
                 String::from_utf8_lossy(&output.stderr).trim()
             );
         }
-        Ok(String::from_utf8_lossy(&output.stdout)
-            .trim_end_matches('\n')
-            .to_owned())
+        let text = String::from_utf8_lossy(&output.stdout);
+        // Patch bytes include the terminating newline, unlike scalar Git output.
+        if args[0] == "diff" {
+            Ok(text.into_owned())
+        } else {
+            Ok(text.trim_end_matches('\n').to_owned())
+        }
     };
     let head = git(&["rev-parse", "--verify", "HEAD^{commit}"])?;
     let base_oid = git(&[
@@ -117,16 +121,72 @@ pub fn check(
     let dest = path
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("Invalid checkout path"))?;
-    git(&[
-        "clone",
-        "--quiet",
-        "--local",
-        "--shared",
-        "--no-checkout",
-        "--",
-        &root,
-        dest,
-    ])?;
+    if git(&["rev-parse", "--is-shallow-repository"])? == "true" {
+        // Local clone falls back to upload-pack for a shallow source. It can
+        // walk unavailable parents and loses the source's replacement refs.
+        // Share objects as clone --shared would, keeping the index and all
+        // checkout writes private to this temporary repository.
+        let objects = git(&[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ])?;
+        ensure!(!objects.contains(['\n', '\r']), "Invalid object directory");
+        let shallow = git(&[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "shallow",
+        ])?;
+        let format = git(&["rev-parse", "--show-object-format"])?;
+        git(&[
+            "init",
+            "-q",
+            "--template=",
+            &format!("--object-format={format}"),
+            dest,
+        ])?;
+        let admin = path.join(".git");
+        std::fs::create_dir_all(admin.join("objects/info"))?;
+        std::fs::write(
+            admin.join("objects/info/alternates"),
+            format!("{objects}\n"),
+        )?;
+        std::fs::copy(shallow, admin.join("shallow"))?;
+        let replacements = git(&[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/replace/",
+        ])?;
+        for entry in replacements.lines() {
+            let (reference, oid) = entry
+                .split_once(' ')
+                .ok_or_else(|| anyhow::anyhow!("Invalid replacement ref"))?;
+            git(&["-C", dest, "update-ref", reference, oid])?;
+        }
+        let resolved = git(&[
+            "rev-parse",
+            "--symbolic-full-name",
+            "--verify",
+            "--end-of-options",
+            base,
+        ])?;
+        if resolved.starts_with("refs/tags/") {
+            git(&["-C", dest, "update-ref", &resolved, &base_oid])?;
+        }
+    } else {
+        git(&[
+            "clone",
+            "--quiet",
+            "--local",
+            "--shared",
+            "--no-checkout",
+            "--",
+            &root,
+            dest,
+        ])?;
+    }
     git(&["-C", dest, "checkout", "--quiet", "--detach", &head])?;
     let detail = PrDetail {
         head_ref_oid: head.clone(),
