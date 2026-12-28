@@ -1,75 +1,96 @@
-# verdict
+![Verdict — Automatic code review with your AI CLI](docs/verdict.png)
 
-Self-hosted, local-checkout AI pull request reviewer written in Rust — powered by your own AI CLI subscription (`agy`, `codex`, `claude`, or any custom CLI).
+[![CI](https://github.com/kaimorales/verdict/actions/workflows/ci.yml/badge.svg)](https://github.com/kaimorales/verdict/actions/workflows/ci.yml)
+[![MIT](https://img.shields.io/badge/license-MIT-222e29)](LICENSE)
+[Review lab](lab/README.md) · [Configuration](config.example.toml) · [Contributing](CONTRIBUTING.md)
 
-Instead of paying per-seat for a diff-only PR review SaaS or exposing webhooks with ngrok, `verdict` runs as a tiny single-binary daemon (~10 MB idle RAM) on any always-on machine (mini PC, VPS, or workstation):
+**Verdict reviews GitHub pull requests while you work.** It checks out the proposed commit, looks up earlier fixes and related files, and asks your coding CLI to trace what breaks. You can run it on a laptop, a spare Mac or a server. It needs no inbound port or webhook.
 
-- **Zero webhooks / zero open ports:** Polls GitHub via `gh` across all your configured users and orgs (automatically picking up new repos).
-- **Full local checkout:** Maintains bare git mirrors and ephemeral worktrees so the agent can trace callers, inspect types, and verify real blast radius across the whole repo.
-- **Zero 422 errors:** Parses unified diff hunks and validates every inline `(path, line)` before posting; out-of-hunk findings (like broken callers in untouched files) fold cleanly into the review summary.
-- **SQLite dedupe + circuit breaker:** Tracks `(repo, pr, head_sha)` in SQLite (plus a hidden HTML marker on GitHub) so restarts never double-post, existing open PRs are seeded on first run, and failing PRs stop after 2 attempts.
-- **Pluggable CLI backends & 2-tier escalation:** Run a high-headroom model (e.g., `gemini-helium` via `agy`) on every push, and automatically escalate `critical`/`high` findings or sensitive paths (`**/auth/**`, `**/*.sql`) to a flagship model (`gemini-4-neon`, `gpt-6.3-astra`, etc.).
+## One line changes. Another file breaks.
 
-## Prerequisites
+A PR makes an empty queue return `None`.
 
-1. [GitHub CLI (`gh`)](https://cli.github.com/) installed and authenticated (`gh auth login`).
-2. `git` installed.
-3. At least one supported AI CLI installed and authenticated:
-   - **Antigravity CLI (`agy`)** — `agy -p ... --output-format json --json-schema ...`
-   - **OpenAI Codex CLI (`codex`)** — `codex exec ... --output-schema ...`
-   - **Claude Code CLI (`claude`)** — `claude -p ... --output-format json --json-schema ...`
-   - Or any custom command via `backend = "custom"`.
+```diff
+ def take(pending):
+-    return pending.pop(0)
++    return pending.pop(0) if pending else None
+```
 
-## Quick Start
+The worker still catches `IndexError` to go idle. Now it calls `job.run()` on `None`. The worker never appeared in the diff.
 
-```bash
-# 1. Create a starter config
-verdict init
+We [recreated this regression](examples/worker.sh) and ran a local 12B model through Verdict. It caught the crash and gave the wrong line number. Verdict kept the finding in the summary and omitted the invalid citation. That distinction matters when software comments under your GitHub account.
 
-# 2. Edit the config with your GitHub username/orgs and CLI backend
-#    Windows: %APPDATA%\verdict\config.toml
-#    macOS:   ~/Library/Application Support/verdict/config.toml
-#    Linux:   ~/.config/verdict/config.toml
+## Try it
 
-# 3. Mark currently-open PRs as seen so first run doesn't spam old PRs
-verdict seed
+Install stable Rust and Git, then build the CLI. The demo uses a bundled example without contacting GitHub or an AI service.
 
-# 4. Test on a single PR without posting to GitHub
-verdict review owner/repo#42 --dry-run
+```sh
+cargo install --git https://github.com/kaimorales/verdict --locked
+verdict demo
+```
 
-# 5. Run the always-on poller
+From a repository root, see what Verdict can learn about a file without running a model.
+
+```sh
+verdict context src/worker.py
+```
+
+### Review a branch
+
+Use your installed Codex, Claude Code or Antigravity CLI. Sign in to your chosen CLI first. Replace `owner/project` with your own repository.
+
+```sh
+verdict init --repo owner/project --backend codex
+verdict check --base main
+```
+
+`check` uses the committed changes since the merge base in a separate temporary checkout. Uncommitted work stays out. It makes no GitHub requests. Your configured model may use its own network service.
+
+For a script or CI job, run `verdict check --base origin/main --json --fail-on high`. Fetch the base and full history first. Exit 0 means the threshold was not met, 2 means an eligible finding met it, and 1 indicates a runtime error. Invalid command syntax can also exit 2, so check for a JSON report.
+
+### Turn on automatic reviews
+
+Install and authenticate [GitHub CLI](https://cli.github.com/). Preview an open PR you trust first.
+
+```sh
+gh auth login
+verdict doctor
+verdict review owner/project#42 --dry-run
 verdict daemon
 ```
 
-## CLI Commands
+**The daemon posts comments automatically.** The first successful scan marks eligible open PR heads as seen. New PRs and subsequent pushes are reviewed. Verdict submits a non-blocking GitHub review using your active `gh` identity. It never approves, requests changes or merges. To preview without posting across polling cycles, set `reviewer.dry_run = true` in the generated config.
 
-| Command | Description |
+Use `verdict init --owner your-org --backend claude` for every eligible repository under an owner. This includes newly discovered repositories. Scope automatic reviews with `github.only_repos` and `github.exclude_repos`. Manual `review` accepts an explicit target outside that scope.
+
+## What happens on a push
+
+1. **Checkout.** Fetch the PR ref and base branch into a cached bare repository. Verify the expected head and create a detached worktree.
+2. **Context.** Look for earlier changes to the same files, lines introduced by past commits that this patch removes, related paths and references in the current source. Include optional [repository conventions](.verdict.md) from the base revision. These are leads for the reviewer to check.
+3. **Review.** Ask for a concrete failure, affected caller and fix. Optionally route severe findings or selected paths to a second model. A failed second pass withholds the review by default.
+4. **Verification.** Compare source quotes with Git objects. Move a misplaced quote only when it has a unique match. Route verified findings outside the diff to the summary. Filter low-confidence, duplicate and repeated findings before applying the comment limit.
+5. **Publication.** Recheck both revisions and PR state. Submit eligible findings against the reviewed head and keep local state in SQLite. A clean review normally stays silent.
+
+## Commands
+
+| Command | Use |
 | --- | --- |
-| `verdict init` | Write a starter `config.toml` at the default config path |
-| `verdict seed` | Record all currently-open PR head SHAs so only new PRs/pushes get reviewed |
-| `verdict once` | Run a single poll cycle and exit (great for cron/Task Scheduler) |
-| `verdict daemon` | Run continuously on `poll_interval_secs` |
-| `verdict review <owner/repo#num>` | Review one specific PR on demand (`--dry-run`, `--force`) |
-| `verdict status` | Show recent reviews and counts from SQLite |
+| `verdict demo [--json]` | Inspect an offline example and its filtering decisions |
+| `verdict init` | Generate a commented configuration and print its location |
+| `verdict doctor` | Check configured tools, owner settings, GitHub login and posting mode |
+| `verdict context FILE…` | Inspect history and reference matches from the repo root |
+| `verdict check --base REF` | Review committed local changes without publishing |
+| `verdict review owner/repo#42 --dry-run` | Preview an open GitHub PR |
+| `verdict seed` | Mark current eligible heads as seen |
+| `verdict once` / `verdict daemon` | Run one poll or stay running |
+| `verdict status` | Inspect counts, recent decisions and failures |
 
-## Running 24/7 on Native Windows
+All commands accept `--config PATH`. See the [operator guide](docs/operations.md) for custom commands, troubleshooting and unattended use.
 
-Register a per-user Task Scheduler job that launches `verdict.exe daemon` at logon (no WSL or admin required):
+## Trust and limits
 
-```powershell
-$action = New-ScheduledTaskAction -Execute "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"C:\Users\$env:USERNAME\verdict\run-daemon.ps1`""
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
-Register-ScheduledTask -TaskName "VerdictPRReviewer" -Action $action -Trigger $trigger -Settings $settings -Force
-Start-ScheduledTask -TaskName "VerdictPRReviewer"
-```
+- **Review trusted code in a dedicated environment.** Pull requests contain untrusted text. A worktree isolates files from your normal checkout, but it is not a sandbox. A backend can access what its account and tools permit. Keep credentials and private files out of reach. PRs from external forks are skipped by default.
+- Your provider may receive source, commit subjects and repository notes. Provider pricing, policy, authentication and rate limits apply. Review confidence is a model estimate. Source checks establish location, not correctness.
+- The [review lab](lab/README.md) includes four reproducible regressions and two clean controls, an optional local MLX example and a [recorded run](lab/gemma-12b.json). Use it to test a backend before trusting it with real PRs.
 
-## Building from Source
-
-```bash
-cargo build --release
-```
-
-## License
-
-MIT
+[MIT license](LICENSE)

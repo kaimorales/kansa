@@ -21,9 +21,11 @@ cargo build --locked --release
 
 `Cargo.lock` is committed so builds and CI stay reproducible. When changing dependencies in `Cargo.toml`, update `Cargo.lock` in the same PR.
 
-## CLI behavior
+## Trying a change
 
-`verdict` runs automatically via its existing commands (`init`, `seed`, `once`, `daemon`, `review`, `status`) and posts GitHub reviews unless `--dry-run` is passed. There is no inbox or manual approval queue workflow in the existing CLI.
+Run `cargo run -- demo` without credentials. Run `python3 lab/bench.py --self-test` to verify the synthetic repositories and scoring logic. See [the lab guide](lab/README.md) for real-model checks. Include the trigger and a regression test when changing review decisions.
+
+Use a trusted fixture and `verdict review owner/repo#42 --dry-run` for live previews. A normal review or poll can publish comments under the authenticated GitHub account.
 
 ## Issues and pull requests
 
