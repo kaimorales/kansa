@@ -62,6 +62,22 @@ class Trial(unittest.TestCase):
         self.assertEqual(result["arms"]["neon"]["completed"], 1)
         self.assertNotIn("confirmed_union", result)
 
+    def test_available_finding_survives_another_models_timeout(self):
+        ledger, blind = self.load()
+        grades = {
+            claim["id"]: {
+                "status": "confirmed",
+                "issue": "rounding",
+                "reason": "double rounding",
+            }
+            for claim in blind
+        }
+        self.assertEqual(
+            score(ledger, ["case-1"], ["neon", "helium"], grades)["paired"], 0
+        )
+        available = score(ledger, ["case-1"], ["neon"], grades)
+        self.assertEqual(available["arms"]["neon"]["cases_with_confirmed"], 1)
+
     def test_masking_and_filters(self):
         self.d["items"].extend(
             [

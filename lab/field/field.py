@@ -154,6 +154,8 @@ def score(ledger, names, arms, grades):
         result["arms"][arm].update(
             counts, distinct=len(seen), duplicates=counts["confirmed"] - len(seen)
         )
+    for arm, bugs in confirmed.items():
+        result["arms"][arm]["cases_with_confirmed"] = len({name for name, _ in bugs})
     result["confirmed_union"] = len(set.union(*confirmed.values()))
     result["pairwise"] = {
         f"{a} / {b}": [
@@ -190,6 +192,14 @@ def run(root, grades):
     report["controls"] = score(
         ledger, controls, [*MODELS, *(m + "-patch" for m in MODELS)], grades
     )
+    report["available"] = {
+        arm: score(ledger, list(ledger), [arm], grades)["arms"][arm]
+        for arm in ("archived", *MODELS)
+    }
+    report["within_model"] = {
+        model: score(ledger, controls, [model, model + "-patch"], grades)
+        for model in MODELS
+    }
     return report
 
 
