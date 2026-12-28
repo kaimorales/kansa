@@ -4,11 +4,56 @@ on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
+  validate:
+    name: Validate tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify tag matches Cargo.toml version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(awk '
+            /^\[package\]$/ { in_pkg=1; next }
+            /^\[/ { in_pkg=0 }
+            in_pkg && /^version[[:space:]]*=/ {
+              gsub(/^[^"]*"|".*$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)"
+          if [ -z "$version" ]; then
+            echo "Failed to read [package].version from Cargo.toml" >&2
+            exit 1
+          fi
+          expected="v${version}"
+          if [ "${GITHUB_REF_NAME}" != "$expected" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${expected}" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
   build:
+    name: Build (${{ matrix.asset }})
+    needs: validate
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -23,13 +68,95 @@ jobs:
             asset: verdict-macos-aarch64
             bin: target/release/verdict
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release
-      - name: Copy asset
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - name: Stage asset
         shell: bash
-        run: cp "${{ matrix.bin }}" "${{ matrix.asset }}"
+        run: |
+          set -euo pipefail
+          cp "${{ matrix.bin }}" "${{ matrix.asset }}"
+          chmod +x "${{ matrix.asset }}"
+      - name: Smoke check asset
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
+          ASSET: ${{ matrix.asset }}
+        run: |
+          set -euo pipefail
+          actual="$("./${ASSET}" --version)"
+          expected="verdict ${EXPECTED_VERSION}"
+          if [ "$actual" != "$expected" ]; then
+            echo "Expected version '${expected}', got '${actual}'" >&2
+            exit 1
+          fi
+
+          help_out="$("./${ASSET}" --help)"
+          for cmd in init seed once daemon review status; do
+            if ! printf '%s\n' "$help_out" | grep -Eq "^[[:space:]]+${cmd}([[:space:]]|$)"; then
+              echo "Missing expected subcommand '${cmd}' in --help output" >&2
+              exit 1
+            fi
+          done
+
+          tmpdir=".verdict-smoke-$$"
+          trap 'rm -rf "$tmpdir"' EXIT
+          mkdir -p "$tmpdir"
+          cfg="${tmpdir}/config.toml"
+          "./${ASSET}" --config "$cfg" init
+          test -s "$cfg"
+          if "./${ASSET}" --config "$cfg" init >/dev/null 2>&1; then
+            echo "Expected second init without --force to fail" >&2
+            exit 1
+          fi
+      - name: Generate SHA-256 checksum
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+        run: |
+          set -euo pipefail
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$ASSET" > "${ASSET}.sha256"
+          else
+            shasum -a 256 "$ASSET" > "${ASSET}.sha256"
+          fi
+          cat "${ASSET}.sha256"
+      - name: Upload release asset artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.asset }}
+          path: |
+            ${{ matrix.asset }}
+            ${{ matrix.asset }}.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify checksums and build SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c ./*.sha256
+          LC_ALL=C cat ./*.sha256 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          ls -la
       - uses: softprops/action-gh-release@v2
         with:
-          files: ${{ matrix.asset }}
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
