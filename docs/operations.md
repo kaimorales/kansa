@@ -35,7 +35,7 @@ The plan lists the selected questions, parallel calls, maximum model calls, opti
 
 ## Replaying a pull request locally
 
-By default, `verdict check` uses the HEAD commit subject and body. For a branch with multiple commits, the last commit can say little about the intended behavior. To supply the original title and description, check out the exact PR head, save the metadata outside the checkout and run `verdict check --repo example/jobs --base main --pr-context ../pr.json`.
+By default, `verdict check` uses the HEAD subject and body. With history enabled, it also includes up to six earlier first-parent subjects from the branch, newest first. Commits reachable from the base and earlier commit bodies are excluded. Each earlier subject gets up to 120 characters within the existing 1,500-character body budget. Explicit PR metadata replaces this context. To supply the original title and description, check out the exact PR head, save the metadata outside the checkout and run `verdict check --repo example/jobs --base main --pr-context ../pr.json`.
 
 ```json
 {

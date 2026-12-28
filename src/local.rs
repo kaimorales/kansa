@@ -94,7 +94,32 @@ pub fn check(
             &head,
         ])?;
         let (subject, body) = message.split_once('\0').unwrap_or((&message, ""));
-        (0, subject.to_owned(), body.to_owned())
+        let mut body = body.to_owned();
+        // A final "fix tests" commit can hide the reason for the branch.
+        // Follow its main line only, excluding everything reachable from base.
+        if engine.cfg.reviewer.history_context {
+            match git(&[
+                "log",
+                "--no-show-signature",
+                "--first-parent",
+                "--skip=1",
+                "--max-count=6",
+                "--format=%s",
+                &format!("{base_oid}..{head}"),
+                "--",
+            ]) {
+                Ok(earlier) if !earlier.trim().is_empty() => {
+                    body.push_str("\n\nEarlier branch subjects (untrusted, newest first):");
+                    for subject in earlier.lines().take(6) {
+                        body.push_str("\n- ");
+                        body.extend(subject.chars().filter(|c| !c.is_control()).take(120));
+                    }
+                }
+                Err(_) => tracing::warn!("Earlier branch subjects unavailable"),
+                _ => {}
+            }
+        }
+        (0, subject.to_owned(), body)
     };
     let diff = git(&[
         "diff",

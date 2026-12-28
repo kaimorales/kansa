@@ -259,6 +259,14 @@ fn local_check_uses_base_conventions_and_finds_caller_without_github() {
     git(&["add", "."]);
     git(&["commit", "-m", "Fix idle worker handling"]);
     git(&["switch", "-c", "candidate"]);
+    git(&[
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Preserve queue order during idle waits",
+        "-m",
+        "PRIVATE_EARLIER_BODY",
+    ]);
     fs::write(root.join(".verdict.md"), "NEW_CANDIDATE_NOTE").unwrap();
     fs::write(
         root.join("jobs.py"),
@@ -278,7 +286,7 @@ fn local_check_uses_base_conventions_and_finds_caller_without_github() {
     git(&["switch", "candidate"]);
     let parent = Command::new("git")
         .current_dir(root)
-        .args(["rev-parse", "HEAD^"])
+        .args(["merge-base", "main", "HEAD"])
         .output()
         .unwrap();
     assert!(parent.status.success());
@@ -290,10 +298,12 @@ set -eu
 echo call >> "$0.calls"
 if grep -q 'Accept idle workers' "$1"; then
     grep -q 'Wait for a job before running it' "$1"
-    if grep -q 'HEAD_BODY_ONLY' "$1"; then exit 1; fi
+    if grep -Eq 'HEAD_BODY_ONLY|Preserve queue order during idle waits' "$1"; then exit 1; fi
 else
     grep -q 'Head commit message (untrusted)' "$1"
     grep -q 'HEAD_BODY_ONLY idle workers should wait' "$1"
+    grep -Fxq -- '- Preserve queue order during idle waits' "$1"
+    if grep -Eq 'PRIVATE_EARLIER_BODY|^- (Advance main|Allow empty queues|Fix idle worker handling)$' "$1"; then exit 1; fi
 fi
 grep -Fxq 'Always handle idle workers' "$1"
 grep -q 'Fix idle worker handling' "$1"
