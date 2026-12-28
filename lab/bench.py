@@ -593,6 +593,23 @@ def _verify_harness_units() -> list[str]:
         assert score.status == "pass" and score.strict_hit, score
     checks.append("mock_verdict_cli_plumbing")
 
+    # Controls must remain indistinguishable from the patch alone.
+    by_name = {c.name: c for c in CASES}
+    for broken, clean, dependency in (
+        ("workshop_waitlist", "clean_workshop_waitlist", "booking.py"),
+        ("print_quote_bindings", "clean_print_quote", "pricing.py"),
+    ):
+        a, b = by_name[broken], by_name[clean]
+        assert a.expect_finding and not b.expect_finding
+        assert a.candidate_commit == b.candidate_commit
+        assert a.self_test_code == b.self_test_code
+        assert dependency not in a.candidate_commit.files
+        before, after = ({name: body for commit in case.main_commits
+                          for name, body in commit.files.items()} for case in (a, b))
+        assert before.keys() == after.keys()
+        assert {name for name in before if before[name] != after[name]} == {dependency}
+    checks.append("cross_file_pair_isolation")
+
     return checks
 
 
