@@ -2,7 +2,7 @@
 //! These are leads for a reviewer, never findings or confidence scores.
 use crate::diff::{clean_diff_path, Hunk};
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct Investigation {
     pub name: &'static str,
     pub brief: String,

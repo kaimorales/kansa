@@ -21,6 +21,26 @@ impl std::fmt::Display for ModelFailure {
 }
 impl std::error::Error for ModelFailure {}
 
+#[derive(serde::Serialize)]
+pub struct IndexStats {
+    pub parsed: usize,
+    pub reused: usize,
+    pub skipped: usize,
+}
+
+#[derive(serde::Serialize)]
+pub struct ReviewPlan {
+    pub primary: String,
+    pub parallel_calls: usize,
+    pub max_calls: usize,
+    pub specialists: usize,
+    pub judge: Option<String>,
+    pub escalation: Option<String>,
+    pub syntax: Option<IndexStats>,
+    pub evidence: String,
+    pub checks: Vec<crate::investigations::Investigation>,
+}
+
 pub struct ReviewEngine {
     pub evidence_dir: std::path::PathBuf,
     pub cfg: Config,
@@ -418,23 +438,15 @@ impl ReviewEngine {
         Ok(true)
     }
 
-    pub fn analyze(
+    pub fn plan(
         &self,
         repo: &str,
         detail: &PrDetail,
         diff: &str,
         path: &Path,
-    ) -> Result<Decision> {
-        let diff_map = DiffMap::parse(diff);
-        // Write diff inside the ephemeral worktree so read-only CLI tools can read it without extra dir flags.
-        let verdict_dir = path.join(".verdict");
-        fs::create_dir(&verdict_dir)
-            .context("Review requires an unused .verdict directory in the checkout")?;
-        fs::write(verdict_dir.join("pr.diff"), diff)?;
-
-        let data_dir = std::path::absolute(self.cfg.data_dir())?;
-        let schema_path = ensure_schema_file(&data_dir)?;
-
+        diff_map: &DiffMap,
+    ) -> ReviewPlan {
+        let mut syntax = None;
         let mut memory =
             if self.cfg.reviewer.history_context && !diff_map.changed_files().is_empty() {
                 crate::context::inspect(
@@ -459,9 +471,14 @@ impl ReviewEngine {
                     path,
                     &self.evidence_dir,
                     diff_map.changed_files(),
-                    Some((&diff_map, &detail.base_ref_oid)),
+                    Some((diff_map, &detail.base_ref_oid)),
                 ) {
                     Ok(index) => {
+                        syntax = Some(IndexStats {
+                            parsed: index.parsed,
+                            reused: index.reused,
+                            skipped: index.skipped,
+                        });
                         info!(
                             parsed = index.parsed,
                             reused = index.reused,
@@ -492,6 +509,51 @@ impl ReviewEngine {
         } else {
             vec![]
         };
+        let specialists = cfg.specialists.min(plan.len());
+        let calls = 1 + specialists;
+        ReviewPlan {
+            primary: cfg.model.clone(),
+            specialists,
+            parallel_calls: calls,
+            max_calls: calls
+                + usize::from(specialists > 0)
+                + usize::from(self.cfg.escalation.enabled),
+            judge: (specialists > 0)
+                .then(|| cfg.judge_model.clone().unwrap_or_else(|| cfg.model.clone())),
+            escalation: self
+                .cfg
+                .escalation
+                .enabled
+                .then(|| self.cfg.escalation.model.clone()),
+            evidence: memory,
+            checks: plan,
+            syntax,
+        }
+    }
+
+    pub fn analyze(
+        &self,
+        repo: &str,
+        detail: &PrDetail,
+        diff: &str,
+        path: &Path,
+    ) -> Result<Decision> {
+        let diff_map = DiffMap::parse(diff);
+        // Write diff inside the ephemeral worktree so read-only CLI tools can read it without extra dir flags.
+        let verdict_dir = path.join(".verdict");
+        fs::create_dir(&verdict_dir)
+            .context("Review requires an unused .verdict directory in the checkout")?;
+        fs::write(verdict_dir.join("pr.diff"), diff)?;
+
+        let data_dir = std::path::absolute(self.cfg.data_dir())?;
+        let schema_path = ensure_schema_file(&data_dir)?;
+
+        let ReviewPlan {
+            evidence: memory,
+            checks: plan,
+            ..
+        } = self.plan(repo, detail, diff, path, &diff_map);
+        let cfg = &self.cfg.reviewer;
         for task in &plan {
             info!(focus = task.name, "Selected investigation");
         }

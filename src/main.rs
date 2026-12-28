@@ -44,6 +44,9 @@ struct Cli {
 enum Commands {
     /// Review the committed branch locally, with no GitHub requests or posts
     Check {
+        /// Inspect evidence and the call budget without running any model
+        #[arg(long, conflicts_with = "fail_on")]
+        explain: bool,
         /// Explicit owner/repo for matching local human feedback
         #[arg(long)]
         repo: Option<String>,
@@ -141,6 +144,7 @@ fn main() -> Result<()> {
             feedback::run(&cfg.data_dir(), args)
         }
         Commands::Check {
+            explain,
             repo,
             base,
             json,
@@ -159,6 +163,7 @@ fn main() -> Result<()> {
                 &engine,
                 repo.as_deref().unwrap_or("local"),
                 &base,
+                explain,
                 json,
                 fail_on.as_deref(),
             )?;

@@ -165,6 +165,20 @@ echo '{"summary":"verified clean","verdict":"approve","findings":[]}'
     assert!(note.status.success(), "{:?}", note.stderr);
     let args = ["check", "--repo", "example/rates", "--json"];
     fs::write(store.join("expect"), "").unwrap();
+    let preview = run(&["check", "--repo", "example/rates", "--explain", "--json"]);
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(plan["plan"]["parallel_calls"], 2);
+    assert_eq!(plan["plan"]["max_calls"], 3);
+    assert!(plan["plan"]["evidence"]
+        .as_str()
+        .unwrap()
+        .contains("integer fixtures"));
+    assert!(!store.join("calls").exists());
     let out = run(&args);
     assert!(
         out.status.success(),

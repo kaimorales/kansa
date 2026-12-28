@@ -7,6 +7,7 @@ pub fn check(
     engine: &ReviewEngine,
     repo: &str,
     base: &str,
+    explain: bool,
     json: bool,
     fail_on: Option<&str>,
 ) -> Result<bool> {
@@ -97,6 +98,53 @@ pub fn check(
             .filter(|l| l.starts_with('-') && !l.starts_with("--- "))
             .count() as u64,
     };
+    if explain {
+        let diff_map = crate::diff::DiffMap::parse(&diff);
+        let plan = engine.plan(repo, &detail, &diff, &path, &diff_map);
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "head":head,"base":detail.base_ref_oid,"repo":repo,"plan":plan
+                }))?
+            );
+        } else {
+            println!(
+                "{}..{} · {} changed files · no models invoked",
+                &detail.base_ref_oid[..8],
+                &head[..8],
+                detail.changed_files
+            );
+            println!(
+                "{} · {} parallel call(s), {} maximum including verification and escalation",
+                plan.primary, plan.parallel_calls, plan.max_calls
+            );
+            if let Some(index) = plan.syntax {
+                println!(
+                    "Index · {} parsed, {} reused, {} skipped",
+                    index.parsed, index.reused, index.skipped
+                );
+            }
+            for (i, t) in plan.checks.iter().enumerate() {
+                let role = if i < plan.specialists {
+                    "specialist"
+                } else {
+                    "primary"
+                };
+                println!("\n{} ({role})\n{}", t.name, t.brief);
+            }
+            if let Some(judge) = plan.judge {
+                println!("\nVerifier if proposals exist · {judge}");
+            }
+            if let Some(model) = plan.escalation {
+                println!("Escalation if triggered · {model}");
+            }
+            if !plan.evidence.is_empty() {
+                println!("\n{}", plan.evidence);
+            }
+        }
+        return Ok(false);
+    }
     let mut d = engine.analyze(repo, &detail, &diff, &path)?;
     d.filter(&Default::default(), engine.cfg.reviewer.max_comments);
     if json {
