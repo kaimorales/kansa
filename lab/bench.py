@@ -274,11 +274,14 @@ def build_verdict_cmd(
     verdict_bin: str,
     config_path: str | None,
     base_branch: str,
+    review_mode: str | None = None,
 ) -> list[str]:
     cmd = [os.path.abspath(verdict_bin)]
     if config_path:
         cmd.extend(["--config", os.path.abspath(config_path)])
     cmd.extend(["check", "--base", base_branch, "--json"])
+    if review_mode:
+        cmd.extend(["--mode", review_mode])
     return cmd
 
 
@@ -289,6 +292,7 @@ def run_verdict_case(
     base_branch: str,
     timeout_secs: int,
     keep_repos: bool,
+    review_mode: str | None = None,
 ) -> tuple[CaseScore, str | None]:
     tmp_root = Path(tempfile.mkdtemp(prefix=f"verdict-lab-{case.name}-"))
     repo_dir = tmp_root / case.name
@@ -296,7 +300,7 @@ def run_verdict_case(
     t0 = time.monotonic()
     try:
         materialize_repo(case, repo_dir, base_branch=base_branch)
-        cmd = build_verdict_cmd(verdict_bin, config_path, base_branch)
+        cmd = build_verdict_cmd(verdict_bin, config_path, base_branch, review_mode)
         try:
             proc = subprocess.run(
                 cmd,
@@ -591,6 +595,10 @@ def _verify_harness_units() -> list[str]:
             keep_repos=False,
         )
         assert score.status == "pass" and score.strict_hit, score
+        for mode in ("fast", "verified", "deep"):
+            args = parse_args(["--verdict", str(mock_bin), "--review-mode", mode])
+            command = build_verdict_cmd(args.verdict, None, args.base, args.review_mode)
+            assert command[1:] == ["check", "--base", "main", "--json", "--mode", mode]
     checks.append("mock_verdict_cli_plumbing")
 
     # Controls must remain indistinguishable from the patch alone.
@@ -713,6 +721,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Base git branch name to create and pass to `verdict check --base` (default: main).",
     )
     parser.add_argument(
+        "--review-mode", choices=("fast", "verified", "deep"),
+        help="Choose a Verdict call budget. Defaults to the configured reviewer settings.",
+    )
+    parser.add_argument(
         "--case",
         action="append",
         dest="cases",
@@ -799,6 +811,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             base_branch=args.base,
             timeout_secs=args.timeout,
             keep_repos=args.keep_repos,
+            review_mode=args.review_mode,
         )
         scores.append(score)
         if kept:
@@ -808,6 +821,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.json:
         payload: dict[str, Any] = {
             "mode": "benchmark",
+            "review_mode": args.review_mode,
             "summary": summary,
             "cases": [asdict(s) for s in scores],
         }
@@ -815,6 +829,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             payload["kept_repos"] = kept_repos
         print(json.dumps(payload, indent=2))
     else:
+        if args.review_mode:
+            print(f"Review mode: {args.review_mode}")
         print_human_report(scores, summary, kept_repos)
 
     return 0 if summary["errors"] == 0 else 1

@@ -51,7 +51,19 @@ python3 lab/bench.py \
   --config /abs/path/to/config.toml
 ```
 
-For each selected case, `bench.py` executes:
+Use `--review-mode fast`, `--review-mode verified`, or `--review-mode deep` to compare call budgets without editing the config. Keep the same binary, model, effort, and cases. The JSON field `review_mode` records the override or `null` when omitted. Set `--timeout` high enough for the whole review including checkout and verification. The default 300 seconds applies to the entire case.
+
+For a quick comparison, use one patch in two different caller contexts. The following runs up to twelve model calls across three modes.
+
+```sh
+for mode in fast verified deep; do
+  python3 lab/bench.py --verdict target/release/verdict --timeout 750 \
+    --case workshop_waitlist,clean_workshop_waitlist --review-mode "$mode" \
+    --json > "review-$mode.json" || break
+done
+```
+
+For each selected case without an override, `bench.py` executes:
 
 ```text
 /abs/path/to/verdict --config /abs/path/to/config.toml check --base main --json
