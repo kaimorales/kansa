@@ -81,22 +81,50 @@ fn clipped(line: &str, n: usize) -> String {
     line.chars().filter(|c| !c.is_control()).take(n).collect()
 }
 
-// Treat the inverse of an earlier edit as a lead. Enforce a minimum match
-// to avoid making a story out of repeated braces or formatting.
-fn restored_lines(patch: &str, prior: &str) -> Vec<String> {
-    let removed: BTreeSet<_> = patch
-        .lines()
-        .filter_map(|l| l.strip_prefix('-'))
-        .map(str::trim)
-        .filter(|l| l.len() >= 12 && !l.starts_with("-- ") && l.chars().any(char::is_alphabetic))
-        .collect();
-    prior
-        .lines()
-        .filter_map(|l| l.strip_prefix('+'))
-        .map(str::trim)
-        .filter(|l| removed.contains(l))
+// Compare the PR's old paths to the earlier commit's new paths. This
+// keeps a rename in the PR connected to the file it replaced.
+fn edits(diff: &str, additions: bool) -> BTreeMap<String, BTreeSet<&str>> {
+    use crate::diff::{clean_diff_path, Hunk};
+    let (header, prefix, sign) = if additions {
+        ("+++ ", "b/", '+')
+    } else {
+        ("--- ", "a/", '-')
+    };
+    let mut result = BTreeMap::<String, BTreeSet<&str>>::new();
+    let mut path: Option<String> = None;
+    let mut hunk: Option<Hunk> = None;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            path = None;
+            hunk = None;
+        } else if line.starts_with("@@ ") {
+            hunk = Hunk::parse(line);
+        } else if let Some(active) = hunk.as_mut().filter(|h| !h.done()) {
+            active.consume(line);
+            if let (Some(file), Some(text)) = (&path, line.strip_prefix(sign)) {
+                let text = text.trim();
+                if text.len() >= 12 && text.chars().any(char::is_alphabetic) {
+                    result.entry(file.clone()).or_default().insert(text);
+                }
+            }
+        } else if let Some(raw) = line.strip_prefix(header) {
+            path = clean_diff_path(raw, prefix);
+        }
+    }
+    result
+}
+
+fn restored_lines(removed: &BTreeMap<String, BTreeSet<&str>>, prior: &str) -> Vec<String> {
+    let added = edits(prior, true);
+    added
+        .iter()
+        .filter_map(|(path, lines)| Some((path, lines, removed.get(path)?)))
+        .flat_map(|(path, lines, deleted)| {
+            lines
+                .intersection(deleted)
+                .map(move |line| format!("{} | {}", clipped(path, 160), clipped(line, 180)))
+        })
         .take(4)
-        .map(|l| clipped(l, 180))
         .collect()
 }
 
@@ -155,6 +183,7 @@ pub fn inspect(
     });
     let mut history = Vec::new();
     let mut inverse = Vec::new();
+    let removed = diff.map(|s| edits(s, false)).unwrap_or_default();
     let mut related = BTreeMap::<String, usize>::new();
     for (sha, subject) in commits.into_iter().take(8) {
         let touched = git.read(&["diff-tree", "--no-commit-id", "--name-only", "-r", sha])?;
@@ -162,20 +191,22 @@ pub fn inspect(
         if files.len() > 30 {
             continue;
         }
-        if let Some(patch) = diff.filter(|_| inverse.len() < 3) {
+        if !removed.is_empty() && inverse.len() < 3 {
             let mut show = vec![
                 "show",
                 "--format=",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
                 "-U0",
                 sha,
                 "--",
             ];
             show.extend(&targets);
             let previous = git.read(&show)?;
-            let overlap = restored_lines(patch, &previous);
+            let overlap = restored_lines(&removed, &previous);
             if !overlap.is_empty() {
                 inverse.push(format!(
                     "{} {}\n{}",
@@ -277,10 +308,28 @@ fn finds_function_names_in_diff_hunk_headers() {
 
 #[test]
 fn inverse_changes_need_substantive_exact_matches() {
-    let old = "+   save_invoice(invoice)?;\n+}\n+other();";
-    assert_eq!(
-        restored_lines("-save_invoice(invoice)?;\n-}", old),
-        vec!["save_invoice(invoice)?;"]
+    let old = "+++ b/ledger.rs\n@@ -0,0 +1,3 @@\n+   save_invoice(invoice)?;\n+}\n+other();";
+    let removed = edits(
+        "--- a/ledger.rs\n+++ b/new.rs\n@@ -5,2 +4,0 @@\n-save_invoice(invoice)?;\n-}",
+        false,
     );
-    assert!(restored_lines("-save_invoice(other)?;\n-}", old).is_empty());
+    assert_eq!(
+        restored_lines(&removed, old),
+        vec!["ledger.rs | save_invoice(invoice)?;"]
+    );
+    assert!(restored_lines(&removed, &old.replace("ledger.rs", "other.rs")).is_empty());
+    assert!(restored_lines(&removed, &old.replace("(invoice)", "(other)")).is_empty());
+}
+
+#[test]
+fn inverse_changes_ignore_headers_and_duplicate_matches() {
+    let patch = "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -2,3 +1,0 @@\n--- a/different-file.rs\n-save_invoice(invoice)?;\n-save_invoice(invoice)?;\n";
+    let prior =
+        "+++ b/src/a.rs\n@@ -0,0 +1,2 @@\n+save_invoice(invoice)?;\n+save_invoice(invoice)?;\n";
+    let removed = edits(patch, false);
+    assert_eq!(
+        restored_lines(&removed, prior),
+        vec!["src/a.rs | save_invoice(invoice)?;"]
+    );
+    assert!(edits("--- a/long_file_name.rs\n+++ b/long_file_name.rs\n", false).is_empty());
 }
