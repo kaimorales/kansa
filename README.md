@@ -62,7 +62,7 @@ verdict check --mode verified
 verdict check --mode deep --explain
 ```
 
-`--explain` previews the plan without calling a model. Remove it to run the review. The modes share your configured model. Both Verified and Deep have two sequential stages, so the extra call in Deep does not necessarily add another full wait.
+`--explain` shows the mode, backend, model, effort and call budget without spending tokens. Remove it to run the review. **Fast makes one call at your configured effort.** If you're using Codex at `xhigh`, Fast still uses `xhigh`. Verified and Deep each have two sequential stages because Deep starts both reviewers in parallel.
 
 Set `mode = "verified"` under `[reviewer]` to save a preference. Omitting the mode preserves existing settings. See [review budgets](docs/operations.md#review-budgets) for automatic reviews and custom routing.
 

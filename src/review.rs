@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{BackendKind, Config};
 use crate::decision::Decision;
 use crate::diff::DiffMap;
 use crate::git::GitWorkspace;
@@ -32,6 +32,8 @@ pub struct IndexStats {
 pub struct ReviewPlan {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<crate::config::ReviewMode>,
+    pub backend: BackendKind,
+    pub effort: Option<String>,
     pub primary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub second_model: Option<String>,
@@ -44,6 +46,10 @@ pub struct ReviewPlan {
     pub trace_mode: crate::trace::Mode,
     pub judge: Option<String>,
     pub escalation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub escalation_backend: Option<BackendKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub escalation_effort: Option<String>,
     pub syntax: Option<IndexStats>,
     pub evidence: String,
     pub checks: Vec<crate::investigations::Investigation>,
@@ -544,8 +550,12 @@ impl ReviewEngine {
         if self.cfg.escalation.enabled {
             stage_timeouts_secs.push(self.cfg.escalation.timeout_secs);
         }
+        let escalation = &self.cfg.escalation;
+        let escalation_backend = escalation.enabled.then_some(escalation.backend);
         ReviewPlan {
             primary: cfg.model.clone(),
+            backend: cfg.backend,
+            effort: forwarded_effort(cfg.backend, cfg.effort.as_deref()),
             mode: cfg.mode,
             second_model: cfg.peer().map(str::to_owned),
             specialists,
@@ -559,11 +569,10 @@ impl ReviewEngine {
             max_calls: calls + stage_timeouts_secs.len() - 1,
             stage_timeouts_secs,
             judge: verify.then(|| cfg.judge_model.clone().unwrap_or_else(|| cfg.model.clone())),
-            escalation: self
-                .cfg
-                .escalation
-                .enabled
-                .then(|| self.cfg.escalation.model.clone()),
+            escalation: escalation.enabled.then(|| escalation.model.clone()),
+            escalation_backend,
+            escalation_effort: escalation_backend
+                .and_then(|backend| forwarded_effort(backend, escalation.effort.as_deref())),
             evidence: memory,
             checks: plan,
             syntax,
@@ -590,6 +599,8 @@ impl ReviewEngine {
         let ReviewPlan {
             evidence: memory,
             checks: plan,
+            effort,
+            escalation_effort,
             ..
         } = self.plan(repo, detail, diff, path, &diff_map);
         let cfg = &self.cfg.reviewer;
@@ -609,7 +620,7 @@ impl ReviewEngine {
             backend: self.cfg.reviewer.backend,
             bin: self.cfg.reviewer.bin.clone(),
             model: self.cfg.reviewer.model.clone(),
-            effort: self.cfg.reviewer.effort.clone(),
+            effort,
             timeout_secs: self.cfg.reviewer.timeout_secs,
             custom_command: self.cfg.reviewer.custom_command.clone(),
         };
@@ -649,7 +660,7 @@ impl ReviewEngine {
                 backend: self.cfg.escalation.backend,
                 bin: self.cfg.escalation.bin.clone(),
                 model: self.cfg.escalation.model.clone(),
-                effort: self.cfg.escalation.effort.clone(),
+                effort: escalation_effort,
                 timeout_secs: self.cfg.escalation.timeout_secs,
                 custom_command: self.cfg.escalation.custom_command.clone(),
             };
@@ -815,6 +826,17 @@ fn build_review_prompt(
     }
 
     prompt
+}
+
+// Describe the option Verdict sends, never a guess about the CLI's own default.
+fn forwarded_effort(backend: BackendKind, configured: Option<&str>) -> Option<String> {
+    match backend {
+        BackendKind::Agy | BackendKind::Codex => configured
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
+        BackendKind::Claude | BackendKind::Custom => None,
+    }
 }
 
 fn format_model_label(model: &str, effort: Option<&str>) -> String {

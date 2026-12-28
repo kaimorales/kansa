@@ -167,7 +167,9 @@ verdict review owner/project#42 --mode verified --dry-run
 
 The first command previews the evidence, model and maximum number of calls. The JSON field `plan.stage_timeouts_secs` lists sequential model timeouts. With a 300-second timeout, Deep shows `[300, 300]` because the two initial calls overlap. These limits exclude local work and do not predict typical latency. The second inspects a PR without posting a comment. Automatic polling still applies your normal eligibility, repeat suppression and delivery rules. Switching mode alone does not force a previously reviewed commit to run again.
 
-- **Fast** runs the primary once.
+In the preview, `plan.backend` names the reviewer CLI and `plan.effort` shows the requested effort Verdict sends to Codex or Antigravity. A null value means Verdict leaves effort to the backend. This includes Claude and custom commands. The preview cannot resolve a CLI's defaults. Peers and verification share the reviewer's effort. A separately configured escalation has its own `plan.escalation_backend` and, when forwarded, `plan.escalation_effort`.
+
+- **Fast** runs the primary once at the configured effort.
 - **Verified** runs the primary and then checks its proposals against source. The verifier also checks for missed behavior when the proposal list is empty.
 - **Deep** starts two independent calls with the same configured model and prompt, then verifies the combined evidence. Use a named CLI backend. Codex and Claude also accept the starter `default` model. Two runs can make the same mistake.
 

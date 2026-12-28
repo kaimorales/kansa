@@ -916,6 +916,57 @@ fn review_mode(mode: &str) -> tempfile::TempDir {
 }
 
 #[test]
+fn previews_report_only_effort_forwarded_to_each_backend() {
+    let tmp = fixture(None);
+    let dir = tmp.path();
+    let cfg = dir.join("config.toml");
+    let base = fs::read_to_string(&cfg).unwrap();
+    for (backend, effort, expected) in [
+        ("custom", "high", Value::Null),
+        ("claude", "high", Value::Null),
+        ("agy", " high ", json!("high")),
+        ("codex", "  ", Value::Null),
+    ] {
+        let text = base.replace("backend='custom'", &format!("backend='{backend}'"));
+        fs::write(&cfg, format!("{text}\neffort='{effort}'\n[escalation]\nenabled=true\nbackend='codex'\neffort='low'\n")).unwrap();
+        let out = success(check(dir, &["--explain"]));
+        let plan = &out["plan"];
+        assert_eq!(plan["backend"], backend);
+        assert_eq!(plan.get("effort"), Some(&expected));
+        assert_eq!(plan["escalation_backend"], "codex");
+        assert_eq!(plan["escalation_effort"], "low");
+    }
+    assert!(!dir.join("calls").exists());
+    fs::write(&cfg, format!("{base}\neffort='xhigh'\n")).unwrap();
+    fs::write(
+        dir.join("prompt.md.json"),
+        json!({"summary":"OK","verdict":"approve","findings":[]}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(success(check(dir, &[]))["model"], "fixture");
+}
+
+#[test]
+fn text_preview_distinguishes_fast_mode_from_model_and_effort() {
+    let tmp = review_mode("deep");
+    let dir = tmp.path();
+    let out = Command::new(env!("CARGO_BIN_EXE_verdict"))
+        .current_dir(dir.join("repo"))
+        .arg("--config")
+        .arg(dir.join("config.toml"))
+        .args(["check", "--mode", "fast", "--explain"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("Fast · Codex · repeat · effort xhigh"),
+        "{text}"
+    );
+    assert!(text.lines().any(|line| line == "1 model call"));
+}
+
+#[test]
 fn review_modes_plan_saved_settings_and_cli_overrides_without_persisting() {
     let cases = [
         ("fast", 1, 1, Value::Null),
@@ -931,6 +982,10 @@ fn review_modes_plan_saved_settings_and_cli_overrides_without_persisting() {
         let preview = success(check(dir, &["--explain", "--mode", mode]));
         let plan = &preview["plan"];
         assert_eq!(plan["mode"], *mode);
+        assert_eq!(plan["backend"], "codex");
+        assert_eq!(plan["effort"], "xhigh");
+        assert!(plan.get("escalation_backend").is_none());
+        assert!(plan.get("escalation_effort").is_none());
         assert_eq!(plan["parallel_calls"], *parallel);
         assert_eq!(plan["max_calls"], *max);
         let stages = if *mode == "fast" {

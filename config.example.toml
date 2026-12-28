@@ -67,7 +67,9 @@ model = "gemini-helium"
 # Preview with verdict check --mode deep --explain
 # mode = "verified"
 
-# Optional effort/thinking level ("low", "medium", "high", "xhigh").
+# Optional effort for agy and codex ("low", "medium", "high", "xhigh").
+# Fast, Verified and Deep use this same setting. Claude and custom commands
+# manage their own effort.
 effort = "xhigh"
 
 # Timeout for each individual model call, in seconds.

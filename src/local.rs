@@ -254,10 +254,20 @@ pub fn check(
                 &head[..8],
                 detail.changed_files
             );
+            let mode = plan
+                .mode
+                .map_or_else(|| "Custom routing".to_owned(), |m| format!("{m:?}"));
             println!(
-                "{} · {} parallel call(s), {} maximum including verification and escalation",
-                plan.primary, plan.parallel_calls, plan.max_calls
+                "{mode} · {:?} · {} · effort {}",
+                plan.backend,
+                plan.primary,
+                plan.effort.as_deref().unwrap_or("set by backend")
             );
+            match (plan.max_calls, plan.parallel_calls) {
+                (1, _) => println!("1 model call"),
+                (max, 1) => println!("Up to {max} model calls in sequence"),
+                (max, parallel) => println!("Up to {max} model calls · {parallel} in parallel"),
+            }
             let stages = plan
                 .stage_timeouts_secs
                 .iter()
@@ -304,8 +314,13 @@ pub fn check(
                     println!("\nVerifier if proposals exist · {judge}");
                 }
             }
-            if let Some(model) = plan.escalation {
-                println!("Escalation if triggered · {model}");
+            if let (Some(model), Some(backend)) = (plan.escalation, plan.escalation_backend) {
+                println!(
+                    "Escalation if triggered · {backend:?} · {model} · effort {}",
+                    plan.escalation_effort
+                        .as_deref()
+                        .unwrap_or("set by backend")
+                );
             }
             if !plan.evidence.is_empty() {
                 println!("\n{}", plan.evidence);
