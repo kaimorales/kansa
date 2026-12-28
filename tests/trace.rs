@@ -228,3 +228,99 @@ fn verify_never_falls_back_to_a_clean_primary_when_judge_omits_traces() {
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
 }
+
+#[test]
+fn links_survive_priority_sorting_and_confidence_filtering() {
+    let temp = fixture(Some("record"));
+    let store = temp.path();
+    let mut reply = clean();
+    let row = json!({"path":"rates.py","line":2,"severity":"low","confidence":0.5,"title":"Lost part","body":"Fractional part is discarded."});
+    let mut urgent = row.clone();
+    urgent["title"] = json!("Other finding");
+    urgent["confidence"] = json!(0.99);
+    urgent["severity"] = json!("high");
+    reply["findings"] = json!([row, urgent]);
+    reply["traces"][0]["outcome"] = json!("fails");
+    reply["traces"][0]["observed"] = json!("37");
+    reply["traces"][0]["expected"] = json!("37.9");
+    reply["traces"][0]["finding"] = json!(1);
+    fs::write(store.join("prompt.md.json"), reply.to_string()).unwrap();
+    let value = success(check(store, &[]));
+    assert_eq!(value["verdict"], "comment");
+    assert_eq!(value["traces"][0]["finding"], 2);
+    assert_eq!(value["items"][1]["finding"]["title"], "Lost part");
+    assert!(value["items"][1]["withheld"].is_string());
+}
+
+#[test]
+fn unknown_is_not_approval_and_removed_evidence_must_be_a_deletion() {
+    let temp = fixture(Some("record"));
+    let store = temp.path();
+    let mut reply = clean();
+    reply["traces"][0]["outcome"] = json!("unknown");
+    reply["traces"][0]["evidence"] = json!("base:rates.py:2");
+    fs::write(store.join("prompt.md.json"), reply.to_string()).unwrap();
+    let value = success(check(store, &[]));
+    assert_eq!(value["verdict"], "comment");
+    assert_eq!(value["traces"][0]["outcome"], "unknown");
+    reply["traces"][0]["evidence"] = json!("base:rates.py:1");
+    fs::write(store.join("prompt.md.json"), reply.to_string()).unwrap();
+    assert!(!check(store, &[]).status.success());
+}
+
+#[test]
+fn malformed_or_misassigned_examples_cannot_clear_a_review() {
+    let temp = fixture(Some("verify"));
+    let store = temp.path();
+    let sample = clean()["traces"][0].clone();
+    for examples in [
+        json!([]),
+        json!([sample, sample]),
+        json!([["boundaries", "x", "i", "y", "z", "rates.py:2", "holds", 0]]),
+    ] {
+        let mut reply = clean();
+        reply["traces"] = examples;
+        fs::write(store.join("prompt.md.json"), reply.to_string()).unwrap();
+        assert!(!check(store, &[]).status.success());
+    }
+    for (field, value) in [
+        ("finding", json!(1)),
+        ("outcome", json!("fails")),
+        ("check", json!("contracts")),
+        ("input", json!(" ")),
+        ("intermediate", json!("x".repeat(401))),
+        ("evidence", json!("rates.py:0")),
+    ] {
+        let mut reply = clean();
+        reply["traces"][0][field] = value;
+        fs::write(store.join("prompt.md.json"), reply.to_string()).unwrap();
+        assert!(!check(store, &[]).status.success());
+    }
+    assert!(!store.join("judge.md").exists());
+}
+
+#[test]
+fn trace_verification_shares_a_single_judge_with_specialists() {
+    let temp = fixture(Some("verify"));
+    let store = temp.path();
+    let config = store.join("config.toml");
+    let settings = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{settings}\nspecialists=1\n")).unwrap();
+    let plan = success(check(store, &["--explain"]));
+    assert_eq!(plan["plan"]["max_calls"], 3);
+    let mut general = clean();
+    general.as_object_mut().unwrap().remove("traces");
+    fs::write(store.join("prompt.md.json"), general.to_string()).unwrap();
+    for response in ["specialist-0.md.json", "judge.md.json"] {
+        fs::write(store.join(response), clean().to_string()).unwrap();
+    }
+    let result = success(check(store, &[]));
+    assert_eq!(result["traces"], clean()["traces"]);
+    assert!(schema(store, "prompt.md")["properties"]
+        .get("traces")
+        .is_none());
+    assert_eq!(schema(store, "specialist-0.md"), schema(store, "judge.md"));
+    let calls = fs::read_to_string(store.join("calls")).unwrap();
+    assert_eq!(calls.lines().count(), 3);
+    assert!(calls.ends_with("judge.md\n"));
+}

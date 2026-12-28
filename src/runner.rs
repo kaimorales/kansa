@@ -49,7 +49,7 @@ pub struct ReviewOutput {
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "objects"
+        deserialize_with = "examples"
     )]
     pub traces: Vec<crate::trace::Example>,
 }
@@ -99,6 +99,18 @@ fn objects<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 ) -> Result<Vec<T>, D::Error> {
     let rows = Vec::<Object<T>>::deserialize(de)?;
     Ok(rows.into_iter().map(|Object(row)| row).collect())
+}
+
+// Absence uses the legacy response format. An explicit empty array does
+// not satisfy any assigned check, or belong to the legacy schema.
+fn examples<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Vec<crate::trace::Example>, D::Error> {
+    let rows = objects(de)?;
+    if rows.is_empty() || rows.len() > 3 {
+        return Err(serde::de::Error::custom("expected one to three examples"));
+    }
+    Ok(rows)
 }
 
 // Some local CLIs quote JSON numbers even under a schema. Accept exact

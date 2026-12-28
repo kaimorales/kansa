@@ -60,6 +60,15 @@ impl Decision {
                     + 1;
             }
         }
+        let verdict = if output.verdict == "approve"
+            && traces
+                .iter()
+                .any(|t| t.outcome != crate::trace::Outcome::Holds)
+        {
+            "comment".to_owned()
+        } else {
+            output.verdict
+        };
         let items = indexed
             .into_iter()
             .map(|(_, mut f)| {
@@ -91,7 +100,7 @@ impl Decision {
             model,
             escalated,
             summary: output.summary,
-            verdict: output.verdict,
+            verdict,
             items,
             traces,
         }
@@ -293,7 +302,7 @@ impl Decision {
             }
         }
         let label = if self.inconclusive() {
-            format!("{count} finding(s) to review. Some targeted checks were inconclusive.")
+            format!("Findings to review · {count}. Some targeted checks were inconclusive.")
         } else if self.items.iter().any(|i| i.withheld.is_some()) {
             format!(
                 "{count} finding{} to review.",
