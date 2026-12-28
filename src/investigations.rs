@@ -238,6 +238,35 @@ impl Leads {
             let write = has("write save persist commit flush publish enqueue send");
             let mut ask = |name, score, question| self.ask(row, name, score, question);
 
+            if has("infinity unlimited unbounded")
+                || has("limit attempts retries timeout max")
+                    && has("0 none null disabled")
+                    && (code.contains("??") || code.contains("||") || has("default fallback"))
+            {
+                ask("limits",9,"Trace the effective limit from its source to the loop or scheduler. Check unset, zero, and explicit overrides independently. Is there a reachable input with no remaining termination condition? Check downstream caps before reporting.");
+            }
+            if row.removed
+                && call
+                && (has("fsync fdatasync")
+                    || code.contains("sync_all(")
+                    || code.contains("sync_data("))
+            {
+                ask("durability",9,"Identify the caller that reports success. What persists after a sudden restart? Check whether another layer provides the same durability guarantee and whether the operation promises that guarantee.");
+            }
+            if has("delimiter quoted quote csv tsv tokenizer")
+                && (call || code.contains('=') || has("return"))
+            {
+                ask("records",8,"Trace a single supported record through parsing and presentation. Compare quoted empty fields, a final separator and a range ending exactly at a record boundary. Verify the actual format contract before claiming a missing or extra row.");
+            }
+            if has("portal") || code.contains("z-index:") || code.contains("position: fixed") {
+                ask("navigation",9,"Trace a nested interaction from its trigger to where it actually mounts, including any portal. Compare the stacking contexts of the trigger, backdrop and popup at a real viewport. Check for an existing container override or top-layer behavior.");
+            }
+            if (has("render template substitute replace") || code.contains(".sub("))
+                && near("template renderer render pattern regex match find search")
+                && call
+            {
+                ask("transformation",7,"Follow an input whose rendered or substituted value differs from its original text. Check decisions made before expansion against the actual output and the next consumer. Which concrete supported input would change behavior?");
+            }
             if (call && has("retry backoff rollback fsync checkpoint persist commit"))
                 || write && call && near("await transaction batch pending error finally failed")
                 || near("retry retries checkpoint replay")
@@ -356,6 +385,32 @@ mod tests {
 "#;
         assert!(plan(patch).is_empty());
         assert!(plan("+++ b/x.py\n@@ -1 +1 @@\n-  return int(raw)\n+return int(raw)").is_empty());
+    }
+
+    #[test]
+    fn focuses_on_data_and_lifecycle_contracts() {
+        for (before, after, expected) in [
+            ("return count", "return count ?? Infinity", "limits"),
+            ("out.sync_all()?", "out.close()?", "durability"),
+            (
+                "return a",
+                "return parseDelimited(csv, delimiter)",
+                "records",
+            ),
+            (
+                "return x",
+                "return createPortal(dialog, document.body)",
+                "navigation",
+            ),
+            (
+                "return template",
+                "return pattern.sub(text, template)",
+                "transformation",
+            ),
+        ] {
+            let patch = format!("+++ b/app.ts\n@@ -1 +1 @@\n-{before}\n+{after}");
+            assert_eq!(plan(&patch)[0].name, expected, "{patch}");
+        }
     }
 
     #[test]
