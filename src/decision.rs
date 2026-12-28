@@ -42,7 +42,6 @@ impl Decision {
         diff: &DiffMap,
         threshold: f64,
     ) -> Self {
-        let mut seen = HashSet::new();
         output.findings.sort_by(|a, b| {
             rank(&a.severity)
                 .cmp(&rank(&b.severity))
@@ -57,8 +56,6 @@ impl Decision {
                 f.path = anchor.unwrap_or_else(|| normalize_rel_path(&f.path));
                 let withheld = if f.confidence < threshold {
                     Some(format!("Below {:.0}% confidence", threshold * 100.))
-                } else if !seen.insert((f.path.clone(), f.line, f.title.to_lowercase())) {
-                    Some("Duplicate".to_owned())
                 } else {
                     None
                 };
@@ -90,28 +87,51 @@ impl Decision {
     /// Check evidence against committed blobs, without traversing checkout
     /// symlinks. Repair a misplaced citation only on a unique literal match.
     pub fn validate_sources(&mut self, bin: &str, dir: &std::path::Path, diff: &DiffMap) {
+        self.verify(diff, |path| crate::context::source(bin, dir, path).ok());
+    }
+
+    fn verify(&mut self, diff: &DiffMap, load: impl Fn(&str) -> Option<(String, bool)>) {
         let mut files = std::collections::HashMap::new();
+        let mut repairs = std::collections::BTreeMap::new();
         for item in self.items.iter_mut().filter(|i| i.withheld.is_none()) {
+            item.line_verified = false;
+            item.inline = false;
+            item.code = None;
+            item.scope = None;
             let f = &mut item.finding;
             if files.len() >= 32 && !files.contains_key(&f.path) {
                 item.withheld = Some("Source verification budget".into());
                 continue;
             }
-            let src = files
-                .entry(f.path.clone())
-                .or_insert_with(|| crate::context::source(bin, dir, &f.path).ok());
-            let Some(src) = src else {
+            let src = files.entry(f.path.clone()).or_insert_with(|| load(&f.path));
+            let Some((src, truncated)) = src else {
                 item.withheld = Some("Source file unavailable".into());
                 continue;
             };
             let old = f.line;
             let lines: Vec<_> = src.lines().collect();
-            let stated = lines.get(old as usize - 1).copied();
+            let stated = old
+                .checked_sub(1)
+                .and_then(|n| lines.get(n as usize).copied());
             let quote = f
                 .source_line
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            // Beyond our bounded blob read we can still verify a complete,
+            // exact quote at its given diff location. Never guess a new line
+            // or suppress a repeat based on a partial file.
+            if *truncated && stated.is_none() {
+                if let Some(code) = diff
+                    .code(&f.path, old)
+                    .filter(|code| code.chars().count() < 240 && Some(code.trim()) == quote)
+                {
+                    item.inline = true;
+                    item.line_verified = true;
+                    item.code = Some(code);
+                    continue;
+                }
+            }
             let evidence = quote.or_else(|| stated.map(str::trim));
             let mut at = stated.map(|_| old);
             if let Some(text) = evidence {
@@ -121,9 +141,8 @@ impl Decision {
                     .filter(|(_, l)| l.trim() == text)
                     .map(|(n, _)| n);
                 let index = hits.next();
-                let unique = index.filter(|_| {
-                    hits.next().is_none() && text.len() >= 8 && src.len() < 128 * 1024 - 512
-                });
+                let unique =
+                    index.filter(|_| !*truncated && text.len() >= 8 && hits.next().is_none());
                 if quote.is_some() && stated.map(str::trim) != quote {
                     at = unique.map(|n| n as u32 + 1);
                     if at.is_none() {
@@ -132,23 +151,43 @@ impl Decision {
                     }
                 }
                 if let Some(n) = unique {
-                    item.scope = Some(lines[n.saturating_sub(2)..n].join("\n"));
+                    let scope = &lines[n.saturating_sub(2)..n];
+                    if scope.iter().all(|l| l.len() < 512) {
+                        item.scope = Some(scope.join("\n"));
+                    }
                 }
             }
             item.line_verified = at.is_some();
-            item.inline = at.is_some_and(|n| diff.right_path(&f.path, n).as_ref() == Some(&f.path));
             item.code = at.map(|n| lines[n as usize - 1].chars().take(240).collect());
+            if let Some(snippet) = at.and_then(|n| diff.code(&f.path, n)) {
+                if Some(&snippet) != item.code.as_ref() {
+                    item.withheld = Some("Diff and source disagree".into());
+                    continue;
+                }
+                item.inline = true;
+            }
             if at != Some(old) {
                 let before = format!("{}:{}", f.path, old);
                 let after = at
                     .map(|n| format!("{}:{}", f.path, n))
                     .unwrap_or_else(|| f.path.clone());
-                for text in [&mut self.summary, &mut f.title, &mut f.body] {
-                    *text = text.replace(&before, &after);
+                for text in [&mut f.title, &mut f.body] {
+                    repair_citations(text, [(&before, &after)]);
                 }
+                repairs
+                    .entry(before)
+                    .and_modify(|target| {
+                        // If one original location has competing corrections,
+                        // retain only the filename in the shared summary.
+                        if *target != after {
+                            *target = f.path.clone();
+                        }
+                    })
+                    .or_insert(after);
                 f.line = at.unwrap_or(old);
             }
         }
+        repair_citations(&mut self.summary, &repairs);
     }
 
     pub fn blocks(&self, level: &str) -> bool {
@@ -177,8 +216,16 @@ impl Decision {
     /// before applying the cap so a repeat never crowds out a new finding.
     pub fn filter(&mut self, previous: &HashSet<u64>, limit: usize) -> HashSet<u64> {
         let mut next = HashSet::new();
+        let mut seen = HashSet::new();
         let mut count = 0;
         for item in self.items.iter_mut().filter(|i| i.withheld.is_none()) {
+            // Only valid findings compete. Two different model citations
+            // can resolve to one line, or a bad quote can precede a good one.
+            let f = &item.finding;
+            if !seen.insert((&f.path, f.line, normalized_title(f))) {
+                item.withheld = Some("Duplicate".into());
+                continue;
+            }
             let key = item.fingerprint();
             if key.is_some_and(|k| previous.contains(&k)) {
                 item.withheld = Some("Already reported".into());
@@ -288,20 +335,63 @@ impl Item {
 
     fn fingerprint(&self) -> Option<u64> {
         use std::hash::{DefaultHasher, Hash, Hasher};
-        let line = self.code.as_ref()?.trim();
-        if line.len() < 8 || line.chars().count() >= 240 {
+        let code = self.code.as_ref()?;
+        let line = code.trim();
+        if line.len() < 8 || code.chars().count() >= 240 {
             return None;
         }
         let f = &self.finding;
-        let title = f
-            .title
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase();
+        let title = normalized_title(f);
         let mut h = DefaultHasher::new();
         (&f.path, line, title, &f.severity, self.scope.as_ref()?).hash(&mut h);
         Some(h.finish())
+    }
+}
+
+fn normalized_title(f: &Finding) -> String {
+    f.title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+// A correction to "jobs.rs:2" must not rewrite "jobs.rs:20" or
+// "other/jobs.rs:2". Leave uncertain references alone.
+fn repair_citations<'a>(
+    text: &mut String,
+    repairs: impl IntoIterator<Item = (&'a String, &'a String)>,
+) {
+    // Locate all references in the original text before applying any edit.
+    let mut edits = Vec::new();
+    for (before, after) in repairs {
+        for (at, _) in text.match_indices(before) {
+            let end = at + before.len();
+            if text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_whitespace() && !"`([{\"'".contains(c))
+                || text[end..].starts_with(char::is_alphanumeric)
+            {
+                continue;
+            }
+            edits.push((at, end, after));
+        }
+    }
+    edits.sort_unstable();
+    let mut corrected = String::new();
+    let mut start = 0;
+    for (at, end, after) in edits {
+        if at < start {
+            continue;
+        }
+        corrected.push_str(&text[start..at]);
+        corrected.push_str(after);
+        start = end;
+    }
+    if start > 0 {
+        corrected.push_str(&text[start..]);
+        *text = corrected;
     }
 }
 
@@ -377,5 +467,134 @@ mod tests {
         assert!(summary.contains("`src/checkout.ts`"));
         assert!(!summary.contains(":38"));
         assert_eq!(inline.len(), 1);
+    }
+
+    fn review(findings: Vec<Finding>, diff: &DiffMap) -> Decision {
+        let pr = serde_json::from_value(serde_json::json!({
+            "number":1, "title":"Fixture", "headRefOid":"a".repeat(40), "baseRefOid":"b".repeat(40),
+            "isCrossRepository":false, "state":"OPEN", "headRefName":"test", "baseRefName":"main"
+        }))
+        .unwrap();
+        let output = ReviewOutput {
+            summary: "Test".into(),
+            verdict: "comment".into(),
+            findings,
+        };
+        Decision::build(
+            "example/test",
+            &pr,
+            "fixture".into(),
+            false,
+            output,
+            diff,
+            0.75,
+        )
+    }
+
+    fn finding(line: u32, quote: &str) -> Finding {
+        Finding {
+            path: "jobs.rs".into(),
+            line,
+            source_line: Some(quote.into()),
+            title: "Missing retry".into(),
+            body: "Check jobs.rs:2 (jobs.rs:20, other/jobs.rs:2)".into(),
+            confidence: 0.9,
+            severity: "high".into(),
+            suggestion: None,
+        }
+    }
+
+    #[test]
+    fn deduplicates_verified_locations_after_sorting_and_repair() {
+        let diff = DiffMap::parse("+++ b/jobs.rs\n@@ -0,0 +1,2 @@\n+retry(job);\n+cancel(job);");
+        let mut bad = finding(2, "does_not_exist();");
+        bad.confidence = 1.0;
+        let mut corrected = finding(2, "retry(job);");
+        corrected.confidence = 0.95;
+        let mut duplicate = finding(1, "retry(job);");
+        duplicate.title = "missing   RETRY".into();
+        let mut other = finding(2, "cancel(job);");
+        other.title = "Unconditional cancellation".into();
+        other.severity = "medium".into();
+        let mut d = review(vec![other, duplicate, corrected, bad], &diff);
+        d.verify(&diff, |_| Some(("retry(job);\ncancel(job);".into(), false)));
+        d.filter(&HashSet::new(), 2);
+        assert_eq!(
+            d.items[0].withheld.as_deref(),
+            Some("Source quote did not match")
+        );
+        assert_eq!(d.items[2].withheld.as_deref(), Some("Duplicate"));
+        let (_, comments, count) = d.render();
+        assert_eq!(count, 2);
+        assert_eq!(comments.len(), 2);
+        assert_eq!(comments[0].line, 1);
+        assert!(comments[0]
+            .body
+            .contains("Check jobs.rs:1 (jobs.rs:20, other/jobs.rs:2)"));
+        assert_eq!(comments[1].line, 2);
+    }
+
+    #[test]
+    fn truncated_files_allow_exact_diff_anchors_but_never_inferred_unique_matches() {
+        let diff = DiffMap::parse("+++ b/jobs.rs\n@@ -0,0 +30000,1 @@\n+retry(job);");
+        let mut d = review(
+            vec![finding(100, "retry(job);"), finding(30000, "retry(job);")],
+            &diff,
+        );
+        d.verify(&diff, |_| Some(("retry(job);\n".into(), true)));
+        assert!(d.filter(&HashSet::new(), 1).is_empty());
+        assert_eq!(d.count(), 1);
+        assert!(!d.items[0].line_verified);
+        assert_eq!(d.render().1[0].line, 30000);
+    }
+
+    #[test]
+    fn repeated_code_is_not_a_unique_anchor_or_suppression_key() {
+        let diff = DiffMap::parse("+++ b/jobs.rs\n@@ -0,0 +1,2 @@\n+retry(job);\n+retry(job);");
+        let mut d = review(
+            vec![
+                finding(99, "retry(job);"),
+                finding(1, "retry(job);"),
+                finding(2, "retry(job);"),
+            ],
+            &diff,
+        );
+        d.verify(&diff, |_| Some(("retry(job);\nretry(job);".into(), false)));
+        assert!(d.filter(&HashSet::new(), 2).is_empty());
+        assert_eq!(d.count(), 2);
+        assert!(d.items[0].withheld.is_some());
+        assert_eq!(d.render().1.len(), 2);
+    }
+
+    #[test]
+    fn rejects_mismatched_inline_source() {
+        let diff = DiffMap::parse("+++ b/jobs.rs\n@@ -0,0 +1 @@\n+retry(job);");
+        let mut d = review(vec![finding(1, "cancel(job);")], &diff);
+        d.verify(&diff, |_| Some(("cancel(job);".into(), false)));
+        assert_eq!(d.count(), 0);
+        assert_eq!(
+            d.items[0].withheld.as_deref(),
+            Some("Diff and source disagree")
+        );
+    }
+
+    #[test]
+    fn indented_truncated_snippets_do_not_suppress_future_findings() {
+        let mut d = demo();
+        d.items[0].scope = Some("checkout".into());
+        d.items[0].code = Some(format!("    {}", "x".repeat(236)));
+        assert!(d.filter(&HashSet::new(), 1).is_empty());
+    }
+
+    #[test]
+    fn summary_corrections_never_rewrite_each_other() {
+        let diff = DiffMap::parse("+++ b/jobs.rs\n@@ -0,0 +1,2 @@\n+retry(job);\n+cancel(job);");
+        let mut d = review(
+            vec![finding(2, "retry(job);"), finding(1, "cancel(job);")],
+            &diff,
+        );
+        d.summary = "Retry at jobs.rs:2 then cancel at jobs.rs:1.".into();
+        d.verify(&diff, |_| Some(("retry(job);\ncancel(job);".into(), false)));
+        assert_eq!(d.summary, "Retry at jobs.rs:1 then cancel at jobs.rs:2.");
     }
 }

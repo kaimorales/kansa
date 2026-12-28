@@ -5,7 +5,6 @@ use std::collections::{HashMap, HashSet};
 /// with HTTP 422, so we validate against this map before posting.
 #[derive(Debug, Default, Clone)]
 pub struct DiffMap {
-    right_lines: HashMap<String, HashSet<u32>>,
     files: Vec<String>,
     snippets: HashMap<String, HashMap<u32, String>>,
     additions: Vec<String>,
@@ -13,112 +12,79 @@ pub struct DiffMap {
 
 impl DiffMap {
     pub fn parse(diff: &str) -> Self {
-        let mut right_lines: HashMap<String, HashSet<u32>> = HashMap::new();
-        let mut snippets: HashMap<String, HashMap<u32, String>> = HashMap::new();
-        let mut files: Vec<String> = Vec::new();
-        let mut seen_files: HashSet<String> = HashSet::new();
-
-        let mut additions = Vec::new();
-        let mut current_file: Option<String> = None;
-        let mut new_line: u32 = 0;
-        let mut in_hunk = false;
-
-        for raw_line in diff.lines() {
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-
-            if line.starts_with("diff --git ") {
-                current_file = None;
-                in_hunk = false;
+        let mut result = Self::default();
+        let mut seen = HashSet::new();
+        let mut remember = |path: String| {
+            if seen.insert(path.clone()) {
+                result.files.push(path);
+            }
+        };
+        let mut file: Option<(String, &mut HashMap<u32, String>)> = None;
+        let mut hunk: Option<Hunk> = None;
+        for line in diff.lines() {
+            if let Some(paths) = line.strip_prefix("diff --git ") {
+                file = None;
+                hunk = None;
+                // A binary or mode-only patch may have no ---/+++ headers.
+                // If the two paths differ, wait for the rename/copy headers.
+                if let Some(path) = same_path(paths) {
+                    remember(path);
+                }
                 continue;
             }
-
-            // Both sides can carry intent. Old paths inform history lookup and
-            // escalation, while only the new side can receive inline comments.
-            if !in_hunk {
-                let old = line
-                    .strip_prefix("--- ")
-                    .filter(|p| *p != "/dev/null")
-                    .map(|s| clean_diff_path(s, "a/"));
-                let moved = line
-                    .strip_prefix("rename from ")
-                    .or_else(|| line.strip_prefix("rename to "))
-                    .map(|s| clean_diff_path(s, ""));
-                if let Some(path) = old.or(moved) {
-                    if seen_files.insert(path.clone()) {
-                        files.push(path);
-                    }
+            if line.starts_with("@@ ") {
+                hunk = Hunk::parse(line);
+                continue;
+            }
+            if let Some(active) = hunk.as_mut() {
+                if line.starts_with("\\ No newline") {
                     continue;
                 }
-            }
-            if let Some(rest) = line.strip_prefix("+++ ").filter(|_| !in_hunk) {
-                in_hunk = false;
-                if rest == "/dev/null" {
-                    current_file = None;
-                } else {
-                    let path = clean_diff_path(rest, "b/");
-                    if seen_files.insert(path.clone()) {
-                        files.push(path.clone());
+                if !active.done() {
+                    let Some(new_line) = active.consume(line) else {
+                        continue;
+                    };
+                    let Some((path, snippets)) = file.as_mut() else {
+                        continue;
+                    };
+                    let text = &line[1..];
+                    if line.starts_with('+') && result.additions.len() < 50 {
+                        let text = text.trim();
+                        if (8..=180).contains(&text.len()) && path.len() <= 160 {
+                            result.additions.push(format!("{path}:{new_line} | {text}"));
+                        }
                     }
-                    right_lines.entry(path.clone()).or_default();
-                    current_file = Some(path);
+                    snippets.insert(new_line, text.chars().take(240).collect());
+                    continue;
                 }
-                continue;
+                hunk = None;
             }
-
-            if line.starts_with("@@ ") {
-                if let Some(start) = parse_hunk_new_start(line) {
-                    new_line = start;
-                    in_hunk = true;
-                } else {
-                    in_hunk = false;
+            if let Some(raw) = line.strip_prefix("+++ ") {
+                file = clean_diff_path(raw, "b/").map(|path| {
+                    remember(path.clone());
+                    let snippets = result.snippets.entry(path.clone()).or_default();
+                    (path, snippets)
+                });
+            } else if let Some(raw) = line.strip_prefix("--- ") {
+                file = None;
+                if let Some(path) = clean_diff_path(raw, "a/") {
+                    remember(path);
                 }
-                continue;
-            }
-
-            if !in_hunk {
-                continue;
-            }
-
-            let Some(ref path) = current_file else {
-                continue;
-            };
-
-            if line.starts_with('+') || line.starts_with(' ') {
-                if let Some(added) = line.strip_prefix('+') {
-                    let text = added.trim();
-                    if additions.len() < 50 && (8..=180).contains(&text.len()) && path.len() <= 160
-                    {
-                        additions.push(format!("{path}:{new_line} | {text}"));
-                    }
-                }
-                right_lines
-                    .entry(path.clone())
-                    .or_default()
-                    .insert(new_line);
-                snippets
-                    .entry(path.clone())
-                    .or_default()
-                    .insert(new_line, line[1..].chars().take(240).collect());
-                new_line = new_line.saturating_add(1);
-            } else if line.starts_with('-') && !line.starts_with("---") {
-                // Deletion: advances old_line only.
-            } else if line.starts_with("\\ No newline") {
-                // Marker line: advances neither side.
+            } else if let Some(path) = ["rename from ", "rename to ", "copy from ", "copy to "]
+                .iter()
+                .find_map(|prefix| line.strip_prefix(prefix))
+                .and_then(|raw| clean_diff_path(raw, ""))
+            {
+                remember(path);
             }
         }
-
-        Self {
-            right_lines,
-            files,
-            snippets,
-            additions,
-        }
+        result
     }
 
     pub fn citations(&self) -> String {
         let mut result = String::new();
         for row in &self.additions {
-            if result.len() + row.len() > 3200 {
+            if result.len() + row.len() >= 3200 {
                 break;
             }
             result.push_str(row);
@@ -132,15 +98,18 @@ impl DiffMap {
     }
 
     pub fn right_path(&self, path: &str, line: u32) -> Option<String> {
+        if let Some(lines) = self.snippets.get(path) {
+            return lines.contains_key(&line).then(|| path.to_owned());
+        }
         let norm = normalize_rel_path(path);
-        let candidate = if self.right_lines.contains_key(&norm) {
+        let candidate = if self.snippets.contains_key(&norm) {
             norm.as_str()
         } else {
             norm.strip_prefix("b/").unwrap_or(&norm)
         };
-        self.right_lines
+        self.snippets
             .get(candidate)
-            .filter(|s| s.contains(&line))
+            .filter(|s| s.contains_key(&line))
             .map(|_| candidate.to_owned())
     }
 
@@ -160,24 +129,104 @@ pub fn normalize_rel_path(path: &str) -> String {
     stripped.trim_start_matches('/').to_string()
 }
 
-fn clean_diff_path(raw: &str, prefix: &str) -> String {
-    // Handle optional tab timestamp (`+++ b/foo.rs\t2026-...`) and quoted paths.
-    let without_ts = raw.split('\t').next().unwrap_or(raw).trim();
-    let unquoted = without_ts
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(without_ts);
-    normalize_rel_path(unquoted.strip_prefix(prefix).unwrap_or(unquoted))
+// Git prints equal paths symmetrically, even if they contain spaces.
+fn same_path(paths: &str) -> Option<String> {
+    let (old, rest) = paths.split_at_checked(paths.len() / 2)?;
+    let new = rest.strip_prefix(' ')?;
+    let a = clean_diff_path(old, "a/")?;
+    let b = clean_diff_path(new, "b/")?;
+    (a == b).then_some(a)
 }
 
-fn parse_hunk_new_start(header: &str) -> Option<u32> {
-    // Format: `@@ -old_start,old_len +new_start,new_len @@ ...` or `@@ -1 +1 @@`
-    let after_at = header.strip_prefix("@@ ")?;
-    let plus_part = after_at
-        .split_whitespace()
-        .find(|tok| tok.starts_with('+'))?;
-    let num_part = plus_part.strip_prefix('+')?.split(',').next()?;
-    num_part.parse::<u32>().ok()
+fn clean_diff_path(raw: &str, prefix: &str) -> Option<String> {
+    let raw = raw.split('\t').next()?;
+    if raw == "/dev/null" {
+        return None;
+    }
+    // Git quotes non-ASCII paths with three octal digits per UTF-8 byte.
+    // Never turn an undecodable name into another file's inline anchor.
+    let path = if let Some(quoted) = raw.strip_prefix('"') {
+        let mut bytes = quoted.strip_suffix('"')?.bytes();
+        let mut decoded = Vec::new();
+        while let Some(b) = bytes.next() {
+            decoded.push(if b == b'\\' {
+                match bytes.next()? {
+                    c @ (b'"' | b'\\') => c,
+                    b'a' => 7,
+                    b'b' => 8,
+                    b't' => 9,
+                    b'n' => 10,
+                    b'v' => 11,
+                    b'f' => 12,
+                    b'r' => 13,
+                    c @ b'0'..=b'3' => {
+                        let octal = |v: u8| v.checked_sub(b'0').filter(|d| *d < 8);
+                        (octal(c)? << 6) | (octal(bytes.next()?)? << 3) | octal(bytes.next()?)?
+                    }
+                    _ => return None,
+                }
+            } else {
+                b
+            });
+        }
+        String::from_utf8(decoded).ok()?
+    } else {
+        raw.to_owned()
+    };
+    let path = path.strip_prefix(prefix).unwrap_or(&path);
+    (!path.is_empty() && !path.contains('\0')).then(|| path.to_owned())
+}
+
+struct Hunk {
+    old_remaining: u32,
+    new_remaining: u32,
+    next_new: u32,
+}
+
+impl Hunk {
+    fn parse(header: &str) -> Option<Self> {
+        fn range(token: &str) -> Option<(u32, u32)> {
+            let (start, count) = token.split_once(',').unwrap_or((token, "1"));
+            let start: u32 = start.parse().ok()?;
+            let count: u32 = count.parse().ok()?;
+            if count > 0 {
+                start.checked_add(count - 1)?;
+                if start == 0 {
+                    return None;
+                }
+            }
+            Some((start, count))
+        }
+        let mut words = header.strip_prefix("@@ ")?.split_whitespace();
+        let (_, old_remaining) = range(words.next()?.strip_prefix('-')?)?;
+        let (next_new, new_remaining) = range(words.next()?.strip_prefix('+')?)?;
+        if words.next()? != "@@" {
+            return None;
+        }
+        Some(Self {
+            old_remaining,
+            new_remaining,
+            next_new,
+        })
+    }
+
+    fn done(&self) -> bool {
+        self.old_remaining == 0 && self.new_remaining == 0
+    }
+
+    fn consume(&mut self, line: &str) -> Option<u32> {
+        let prefix = *line.as_bytes().first()?;
+        if matches!(prefix, b'-' | b' ') {
+            self.old_remaining = self.old_remaining.checked_sub(1)?;
+        }
+        if !matches!(prefix, b'+' | b' ') {
+            return None;
+        }
+        self.new_remaining = self.new_remaining.checked_sub(1)?;
+        let number = self.next_new;
+        self.next_new = number.saturating_add(1);
+        Some(number)
+    }
 }
 
 #[cfg(test)]
@@ -254,5 +303,59 @@ new file mode 100644
     fn normalizes_windows_backslashes() {
         let map = DiffMap::parse(SAMPLE_DIFF);
         assert!(map.contains_right_line(r"src\auth.rs", 12));
+    }
+
+    #[test]
+    fn decodes_git_quoted_utf8_and_handles_invalid_bytes() {
+        let map = DiffMap::parse(
+            r#"--- "a/caf\303\251 \"todo\".rb"
++++ "b/caf\303\251 \"todo\".rb"
+@@ -1 +1 @@
++do_work()
+diff --git "a/\377" "b/\377"
++++ "b/\377"
+@@ -1 +1 @@
++invalid()"#,
+        );
+        assert_eq!(map.changed_files(), &["café \"todo\".rb"]);
+        assert_eq!(
+            map.code("café \"todo\".rb", 1).as_deref(),
+            Some("do_work()")
+        );
+    }
+
+    #[test]
+    fn counts_only_declared_new_lines_even_without_diff_git_headers() {
+        let map = DiffMap::parse("--- a/one\n+++ b/one\n@@ -1 +1 @@\n-old\n+++ counter\n\\ No newline at end of file\n--- a/two\n+++ b/two\n@@ -1 +7 @@\n+second\n+outside\n");
+        assert_eq!(map.code("one", 1).as_deref(), Some("++ counter"));
+        assert_eq!(map.code("two", 7).as_deref(), Some("second"));
+        assert!(!map.contains_right_line("one", 2));
+        assert!(!map.contains_right_line("two", 8));
+    }
+
+    #[test]
+    fn invalid_hunk_ranges_do_not_create_anchors() {
+        for range in ["0", "0,0", "3,0", "1,invalid", "4294967295,2"] {
+            let map = DiffMap::parse(&format!("+++ b/test\n@@ -1 +{range} @@\n+new\n"));
+            assert!(map
+                .code("test", range.split(',').next().unwrap().parse().unwrap())
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn retains_binary_and_mode_only_paths_without_anchors() {
+        let map = DiffMap::parse("diff --git a/photo x.bin b/photo x.bin\nBinary files a/photo x.bin and b/photo x.bin differ\ndiff --git a/run b/run\nold mode 100644\nnew mode 100755\n");
+        assert_eq!(map.changed_files(), &["photo x.bin", "run"]);
+        assert!(!map.contains_right_line("run", 1));
+    }
+
+    #[test]
+    fn indexes_large_hunks_and_bounds_the_prompt() {
+        let diff = format!("+++ b/data\n@@ -0,0 +1,100000 @@\n{}+final line", "+a repeated line of text for the citation budget with extra padding to hit the limit\n".repeat(99999));
+        let map = DiffMap::parse(&diff);
+        assert_eq!(map.code("data", 100000).as_deref(), Some("final line"));
+        assert!(map.citations().len() <= 3200);
+        assert!(map.citations().lines().count() <= 50);
     }
 }

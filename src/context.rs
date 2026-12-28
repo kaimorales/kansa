@@ -2,9 +2,9 @@
 //! Prefer the base branch for intent, and the actual PR head for references.
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 struct Repo<'a> {
     bin: &'a str,
@@ -13,39 +13,36 @@ struct Repo<'a> {
 
 impl Repo<'_> {
     fn read(&self, args: &[&str]) -> Result<String> {
-        let mut child = Command::new(self.bin)
-            .current_dir(self.dir)
-            .arg("--literal-pathspecs")
-            .args(args)
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let mut bytes = Vec::new();
-        let mut out = child.stdout.take().unwrap().take(128 * 1024);
-        let read = out.read_to_end(&mut bytes);
-        let truncated = out.limit() == 0;
-        drop(out);
-        if truncated || read.is_err() {
-            let _ = child.kill();
-        }
-        let status = child.wait()?;
-        read?;
+        self.read_prefix(args).map(|r| r.0)
+    }
+
+    fn read_prefix(&self, args: &[&str]) -> Result<(String, bool)> {
+        let (output, truncated) = crate::process::prefix(
+            Command::new(self.bin)
+                .current_dir(self.dir)
+                .arg("--literal-pathspecs")
+                .args(args)
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_OPTIONAL_LOCKS", "0"),
+            Duration::from_secs(20),
+            128 * 1024,
+        )?;
+        let status = output.status;
         ensure!(
             truncated || status.success() || (args[0] == "grep" && status.code() == Some(1)),
             "git {} failed while gathering repository context",
             args[0]
         );
+        let mut bytes = output.stdout;
         if truncated {
-            bytes.truncate(bytes.iter().rposition(|b| *b == b'\n').unwrap_or(0));
+            bytes.truncate(bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
         }
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
     }
 }
 
-pub fn source(bin: &str, dir: &Path, path: &str) -> Result<String> {
-    Repo { bin, dir }.read(&["show", &format!("HEAD:{path}")])
+pub fn source(bin: &str, dir: &Path, path: &str) -> Result<(String, bool)> {
+    Repo { bin, dir }.read_prefix(&["cat-file", "blob", &format!("HEAD:{path}")])
 }
 
 fn symbols(text: &str) -> BTreeSet<String> {
