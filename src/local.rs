@@ -233,6 +233,13 @@ pub fn check(
                 "{} · {} parallel call(s), {} maximum including verification and escalation",
                 plan.primary, plan.parallel_calls, plan.max_calls
             );
+            let stages = plan
+                .stage_timeouts_secs
+                .iter()
+                .map(|seconds| format!("{seconds}s"))
+                .collect::<Vec<_>>()
+                .join(" + ");
+            println!("Model timeouts by stage · {stages} (local work excluded)");
             if let Some(second) = &plan.second_model {
                 println!("Independent full review · {second}");
             }

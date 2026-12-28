@@ -302,6 +302,21 @@ fn malformed_or_misassigned_examples_cannot_clear_a_review() {
 }
 
 #[test]
+fn timeouts_account_for_parallel_specialists_and_later_escalation() {
+    let temp = fixture(Some("verify"));
+    let dir = temp.path();
+    let cfg = dir.join("config.toml");
+    let settings = fs::read_to_string(&cfg).unwrap();
+    fs::write(cfg,format!("{settings}\nspecialists=1\ntimeout_secs=41\n[escalation]\nenabled=true\ntimeout_secs=73\n")).unwrap();
+    let preview = success(check(dir, &["--explain"]));
+    let plan = &preview["plan"];
+    assert_eq!(plan["parallel_calls"], 2);
+    assert_eq!(plan["max_calls"], 4);
+    assert_eq!(plan["stage_timeouts_secs"], json!([41, 41, 73]));
+    assert!(!dir.join("calls").exists());
+}
+
+#[test]
 fn trace_verification_shares_a_single_judge_with_specialists() {
     let temp = fixture(Some("verify"));
     let store = temp.path();
@@ -909,6 +924,12 @@ fn review_modes_plan_saved_settings_and_cli_overrides_without_persisting() {
         assert_eq!(plan["mode"], *mode);
         assert_eq!(plan["parallel_calls"], *parallel);
         assert_eq!(plan["max_calls"], *max);
+        let stages = if *mode == "fast" {
+            json!([300])
+        } else {
+            json!([300, 300])
+        };
+        assert_eq!(plan["stage_timeouts_secs"], stages);
         assert_eq!(plan["judge"], *judge);
         for marker in ["first.called", "second.called", "judge.called"] {
             assert!(!dir.join(marker).exists());

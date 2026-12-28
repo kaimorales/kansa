@@ -38,6 +38,8 @@ pub struct ReviewPlan {
     pub adaptive_questions: usize,
     pub parallel_calls: usize,
     pub max_calls: usize,
+    /// Timeouts on the longest model path. Local work and scheduling are extra.
+    pub stage_timeouts_secs: Vec<u64>,
     pub specialists: usize,
     pub trace_mode: crate::trace::Mode,
     pub judge: Option<String>,
@@ -529,6 +531,15 @@ impl ReviewEngine {
             || cfg.verify_all()
             || specialists > 0
             || trace_mode == crate::trace::Mode::Verify;
+        // The primary, peer and specialists run concurrently. They share one
+        // timeout window, while the judge and escalation run sequentially.
+        let mut stage_timeouts_secs = vec![cfg.timeout_secs];
+        if verify {
+            stage_timeouts_secs.push(cfg.timeout_secs);
+        }
+        if self.cfg.escalation.enabled {
+            stage_timeouts_secs.push(self.cfg.escalation.timeout_secs);
+        }
         ReviewPlan {
             primary: cfg.model.clone(),
             mode: cfg.mode,
@@ -541,7 +552,8 @@ impl ReviewEngine {
                 0
             },
             parallel_calls: calls,
-            max_calls: calls + usize::from(verify) + usize::from(self.cfg.escalation.enabled),
+            max_calls: calls + stage_timeouts_secs.len() - 1,
+            stage_timeouts_secs,
             judge: verify.then(|| cfg.judge_model.clone().unwrap_or_else(|| cfg.model.clone())),
             escalation: self
                 .cfg

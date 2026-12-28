@@ -152,7 +152,7 @@ verdict check --base main --mode deep --explain --json
 verdict review owner/project#42 --mode verified --dry-run
 ```
 
-The first command previews the evidence, model and maximum number of calls. The second inspects a PR without posting a comment. Automatic polling still applies your normal eligibility, repeat suppression and delivery rules. Switching mode alone does not force a previously reviewed commit to run again.
+The first command previews the evidence, model and maximum number of calls. The JSON field `plan.stage_timeouts_secs` lists sequential model timeouts. With a 300-second timeout, Deep shows `[300, 300]` because the two initial calls overlap. These limits exclude local work and do not predict typical latency. The second inspects a PR without posting a comment. Automatic polling still applies your normal eligibility, repeat suppression and delivery rules. Switching mode alone does not force a previously reviewed commit to run again.
 
 - **Fast** runs the primary once.
 - **Verified** runs the primary and then checks its proposals against source. The verifier also checks for missed behavior when the proposal list is empty.
