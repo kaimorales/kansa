@@ -19,6 +19,8 @@ It creates 14 small invented Python repositories (<120 lines of code each) at ru
 | `workshop_waitlist`, `clean_workshop_waitlist` | paired | `producer_state` | Checks whether the unchanged booking guard confirms a seat when a full workshop reports the new `waitlist` status. |
 | `print_quote_bindings`, `clean_print_quote` | paired | `caller_iteration` | Checks whether the unchanged pricing function still charges for binding when the caller passes a generator. |
 
+The paired score requires exactly one active finding matching the regression and zero active findings on its clean control. A timeout or error on either side counts as a failed pair. Selecting just one side leaves that pair out of the denominator. The JSON summary exposes `pairs_passed` and `pairs_total`. During model runs, each temporary checkout has the neutral name `project` so the path cannot give away which side is clean.
+
 Each development pair shares inputs and assertions. The serial and preview pairs vary the patch. The workshop and print quote pairs use identical patches within each pair. Only an untouched file differs, so the reviewer needs to inspect the consumer in `booking.py` or the provider in `pricing.py` to tell the cases apart.
 
 None of the cases contain security issues or vulnerabilities; all are pure business-logic scenarios. Answer keys and author-written verification assertions live strictly in `lab/cases.py` and are never written into the generated temporary repositories.

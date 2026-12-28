@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -26,6 +26,12 @@ from cases import CASES, BenchmarkCase, CommitSpec, ExpectedSignal, select_cases
 FIXTURE_AUTHOR_NAME = "Lab Fixture"
 FIXTURE_AUTHOR_EMAIL = "fixture@verdict.local"
 MAX_CODE_LINES_PER_CASE = 120
+CONTROL_PAIRS = (
+    ("serial_sort_collision", "clean_serial_sort"),
+    ("preview_record_boundary", "clean_preview_boundary"),
+    ("workshop_waitlist", "clean_workshop_waitlist"),
+    ("print_quote_bindings", "clean_print_quote"),
+)
 FORBIDDEN_LEAK_TOKENS = (
     "answer_key",
     "self_test",
@@ -294,8 +300,9 @@ def run_verdict_case(
     keep_repos: bool,
     review_mode: str | None = None,
 ) -> tuple[CaseScore, str | None]:
-    tmp_root = Path(tempfile.mkdtemp(prefix=f"verdict-lab-{case.name}-"))
-    repo_dir = tmp_root / case.name
+    # The executable and its children can see cwd. Keep the answer out of it.
+    tmp_root = Path(tempfile.mkdtemp())
+    repo_dir = tmp_root / "project"
     kept_path: str | None = str(repo_dir) if keep_repos else None
     t0 = time.monotonic()
     try:
@@ -384,7 +391,14 @@ def run_verdict_case(
 def summarize_scores(scores: Sequence[CaseScore]) -> dict[str, Any]:
     reg_scores = [s for s in scores if s.expect_finding]
     clean_scores = [s for s in scores if not s.expect_finding]
+    by_name = {s.name: s for s in scores}
+    pairs = [(by_name[a], by_name[b]) for a, b in CONTROL_PAIRS if a in by_name and b in by_name]
     return {
+        "pairs_total": len(pairs),
+        "pairs_passed": sum(
+            bug.status == control.status == "pass" and bug.active_count == 1
+            for bug, control in pairs
+        ),
         "total_cases": len(scores),
         "regressions_total": len(reg_scores),
         "regressions_detected": sum(1 for s in reg_scores if s.status == "pass"),
@@ -557,6 +571,21 @@ def _verify_harness_units() -> list[str]:
     assert s_fp.status == "fail" and s_fp.false_positive_count == 1
     checks.append("scoring_clean_control_rules")
 
+    by_name = {case.name: case for case in CASES}
+    for a, b in CONTROL_PAIRS:
+        bug, control = by_name[a], by_name[b]
+        assert bug.expect_finding and not control.expect_finding
+        hit = replace(s_hit, name=a)
+        ok = score_case(control, [])
+        assert summarize_scores([ok, hit])["pairs_passed"] == 1
+        assert summarize_scores([hit])["pairs_total"] == 0
+        for bad in (replace(hit, status="fail"), replace(hit, active_count=2)):
+            assert summarize_scores([bad, ok])["pairs_passed"] == 0
+        for bad in (replace(ok, status="error"), score_case(control, [loc_only])):
+            summary = summarize_scores([hit, bad])
+            assert summary["pairs_total"] == 1 and summary["pairs_passed"] == 0
+    checks.append("paired_controls")
+
     # 3. Case filtering & limit.
     assert len(select_cases(limit=2)) == 2
     picked = select_cases(case_names=["clean_contract_migration,shipping_unit_contract"], limit=1)
@@ -575,6 +604,8 @@ def _verify_harness_units() -> list[str]:
             "args = sys.argv[1:]\n"
             "assert args[0] == '--config' and args[2:] == ['check', '--base', 'main', '--json'], args\n"
             "assert os.path.isdir('.git'), 'must run inside materialized repo'\n"
+            "assert os.path.basename(os.getcwd()) == 'project'\n"
+            "assert 'billing_proration_regression' not in os.getcwd()\n"
             "payload = {'items': [{'finding': {\n"
             "    'title': 'Loyalty credit not prorated',\n"
             "    'body': 'Full credit deducted on partial cycle.',\n"
@@ -694,6 +725,8 @@ def print_human_report(
         f"(false-positive cases: {summary['clean_false_positive_cases']}, "
         f"false-positive findings: {summary['clean_false_positive_findings']})"
     )
+    if summary["pairs_total"]:
+        print(f"Pairs passed (one strict finding, quiet control): {summary['pairs_passed']}/{summary['pairs_total']}")
     if summary["errors"]:
         print(f"Errors: {summary['errors']}")
     if kept_repos:
