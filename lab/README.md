@@ -129,3 +129,19 @@ custom_command = ["/path/to/python", "/path/to/verdict/lab/mlx_fixture.py", "/pa
 cargo build --release --locked
 python3 lab/bench.py --verdict target/release/verdict --config /path/to/lab.toml --json
 ```
+
+## Export a completed review for Validation Bench
+
+[Validation Bench v0.1](https://github.com/greptileai/validation-bench/blob/main/harness/README.md) accepts a JSON array of comments inside a review object. The offline exporter takes a successful `verdict check --json` decision and the same [PR context](../docs/operations.md#replaying-a-pull-request-locally) used to create it. Store each attempt outside the checkout in its own directory. Keep labels, later fixes and grading data out of the review environment.
+
+For a saved Verified attempt, run this from the Verdict root. The destination must be new.
+
+```sh
+python3 lab/validation.py --mode verified --pr-context ../attempt/pr.json \
+  ../attempt/decision.json ../attempt/review.json
+```
+
+- The requested mode must match the recorded mode. The repository, PR number, title, head and merge base must match the context. Archive the original context, patch, settings, binary version and process status separately. A decision alone cannot prove the description, model invocation or checkout contents.
+- Include every visible finding, even a low-severity one or one without a verified line. Only verified line numbers are exported. Critical, high and medium map to P0, P1 and P2. Low has no upstream severity. Withheld items stay out.
+- A completed review with zero visible findings gets an empty comment list. This includes abstentions. Keep the native verdict for reporting. Record failed processes separately and never substitute an empty review for them. Keep all scheduled attempts in the coverage report.
+- The exporter neither invokes a judge nor submits results. For the offline test, build the release binary and run `python3 lab/test_validation.py` on Linux or macOS. It exercises all three modes against a local fixture.
