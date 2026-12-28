@@ -2,7 +2,7 @@
 
 A tiny, stdlib-only Python benchmark harness for calibrating real-model PR reviews run through `verdict check --base main --json`.
 
-It creates 10 small invented Python repositories (<120 lines of code each) at runtime in temporary directories using `git init` (no `git worktree`, no git hooks, explicit local fixture author, no network). Every repository has a multi-commit `main` history and a `candidate` branch checked out at `HEAD`.
+It creates 14 small invented Python repositories (<120 lines of code each) at runtime in temporary directories using `git init` (no `git worktree`, no git hooks, explicit local fixture author, no network). Every repository has a multi-commit `main` history and a `candidate` branch checked out at `HEAD`.
 
 ## Cases
 
@@ -16,8 +16,10 @@ It creates 10 small invented Python repositories (<120 lines of code each) at ru
 | `clean_contract_migration` | clean control | `clean_lookalike` | Migrates `latency_summary` from a tuple to a `LatencyStats` dataclass and updates every caller (`alerts.py`, `reporter.py`). |
 | `serial_sort_collision`, `clean_serial_sort` | paired | `ordering_precision` | Sorts neighboring long decimal labels in both input orders and checks which one the caller selects. |
 | `preview_record_boundary`, `clean_preview_boundary` | paired | `record_boundary` | Checks every byte cutoff, including the newline, empty records, and incomplete final records. |
+| `workshop_waitlist`, `clean_workshop_waitlist` | paired | `producer_state` | Checks whether the unchanged booking guard confirms a seat when a full workshop reports the new `waitlist` status. |
+| `print_quote_bindings`, `clean_print_quote` | paired | `caller_iteration` | Checks whether the unchanged pricing function still charges for binding when the caller passes a generator. |
 
-The last four cases are development controls. Each pair uses identical input, callers and assertions. The candidate differs in how it converts a value or handles a boundary. The checks run against invented code only.
+Each development pair shares inputs and assertions. The serial and preview pairs vary the patch. The workshop and print quote pairs use identical patches within each pair. Only an untouched file differs, so the reviewer needs to inspect the consumer in `booking.py` or the provider in `pricing.py` to tell the cases apart.
 
 None of the cases contain security issues or vulnerabilities; all are pure business-logic scenarios. Answer keys and author-written verification assertions live strictly in `lab/cases.py` and are never written into the generated temporary repositories.
 
@@ -88,7 +90,7 @@ Useful flags:
 
 - **Regressions**: A case passes only on a **strict hit** — an active (`withheld: null`) finding anchored on an expected file and line range whose `title` + `body` matches all required concept groups. Near-misses (matching only a withheld finding, or matching file/line without the core concept) are reported separately and counted as misses. Extra unrelated active findings are counted explicitly rather than hidden.
 - **Clean controls**: A case passes only with **0 active findings**. Any active finding counts as a false positive regardless of severity.
-- **Scope**: Six tiny synthetic Python repositories are a smoke test and prompt/context calibration check — not a statistically representative benchmark of general PR-review accuracy across languages, large codebases, or production traffic. Treat results as directional signal only.
+- **Scope**: The synthetic repositories provide a smoke test for review prompts and context selection. Results may differ across languages, larger codebases and production traffic.
 
 ## Local MLX run
 

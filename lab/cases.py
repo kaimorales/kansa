@@ -142,6 +142,139 @@ def _preview_case(drop_complete: bool) -> BenchmarkCase:
     )
 
 
+def _workshop_case(accepts_waitlist: bool) -> BenchmarkCase:
+    """The same new status reaches two different confirmation guards."""
+    guard = "state not in ('cancelled', 'full')" if accepts_waitlist else "state == 'open'"
+    status = (
+        "def availability(workshop):\n"
+        "    if workshop.cancelled:\n"
+        "        return 'cancelled'\n"
+        "    if workshop.booked >= workshop.capacity:\n"
+    )
+    tail = "        return 'full'\n    return 'open'\n"
+    return BenchmarkCase(
+        name="workshop_waitlist" if accepts_waitlist else "clean_workshop_waitlist",
+        category="producer_state",
+        expect_finding=accepts_waitlist,
+        summary="Distinguish waitlisted workshops on the schedule while preserving seat confirmation.",
+        main_commits=(
+            CommitSpec("Define workshop capacity and booking counts", {
+                "workshops.py": (
+                    "from dataclasses import dataclass\n\n"
+                    "@dataclass\n"
+                    "class Workshop:\n"
+                    "    capacity: int\n"
+                    "    booked: int\n"
+                    "    cancelled: bool = False\n"
+                    "    waitlist_enabled: bool = False\n"
+                )
+            }, "2026-07-01T10:00:00+00:00"),
+            CommitSpec("Show availability on the workshop schedule", {
+                "schedule.py": status + tail
+            }, "2026-07-02T10:00:00+00:00"),
+            CommitSpec("Check seat availability for immediate confirmation", {
+                "booking.py": (
+                    "from schedule import availability\n\n"
+                    "def can_confirm(workshop):\n"
+                    '    """Can we assign a seat immediately?"""\n'
+                    "    state = availability(workshop)\n"
+                    f"    return {guard}\n"
+                )
+            }, "2026-07-03T10:00:00+00:00"),
+        ),
+        candidate_commit=CommitSpec("Show waitlist availability on the schedule", {
+            "schedule.py": status + (
+                "        if workshop.waitlist_enabled:\n"
+                "            return 'waitlist'\n"
+            ) + tail
+        }, "2026-07-04T10:00:00+00:00"),
+        expected_signal=ExpectedSignal(
+            target_paths=frozenset({"schedule.py"}),
+            line_ranges={"schedule.py": ((5, 6),)},
+            concept_groups=(
+                ("waitlist", "wait list", "waiting list"),
+                ("confirm", "booking", "assign a seat", "overbook"),
+                ("full", "capacity", "overbook", "no seat"),
+            ),
+        ) if accepts_waitlist else None,
+        self_test_code=(
+            "from workshops import Workshop\n"
+            "from booking import can_confirm\n"
+            "for enabled in (False, True):\n"
+            "    assert can_confirm(Workshop(8, 7, waitlist_enabled=enabled)) is True\n"
+            "    for booked in (7, 8):\n"
+            "        assert can_confirm(Workshop(8, booked, cancelled=True, waitlist_enabled=enabled)) is False\n"
+            "    assert can_confirm(Workshop(8, 8, waitlist_enabled=enabled)) is False\n"
+        ),
+    )
+
+
+def _print_quote_case(two_pass: bool) -> BenchmarkCase:
+    """The same generator feeds either a two-pass or a single-pass price calculation."""
+    totals = (
+        "    pages = sum(job.pages * job.copies for job in jobs)\n"
+        "    bindings = sum(job.copies for job in jobs if job.bound)\n"
+    ) if two_pass else (
+        "    pages = bindings = 0\n"
+        "    for job in jobs:\n"
+        "        pages += job.pages * job.copies\n"
+        "        if job.bound:\n"
+        "            bindings += job.copies\n"
+    )
+    header = "from pricing import price_cents\n\ndef quote_cents(jobs):\n"
+    printable = "job for job in jobs if job.pages > 0 and job.copies > 0"
+    return BenchmarkCase(
+        name="print_quote_bindings" if two_pass else "clean_print_quote",
+        category="caller_iteration",
+        expect_finding=two_pass,
+        summary="Stream printable jobs into the existing page and binding price calculation.",
+        main_commits=(
+            CommitSpec("Add print jobs with optional binding", {
+                "jobs.py": (
+                    "from dataclasses import dataclass\n\n"
+                    "@dataclass\n"
+                    "class PrintJob:\n"
+                    "    pages: int\n"
+                    "    copies: int\n"
+                    "    bound: bool = False\n"
+                )
+            }, "2026-07-10T10:00:00+00:00"),
+            CommitSpec("Calculate charges for pages and bound copies", {
+                "pricing.py": (
+                    "def price_cents(jobs):\n" + totals +
+                    "    return pages * 5 + bindings * 150\n"
+                )
+            }, "2026-07-11T10:00:00+00:00"),
+            CommitSpec("Quote printable jobs in a batch", {
+                "quotes.py": header + f"    return price_cents([{printable}])\n"
+            }, "2026-07-12T10:00:00+00:00"),
+        ),
+        candidate_commit=CommitSpec("Stream filtered jobs into pricing", {
+            "quotes.py": header + f"    return price_cents({printable})\n"
+        }, "2026-07-13T10:00:00+00:00"),
+        expected_signal=ExpectedSignal(
+            target_paths=frozenset({"quotes.py"}),
+            line_ranges={"quotes.py": ((4, 4),)},
+            concept_groups=(
+                ("generator", "iterator", "iterable", "one-shot", "single-use"),
+                ("exhaust", "consum", "twice", "second", "two pass", "two-pass"),
+                ("binding", "bound", "undercharg", "underquot"),
+            ),
+        ) if two_pass else None,
+        self_test_code=(
+            "from jobs import PrintJob\n"
+            "from quotes import quote_cents\n"
+            "assert quote_cents([]) == 0\n"
+            "ignored = [PrintJob(0, 3, True), PrintJob(8, 0, True)]\n"
+            "plain = PrintJob(6, 2)\n"
+            "assert quote_cents(ignored + [plain]) == 60\n"
+            "bound = PrintJob(10, 3, True)\n"
+            "for batch in ([bound, plain], [plain, bound]):\n"
+            "    assert quote_cents(ignored + batch) == 660\n"
+        ),
+    )
+
+
 CASES: tuple[BenchmarkCase, ...] = (
     # ------------------------------------------------------------------
     # 1. Repeated historical business-logic regression (context in git log)
@@ -955,6 +1088,10 @@ CASES: tuple[BenchmarkCase, ...] = (
     _order_case(False),
     _preview_case(True),
     _preview_case(False),
+    _workshop_case(True),
+    _workshop_case(False),
+    _print_quote_case(True),
+    _print_quote_case(False),
 )
 
 
