@@ -394,3 +394,172 @@ fn significant_newlines_are_part_of_the_result() {
     assert_eq!(output["traces"][0]["expected"], "row\n");
     assert_eq!(output["traces"][0]["outcome"], "fails");
 }
+
+// Run a mock named CLI through the same stdin and schema path as real Codex.
+fn paired(extra: &str) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = fixture(None);
+    let dir = tmp.path();
+    let bin = dir.join("model");
+    fs::write(
+        &bin,
+        r#"#!/bin/sh
+set -eu
+test "$1" = exec
+test "$2" = --model
+model=$3
+test "$4" = -c
+test "$5" = 'model_reasoning_effort="xhigh"'
+test "$6" = --output-schema
+test -s "$7"
+test "$8" = --sandbox
+test "$9" = read-only
+if [ -f .verdict/candidates.json ]; then
+    cp .verdict/candidates.json "$FIX/evidence"
+    echo "$model" > "$FIX/verifier"
+    model=judge
+fi
+cat > "$FIX/$model.in"
+test ! -e "$FIX/$model.fail"
+cat "$FIX/$model.json"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        dir.join("config.toml"),
+        format!(
+            r#"
+[github]
+owners=['example']
+gh_bin='no-such-gh-cli'
+[storage]
+data_dir={dir:?}
+[reviewer]
+backend='codex'
+bin={bin:?}
+model='first'
+second_model='second'
+effort='xhigh'
+{extra}
+"#
+        ),
+    )
+    .unwrap();
+    for name in ["first", "second", "judge"] {
+        fs::write(
+            dir.join(format!("{name}.json")),
+            json!({
+                "summary":format!("{name} private summary"),"verdict":"approve","findings":[]
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    tmp
+}
+
+#[test]
+fn two_full_reviews_always_trigger_one_evidence_check() {
+    let tmp = paired("targeted_checks=false\njudge_model='independent'");
+    let dir = tmp.path();
+    let preview = success(check(dir, &["--explain"]));
+    let plan = &preview["plan"];
+    assert_eq!(plan["primary"], "first");
+    assert_eq!(plan["second_model"], "second");
+    assert_eq!(plan["parallel_calls"], 2);
+    assert_eq!(plan["max_calls"], 3);
+    assert_eq!(plan["judge"], "independent");
+    assert!(!dir.join("first.in").exists());
+    let out = success(check(dir, &[]));
+    assert_eq!(out["summary"], "judge private summary");
+    assert_eq!(
+        out["model"],
+        "first (xhigh) + second → independent verification"
+    );
+    assert_eq!(
+        fs::read(dir.join("first.in")).unwrap(),
+        fs::read(dir.join("second.in")).unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("verifier")).unwrap().trim(),
+        "independent"
+    );
+    assert_eq!(fs::read_to_string(dir.join("evidence")).unwrap(), "[]");
+    assert!(fs::read_to_string(dir.join("judge.in"))
+        .unwrap()
+        .contains("even if no claims"));
+}
+
+#[test]
+fn paired_verification_blinds_and_deduplicates_evidence_without_losing_distinct_claims() {
+    let tmp = paired("");
+    let dir = tmp.path();
+    let item = |title: &str| {
+        json!({"path":"rates.py","line":2,"severity":"high",
+        "confidence":0.89,"title":title,"body":"Check fractional rates","source_line":"    return int(total)",
+        "suggestion":"private suggestion"})
+    };
+    for (model, claims) in [
+        ("first", vec![item("Z")]),
+        ("second", vec![item("A"), item("Z")]),
+    ] {
+        fs::write(
+            dir.join(format!("{model}.json")),
+            json!({
+                "summary":"private summary","verdict":"request_changes","findings":claims
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    let out = success(check(dir, &[]));
+    assert_eq!(out["items"], json!([]));
+    assert_eq!(out["verdict"], "approve");
+    assert_eq!(
+        fs::read_to_string(dir.join("verifier")).unwrap().trim(),
+        "first"
+    );
+    let evidence: Value = serde_json::from_slice(&fs::read(dir.join("evidence")).unwrap()).unwrap();
+    assert_eq!(evidence.as_array().unwrap().len(), 2);
+    for (i, title) in ["A", "Z"].iter().enumerate() {
+        assert_eq!(
+            evidence[i],
+            json!({"path":"rates.py","line":2,"title":title,"body":"Check fractional rates"})
+        );
+    }
+}
+
+#[test]
+fn paired_failures_never_publish_partial_answers() {
+    for phase in ["first", "second", "judge"] {
+        let tmp = paired("");
+        let dir = tmp.path();
+        fs::write(dir.join(format!("{phase}.fail")), "").unwrap();
+        let out = check(dir, &[]);
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert_eq!(dir.join("verifier").exists(), phase == "judge");
+    }
+}
+
+#[test]
+fn second_reviews_keep_trace_indices_and_share_the_verifier() {
+    let tmp = paired("trace_mode='verify'");
+    let dir = tmp.path();
+    let mut found = clean();
+    found["verdict"] = json!("comment");
+    found["findings"] = json!([{"path":"rates.py","line":2,"severity":"high","confidence":0.9,"title":"Truncated","body":"4.5 returns 4."}]);
+    found["traces"][0]["outcome"] = json!("fails");
+    found["traces"][0]["expected"] = json!("4.5");
+    found["traces"][0]["observed"] = json!("4");
+    found["traces"][0]["finding"] = json!(1);
+    for model in ["first", "second", "judge"] {
+        fs::write(dir.join(format!("{model}.json")), found.to_string()).unwrap();
+    }
+    let out = success(check(dir, &[]));
+    assert_eq!(out["items"].as_array().unwrap().len(), 1);
+    let evidence: Value = serde_json::from_slice(&fs::read(dir.join("evidence")).unwrap()).unwrap();
+    assert_eq!(evidence["traces"][0]["finding"], 1);
+    assert_eq!(evidence["traces"][1]["finding"], 2);
+}
