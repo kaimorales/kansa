@@ -239,7 +239,7 @@ impl Leads {
             let mut ask = |name, score, question| self.ask(row, name, score, question);
 
             if has("infinity unlimited unbounded")
-                || has("limit attempts retries timeout max")
+                || has("limit attempts retries timeout iterations")
                     && has("0 none null disabled")
                     && (code.contains("??") || code.contains("||") || has("default fallback"))
             {
@@ -261,8 +261,10 @@ impl Leads {
             if has("portal") || code.contains("z-index:") || code.contains("position: fixed") {
                 ask("navigation",9,"Trace a nested interaction from its trigger to where it actually mounts, including any portal. Compare the stacking contexts of the trigger, backdrop and popup at a real viewport. Check for an existing container override or top-layer behavior.");
             }
-            if (has("render template substitute replace") || code.contains(".sub("))
-                && near("template renderer render pattern regex match find search")
+            if (has("substitute replace")
+                || code.contains(".sub(")
+                || has("render") && near("template"))
+                && near("template pattern regex match search jinja")
                 && call
             {
                 ask("transformation",7,"Follow an input whose rendered or substituted value differs from its original text. Check decisions made before expansion against the actual output and the next consumer. Which concrete supported input would change behavior?");
@@ -385,6 +387,14 @@ mod tests {
 "#;
         assert!(plan(patch).is_empty());
         assert!(plan("+++ b/x.py\n@@ -1 +1 @@\n-  return int(raw)\n+return int(raw)").is_empty());
+    }
+
+    #[test]
+    fn layout_math_and_plain_rendering_do_not_trigger_unrelated_specialists() {
+        let diff="+++ b/app.tsx\n@@ -0,0 +1,2 @@\n+const span = Math.max(0, row.length ?? 0)\n+render(view)";
+        let tasks = names(diff);
+        assert!(!tasks.contains(&"limits"));
+        assert!(!tasks.contains(&"transformation"));
     }
 
     #[test]
