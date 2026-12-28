@@ -419,6 +419,8 @@ if [ -f .verdict/candidates.json ]; then
     echo "$model" > "$FIX/verifier"
     model=judge
 fi
+# An extra call must fail even if it produces an identical answer.
+mkdir "$FIX/$model.called"
 cat > "$FIX/$model.in"
 test ! -e "$FIX/$model.fail"
 cat "$FIX/$model.json"
