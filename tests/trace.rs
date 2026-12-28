@@ -85,6 +85,7 @@ fn check(store: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_verdict"))
         .current_dir(store.join("repo"))
         .env("FIX", store)
+        .env("RUST_LOG", "verdict=info")
         .arg("--config")
         .arg(store.join("config.toml"))
         .args(["check", "--json"])
@@ -941,7 +942,23 @@ fn review_modes_plan_saved_settings_and_cli_overrides_without_persisting() {
         for marker in ["first.called", "second.called", "judge.called"] {
             assert!(!dir.join(marker).exists());
         }
-        let out = success(check(dir, &["--mode", mode]));
+        let run = check(dir, &["--mode", mode]);
+        let log = String::from_utf8_lossy(&run.stderr);
+        let timings: Vec<_> = log
+            .lines()
+            .filter(|l| l.contains("reviewer call finished"))
+            .collect();
+        assert_eq!(timings.len(), *max);
+        assert!(timings
+            .iter()
+            .all(|l| l.contains("elapsed_ms=") && l.contains("parsed=true")));
+        assert!(timings.iter().any(|l| l.contains("primary")));
+        assert_eq!(timings.iter().any(|l| l.contains("peer")), *mode == "deep");
+        assert_eq!(
+            timings.iter().any(|l| l.contains("verification")),
+            *mode != "fast"
+        );
+        let out = success(run);
         assert_eq!(out["mode"], *mode);
         assert!(dir.join("first.called").exists());
         assert_eq!(dir.join("second.called").exists(), *mode == "deep");
@@ -1004,6 +1021,17 @@ fn verified_mode_rechecks_clean_reviews_once_and_fails_without_a_judge() {
         fs::write(dir.join(format!("{failed}.fail")), "").unwrap();
         let out = check(dir, &[]);
         assert!(!out.status.success() && out.stdout.is_empty());
+        let log = String::from_utf8_lossy(&out.stderr);
+        let mut errors = log.lines().filter(|l| l.contains("parsed=false"));
+        let error = errors.next().expect("time the failed stage");
+        assert!(error.contains("elapsed_ms="));
+        assert!(error.contains(if failed == "first" {
+            "primary"
+        } else {
+            "verification"
+        }));
+        assert!(errors.next().is_none());
+        assert!(!log.contains("private summary"));
         assert!(dir.join("first.called").exists());
         assert!(!dir.join("second.called").exists());
         assert_eq!(dir.join("judge.called").exists(), failed == "judge");

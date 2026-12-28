@@ -147,7 +147,22 @@ impl Session<'_> {
         } else {
             self.schema
         };
-        let mut out = run_reviewer(spec, self.path, &request, active_schema, &prompt_file)?;
+        let stage = match file {
+            "prompt.md" => "primary",
+            "second.md" => "peer",
+            "judge.md" => "verification",
+            "escalation-prompt.md" => "escalation",
+            name => name.trim_end_matches(".md"),
+        };
+        let started = std::time::Instant::now();
+        let response = run_reviewer(spec, self.path, &request, active_schema, &prompt_file);
+        tracing::info!(
+            stage,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            parsed = response.is_ok(),
+            "reviewer call finished"
+        );
+        let mut out = response?;
         ensure!(
             out.questions.is_some() == ask,
             "Missing or unexpected adaptive questions"

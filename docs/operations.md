@@ -154,6 +154,8 @@ Any proposals from a panel trigger a required verifier on the primary backend. V
 
 ## Review budgets
 
+Each reviewer call logs its stage and elapsed milliseconds to stderr. In Deep, primary and peer run concurrently, so the longer of those calls determines when verification can start. The `parsed` field records whether the backend returned a valid response. Source checks and delivery still follow. These timings exclude checkout and indexing. Set `RUST_LOG=verdict=warn` to hide progress logs.
+
 Choose `--mode fast`, `--mode verified`, or `--mode deep` on `check`, `review`, `once`, or `daemon`. A flag overrides `[reviewer].mode` for this invocation. It never edits your TOML. When you select a mode, the completed decision from `check --json` records it in `mode`. With no mode set, the field is absent and existing review routing is unchanged.
 
 ```sh
