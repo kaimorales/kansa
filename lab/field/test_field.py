@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from field import MODELS, collect, manifest, score
+from field import MODELS, clean, collect, manifest, score
 
 
 class Trial(unittest.TestCase):
@@ -77,6 +77,15 @@ class Trial(unittest.TestCase):
         )
         available = score(ledger, ["case-1"], ["neon"], grades)
         self.assertEqual(available["arms"]["neon"]["cases_with_confirmed"], 1)
+
+    def test_strip_only_reviewer_badge_preserving_code(self):
+        badge = '<a href="#"><img alt="P1" src="https://greptile-static-assets.s3.amazonaws.com/badges/p1.svg?v=9" align="top"></a>'
+        for example in (
+            '`<img src="card.png">`',
+            "`<https://example.org/$3>`",
+            "`Task<Value>`",
+        ):
+            self.assertEqual(clean(badge + " " + example), example)
 
     def test_masking_and_filters(self):
         self.d["items"].extend(

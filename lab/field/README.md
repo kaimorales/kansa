@@ -36,7 +36,7 @@ The runner fetches public Git snapshots and calls only `verdict check` with `dry
 
 ## Mask and score
 
-To respect the original authors, the private archive is separate. Supply `target/field/frozen.json` as an array with one entry per **selected case**, including cases that failed. Each entry needs `id`, `sha` and `inline`. Each inline record needs the manifest's `url` in list order, plus `path`, `line` (nullable) and the archived `body`. Use an empty array for cases with no inline comments. The pilot stored excerpts up to 1,450 characters and stripped collapsible details. Missing archival data is a coverage gap. Report the eligible count alongside the full manifest size.
+To respect the original authors, the private archive is separate. Supply `target/field/frozen.json` as an array with one entry per **selected case**, including cases that failed. Each entry needs `id`, `sha` and `inline`. Each inline record needs the manifest's `url` in list order, plus `path`, `line` (nullable) and the archived `body`. Use an empty array for cases with no inline comments. Supply original Markdown so code examples survive anonymization. The pilot stored excerpts up to 1,450 or 1,600 characters and stripped collapsible details. An initial HTML filter also removed example markup in three claims. Those claims received a second check with the examples restored. Missing archival data is a coverage gap. Report the eligible count alongside the full manifest size.
 
 ```sh
 python3 lab/field/field.py target/field

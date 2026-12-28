@@ -55,6 +55,13 @@ def decision(path, row, model):
 
 
 def clean(s):
+    # Only remove the review service's badge. Tag-shaped code can be the repro.
+    s = re.sub(
+        r'^\s*<a href="#"><img [^>]*src="https://greptile-static-assets\.s3\.amazonaws\.com/badges/[^"]+"[^>]*></a>',
+        "",
+        s,
+        flags=re.IGNORECASE,
+    )
     s = re.split(r"<details|\x60\x60\x60suggestion", s, flags=re.IGNORECASE)[0]
     s = re.sub(
         r"\b(?:greptile|neon|helium|gemini|verdict)\b",
