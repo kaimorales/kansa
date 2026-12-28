@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 pub const EXAMPLE_CONFIG: &str = include_str!("../config.example.toml");
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub github: GithubConfig,
     #[serde(default)]
@@ -16,6 +17,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct GithubConfig {
     pub owners: Vec<String>,
     #[serde(default)]
@@ -47,6 +49,7 @@ pub struct GithubConfig {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct StorageConfig {
     #[serde(default)]
     pub data_dir: String,
@@ -62,6 +65,7 @@ pub enum BackendKind {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReviewerConfig {
     pub backend: BackendKind,
     #[serde(default = "default_agy_bin")]
@@ -92,6 +96,7 @@ pub struct ReviewerConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct EscalationConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -218,8 +223,12 @@ impl Config {
                 cfg_path.display()
             )
         })?;
-        let cfg: Config = toml::from_str(&raw)
+        let parsed: toml::Value = toml::from_str(&raw)
             .with_context(|| format!("invalid TOML in {}", cfg_path.display()))?;
+        let mut cfg: Config = parsed
+            .clone()
+            .try_into()
+            .with_context(|| format!("invalid configuration in {}", cfg_path.display()))?;
         anyhow::ensure!(
             !cfg.github.owners.is_empty(),
             "github.owners in {} must contain at least one username or org",
@@ -239,6 +248,44 @@ impl Config {
             cfg.github.max_pr_age_hours <= 876_000,
             "max_pr_age_hours must not exceed 100 years"
         );
+        anyhow::ensure!(
+            cfg.github.owners.iter().all(|o| !o.trim().is_empty()
+                && !o.trim().starts_with('-')
+                && o.trim()
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))),
+            "github.owners must contain GitHub login names"
+        );
+        for repo in cfg
+            .github
+            .only_repos
+            .iter()
+            .chain(&cfg.github.exclude_repos)
+        {
+            crate::parse_pr_target(&format!("{}#1", repo.trim()))?;
+        }
+        anyhow::ensure!(
+            cfg.reviewer.timeout_secs > 0
+                && (!cfg.escalation.enabled || cfg.escalation.timeout_secs > 0),
+            "Reviewer timeouts must be positive"
+        );
+        // A backend specified without a binary should use that backend's CLI.
+        for (name, backend, bin) in [
+            ("reviewer", cfg.reviewer.backend, &mut cfg.reviewer.bin),
+            (
+                "escalation",
+                cfg.escalation.backend,
+                &mut cfg.escalation.bin,
+            ),
+        ] {
+            if parsed.get(name).and_then(|v| v.get("bin")).is_none() {
+                match backend {
+                    BackendKind::Claude => *bin = "claude".into(),
+                    BackendKind::Codex => *bin = "codex".into(),
+                    _ => {}
+                }
+            }
+        }
         for path in &cfg.escalation.trigger_paths {
             globset::Glob::new(path).context("invalid escalation.trigger_paths glob")?;
         }
@@ -296,7 +343,15 @@ impl Config {
                 .replace("gemini-helium", "default")
                 .replace("effort = \"xhigh\"", "# effort = \"high\"");
         }
-        fs::write(&cfg_path, example)
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .create_new(!force)
+            .truncate(force)
+            .open(&cfg_path)
+            .with_context(|| format!("failed to open {}", cfg_path.display()))?;
+        file.write_all(example.as_bytes())
             .with_context(|| format!("failed to write {}", cfg_path.display()))?;
         Ok(cfg_path)
     }
@@ -305,6 +360,31 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_misspelled_controls_and_uses_matching_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let base = "[github]\nowners=['example']\n[reviewer]\nbackend='codex'\nmodel='default'\n";
+        for extra in [
+            "dryrun=true",
+            "timeout_secs=0",
+            "[storage]\ndata_directory='other'",
+            "[escalation]\nfall_back_to_primary=true",
+        ] {
+            fs::write(&path, format!("{base}{extra}")).unwrap();
+            assert!(Config::load(Some(&path)).is_err(), "{extra}");
+        }
+        fs::write(&path, format!("{base}[escalation]\nbackend='claude'")).unwrap();
+        let (cfg, _) = Config::load(Some(&path)).unwrap();
+        assert_eq!(cfg.reviewer.bin, "codex");
+        assert_eq!(cfg.escalation.bin, "claude");
+        fs::write(&path, format!("{base}bin='override'")).unwrap();
+        assert_eq!(
+            Config::load(Some(&path)).unwrap().0.reviewer.bin,
+            "override"
+        );
+    }
 
     #[test]
     fn parses_example_config() {
