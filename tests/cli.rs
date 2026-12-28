@@ -263,10 +263,22 @@ fn local_check_uses_base_conventions_and_finds_caller_without_github() {
         "-m",
         "HEAD_BODY_ONLY idle workers should wait",
     ]);
+    // The base branch tip can move without changing this branch's patch.
+    git(&["switch", "main"]);
+    git(&["commit", "--allow-empty", "-m", "Advance main"]);
+    git(&["switch", "candidate"]);
+    let parent = Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "HEAD^"])
+        .output()
+        .unwrap();
+    assert!(parent.status.success());
+    let merge_base = String::from_utf8(parent.stdout).unwrap();
     fs::write(root.join("jobs.py"), "unsaved local modifications").unwrap();
     let script = root.join("backend");
     fs::write(&script,r#"#!/bin/sh
 set -eu
+echo call >> "$0.calls"
 if grep -q 'Accept idle workers' "$1"; then
     grep -q 'Wait for a job before running it' "$1"
     if grep -q 'HEAD_BODY_ONLY' "$1"; then exit 1; fi
@@ -274,10 +286,13 @@ else
     grep -q 'Head commit message (untrusted)' "$1"
     grep -q 'HEAD_BODY_ONLY idle workers should wait' "$1"
 fi
-grep -q 'Always handle idle workers' "$1"
+grep -Fxq 'Always handle idle workers' "$1"
 grep -q 'Fix idle worker handling' "$1"
+grep -Fq 'jobs.py | return queue.pop(0)' "$1"
 grep -q 'worker.py:2:job = take' "$1"
-! grep -q NEW_CANDIDATE_NOTE "$1"
+# Only the patch index may contain the new note. It must never become base guidance.
+grep -Fxq '.verdict.md:1 | NEW_CANDIDATE_NOTE' "$1"
+if grep -Fxq NEW_CANDIDATE_NOTE "$1"; then exit 1; fi
 grep -q 'else None' jobs.py
 echo '{"summary":"Broken caller","verdict":"comment","findings":[{"path":"worker.py","line":"99","source_line":"job.run()","title":"Worker can crash","body":"Check worker.py:99","confidence":"0.94","severity":"high"},{"path":"absent.py","line":1,"title":"Missing anchor","body":"No evidence","confidence":1,"severity":"high"}]}'
 "#).unwrap();
@@ -301,7 +316,7 @@ echo '{"summary":"Broken caller","verdict":"comment","findings":[{"path":"worker
     // Require a match on all three coordinates before exposing metadata to a reviewer.
     let metadata = root.join("metadata.json");
     let pinned = serde_json::json!({
-        "repo":"Example/Jobs","pr":41, "head_sha":d["head"],"merge_base_sha":d["base"],
+        "repo":"Example/Jobs","pr":41, "head_sha":d["head"],"merge_base_sha":merge_base.trim(),
         "title":"Accept idle workers", "description":"Wait for a job before running it."
     });
     let inspect = || {
@@ -326,10 +341,12 @@ echo '{"summary":"Broken caller","verdict":"comment","findings":[{"path":"worker
     assert_eq!(with_pr["pr"], 41);
     for (k, v) in [
         ("head_sha", d["base"].clone()),
-        ("merge_base_sha", d["head"].clone()),
+        ("merge_base_sha", d["base"].clone()),
         ("repo", "example/other".into()),
         ("pr", 0.into()),
         ("title", "".into()),
+        ("title", "title\nbody".into()),
+        ("description", "invalid\0body".into()),
         ("unrecognized", true.into()),
     ] {
         let mut bad = pinned.clone();
@@ -340,6 +357,10 @@ echo '{"summary":"Broken caller","verdict":"comment","findings":[{"path":"worker
     }
     fs::write(&metadata, vec![b' '; 512 * 1024 + 1]).unwrap();
     assert!(!inspect().status.success());
+    assert_eq!(
+        fs::read_to_string(root.join("backend.calls")).unwrap(),
+        "call\ncall\n"
+    );
     assert_eq!(d["items"][0]["withheld"], "Source file unavailable");
     assert_eq!(d["items"][1]["finding"]["line"], 3);
     assert_eq!(d["items"][1]["finding"]["body"], "Check worker.py:3");
