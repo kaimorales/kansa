@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 const BUDGET: usize = 1800;
 const MAX_LINKS: usize = 3;
 const MAX_DEFINITIONS: usize = 64;
+type Definitions<'a> = HashMap<(&'a str, &'a str), Vec<(usize, &'a Definition)>>;
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
 struct Pair {
@@ -151,6 +152,7 @@ impl Pairs {
         git: &Git,
         files: &[File],
         facts: &[Option<Facts>],
+        definitions: &Definitions<'_>,
     ) -> Result<String> {
         let mut groups: Vec<_> = self.sites.into_values().collect();
         groups.sort_unstable();
@@ -259,6 +261,27 @@ impl Pairs {
                 output.push_str(&body);
             }
         }
+        // Use spare space only. A missing third blob must not cost the original pair.
+        if remaining >= 100 {
+            let related = groups
+                .iter()
+                .map(|g| &g[0])
+                .filter(|p| shown.contains(&(p.provider, p.definition)))
+                .find_map(|p| p.related_method(files, facts, definitions));
+            if let Some((file, def, label)) = related {
+                let _ = git.blobs(&[file], |_, data| {
+                    let Ok(text) = std::str::from_utf8(data) else {
+                        return;
+                    };
+                    if let Some(body) = whole(file, text, def.start, def.end) {
+                        if label.len() + body.len() <= remaining {
+                            output.push_str(&label);
+                            output.push_str(&body);
+                        }
+                    }
+                });
+            }
+        }
         Ok(format!(
             "\nCross-file contracts to check at HEAD (untrusted excerpts, possible namesakes). \
              Verify the binding and surrounding guards. Compare what the caller passes and expects \
@@ -268,6 +291,64 @@ impl Pairs {
 }
 
 impl Pair {
+    // A caller may pass a value and also call a method on it. When that
+    // method touches the field in the edit, show what it actually does.
+    fn related_method<'a>(
+        &self,
+        files: &'a [File],
+        facts: &[Option<Facts>],
+        definitions: &Definitions<'a>,
+    ) -> Option<(&'a File, &'a Definition, String)> {
+        if self.caller_changed || self.test {
+            return None;
+        }
+        let lang = super::family(files[self.provider].grammar);
+        let caller = facts[self.caller].as_ref()?;
+        let scope = self.scope(caller)?;
+        for access in facts[self.provider].as_ref()?.members.iter().filter(|m| {
+            !m.call && m.line == self.edit && m.receiver != "self" && m.receiver != "this"
+        }) {
+            if !caller
+                .references
+                .iter()
+                .any(|r| r.line == self.call && !r.call && r.name == access.receiver)
+            {
+                continue;
+            }
+            for call in caller.members.iter().filter(|m| {
+                m.call
+                    && m.receiver == access.receiver
+                    && (scope.start..=scope.end).contains(&m.line)
+            }) {
+                let Some(&[(i, method)]) = definitions
+                    .get(&(lang, call.name.as_str()))
+                    .map(Vec::as_slice)
+                else {
+                    continue;
+                };
+                if i == self.provider || i == self.caller || is_test(&files[i].path) {
+                    continue;
+                }
+                if facts[i].as_ref()?.members.iter().any(|m| {
+                    matches!(m.receiver.as_str(), "self" | "this")
+                        && m.name == access.name
+                        && !m.call
+                        && (method.start..=method.end).contains(&m.line)
+                }) {
+                    return Some((
+                        &files[i],
+                        method,
+                        format!(
+                            "\nPossible related method: {}.{} uses {}\n  ",
+                            call.receiver, call.name, access.name
+                        ),
+                    ));
+                }
+            }
+        }
+        None
+    }
+
     fn compact(
         &self,
         provider: &File,
@@ -289,13 +370,16 @@ impl Pair {
     }
 
     fn enclosing(&self, file: &File, text: &str, facts: &[Option<Facts>]) -> Option<String> {
-        let scope = facts[self.caller]
-            .as_ref()?
+        let scope = self.scope(facts[self.caller].as_ref()?)?;
+        whole(file, text, scope.start, scope.end)
+    }
+
+    fn scope<'a>(&self, facts: &'a Facts) -> Option<&'a Definition> {
+        facts
             .definitions
             .iter()
             .filter(|d| d.start <= self.call && self.call <= d.end)
-            .min_by_key(|d| d.end - d.start)?;
-        whole(file, text, scope.start, scope.end)
+            .min_by_key(|d| d.end - d.start)
     }
 }
 

@@ -10,6 +10,37 @@ use tree_sitter::{Language, Node, ParseOptions, Parser, TreeCursor};
 pub struct Facts {
     pub definitions: Vec<Definition>,
     pub references: Vec<Reference>,
+    pub members: Vec<Member>,
+}
+
+/// A plain receiver and one member, excluding computed and chained receivers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Member {
+    pub receiver: String,
+    pub name: String,
+    pub line: u32,
+    pub call: bool,
+}
+
+fn member(node: Node<'_>, source: &str, role: Role) -> Option<Member> {
+    let field = match node.kind() {
+        "attribute" => "attribute",
+        "member_expression" => "property",
+        _ => return None,
+    };
+    let object = node.child_by_field_name("object")?;
+    let receiver = match object.kind() {
+        "identifier" => identifier(object, source)?,
+        "this" => "this",
+        _ => return None,
+    };
+    let name = identifier(node.child_by_field_name(field)?, source)?;
+    Some(Member {
+        receiver: receiver.to_owned(),
+        name: name.to_owned(),
+        line: node.start_position().row as u32 + 1,
+        call: role == Role::Call,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -323,6 +354,11 @@ impl Facts {
                 });
             }
             return;
+        }
+        if self.members.len() < 128 {
+            if let Some(access) = member(node, source, role) {
+                self.members.push(access);
+            }
         }
         let declared = definition(node, caller.is_none());
         let mut scope = caller;

@@ -132,7 +132,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v4:{}:{}", self.grammar, self.oid)
+        format!("v5:{}:{}", self.grammar, self.oid)
     }
 }
 #[derive(Default, Debug)]
@@ -746,7 +746,7 @@ pub fn inspect(
             Err(e) => tracing::warn!(error=%e,"Prior source unavailable"),
         }
     }
-    match pairs.evidence(&git, &files, &facts) {
+    match pairs.evidence(&git, &files, &facts, &definitions) {
         Ok(evidence) => stats.text.push_str(&evidence),
         Err(e) => tracing::warn!(error=%e,"Contract excerpts unavailable"),
     }

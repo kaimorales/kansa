@@ -768,3 +768,95 @@ fn ownership_hint_requires_unchanged_precedent_and_uses_committed_head() {
     git(dir, &["commit", "-am", "Grow beyond the context budget"]);
     assert!(!read("").contains("Ownership check"));
 }
+
+#[test]
+fn a_shared_receiver_links_the_edited_read_to_a_unique_method_in_the_caller() {
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path();
+    let store = tempfile::tempdir().unwrap();
+    git(dir, &["init", "-b", "main"]);
+    fs::write(
+        dir.join("view.py"),
+        "def panel(board):\n    return lambda: board.cards[0]\n",
+    )
+    .unwrap();
+    fs::write(dir.join("screen.py"), "from view import panel\ndef screen(board, other):\n    read = panel(board)\n    other.erase()\n    board.advance()\n    return read()\n").unwrap();
+    fs::write(dir.join("board.py"), "class Board:\n    def erase(self):\n        self.cards = []\n    def advance(self):\n        self.cards = self.cards[1:]\n").unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "Show the first card"]);
+    git(dir, &["switch", "-c", "branch"]);
+    fs::write(
+        dir.join("view.py"),
+        "def panel(board):\n    return board.cards.__getitem__\n",
+    )
+    .unwrap();
+    git(dir, &["commit", "-am", "Bind the lookup"]);
+    fs::write(dir.join("board.py"), "uncommitted replacement\n").unwrap();
+    let read = || explain(dir, store.path(), "");
+    let cold = read();
+    let links = cold.split_once("Cross-file contracts").unwrap().1;
+    assert!(
+        links.contains("board.py:4 |     def advance(self):"),
+        "{links}"
+    );
+    assert!(links.contains("self.cards = self.cards[1:]"));
+    assert!(!links.contains("def erase") && !links.contains("uncommitted"));
+    assert!(links.len() < 1800);
+    assert!(read().ends_with(links));
+    assert!(!explain(dir, store.path(), "syntax_index=false").contains("Possible related method"));
+    fs::write(
+        dir.join("second.py"),
+        "class Folder:\n    def advance(self):\n        self.cards.sort()\n",
+    )
+    .unwrap();
+    git(dir, &["add", "second.py"]);
+    git(dir, &["commit", "-m", "A second method with the same name"]);
+    let ambiguous = read();
+    assert!(ambiguous.contains("panel (definition edited)"));
+    assert!(!ambiguous.contains("Possible related method"));
+}
+
+#[test]
+fn related_method_needs_real_matching_field_access_and_must_fit_whole() {
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path();
+    let store = tempfile::tempdir().unwrap();
+    git(dir, &["init", "-b", "main"]);
+    fs::write(
+        dir.join("badge.ts"),
+        "export function badge(cart: Cart) { return cart.total; }\n",
+    )
+    .unwrap();
+    fs::write(dir.join("view.ts"), "function view(cart: Cart) {\n  const first = badge(cart);\n  cart.refresh();\n  return first;\n}\n").unwrap();
+    fs::write(
+        dir.join("cart.ts"),
+        "class Cart { refresh() { this.total = 1; } }\n",
+    )
+    .unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "Display a total"]);
+    git(dir, &["switch", "-c", "branch"]);
+    fs::write(
+        dir.join("badge.ts"),
+        "export function badge(cart: Cart) { return () => cart.total; }\n",
+    )
+    .unwrap();
+    git(dir, &["commit", "-am", "Read the total later"]);
+    let read = || explain(dir, store.path(), "");
+    let initial = read();
+    assert!(initial.contains("Possible related method"), "{initial}");
+    for body in [
+        "this.subtotal = 0; // this.total".to_owned(),
+        format!("this.total = 1; // {}", "x".repeat(1900)),
+    ] {
+        fs::write(
+            dir.join("cart.ts"),
+            format!("class Cart {{\n  refresh() {{\n    {body}\n  }}\n}}\n"),
+        )
+        .unwrap();
+        git(dir, &["commit", "-am", "Update refresh"]);
+        let plan = read();
+        assert!(plan.contains("badge (definition edited)"));
+        assert!(!plan.contains("Possible related method"));
+    }
+}
