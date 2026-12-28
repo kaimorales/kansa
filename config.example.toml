@@ -86,7 +86,8 @@ suppress_repeats = true
 # Include base-branch history and current reference lines in reviewer prompts.
 history_context = true
 
-# Cache and match definitions and caller paths for supported languages.
+# Match definitions and callers. Review prompts can include short excerpts
+# from unchanged source files. The syntax cache stores names and locations.
 # For automatic and local reviews, this also requires history_context.
 syntax_index = true
 

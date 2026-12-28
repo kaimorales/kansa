@@ -68,6 +68,17 @@ For large repositories Verdict prioritizes changed files and searches the tree f
 
 Run `verdict context src/file.py` to inspect the current HEAD without a diff. Pass the global `--config` before the subcommand when using a nondefault store. This command also works without a config.
 
+### Checking a cross-file contract
+
+A function can change its behavior without changing its signature. Imagine that `availability()` starts returning `"waitlist"` for a full class. An untouched booking check that accepts anything except `"closed"` could still confirm a seat. A check that accepts only `"open"` would reject it. Both patches can look identical.
+
+Run `verdict check --base main --explain` to see the cross-file excerpts for a committed change without starting a reviewer. In JSON the excerpts are part of `plan.evidence`. The model gets these leads in its existing review call. It must verify the actual binding, surrounding guards and observable failure before commenting.
+
+- When a definition changes, Verdict pairs its edited code with a possible call in an untouched file. When a call changes, including an edit inside a multiline argument list, it can show the unchanged definition alongside it.
+- The paired excerpts require a direct call or JSX tag and a single matching definition in the indexed language family. JavaScript, TypeScript and TSX share a family. Receiver calls such as `obj.save()` and qualified paths such as `module::save()` can appear in the broader name search but are excluded from these pairs.
+- Matching by name cannot resolve shadowing, imports, aliases or dynamic dispatch. The index may omit other definitions. Deletion-only edits and migrations that edit both files rely on the regular diff and symbol search.
+- Verdict includes up to three pairs within a combined 1,800-byte excerpt budget. It reads committed HEAD blobs, including source from untouched files. The syntax cache stores locations and names. Treat the prompt and exported plan as source code. Set `syntax_index = false` to disable the syntax search and paired excerpts.
+
 ### Record decisions
 
 ```sh

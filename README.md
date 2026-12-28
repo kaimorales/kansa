@@ -66,7 +66,7 @@ Use `verdict init --owner your-org --backend claude` for every eligible reposito
 ## What happens on a push
 
 1. **Checkout.** Fetch the PR ref and base branch into a cached bare repository. Verify the expected head and create a detached worktree.
-2. **Context.** Look for earlier changes to the same files, lines introduced by past commits that this patch removes, related paths and references in the current source. Include optional [repository conventions](.verdict.md) from the base revision. These are leads for the reviewer to check.
+2. **Context.** Look for earlier changes to the same files, lines introduced by past commits that this patch removes, related paths and references in the current source. Pair [changed functions with untouched callers](docs/operations.md#checking-a-cross-file-contract) so the reviewer can check how a new result is used. Include optional [repository conventions](.verdict.md) from the base revision. These are leads for the reviewer to check.
 3. **Review.** Ask for a concrete failure, affected caller and fix. Optionally route severe findings or selected paths to a second model. A failed second pass withholds the review by default.
 4. **Verification.** Compare source quotes with Git objects. Move a misplaced quote only when it has a unique match. Route verified findings outside the diff to the summary. Filter low-confidence, duplicate and repeated findings before applying the comment limit.
 5. **Publication.** Recheck both revisions and PR state. Save a delivery record in SQLite before submitting against the reviewed head. If the connection drops, [reconcile the receipt](docs/operations.md#recover-a-pending-review) before sending anything else for that commit. A clean review normally stays silent.
