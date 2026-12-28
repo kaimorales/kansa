@@ -206,3 +206,92 @@ suppress_repeats=true
     run(&review, false);
     assert!(!sent.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn local_check_uses_base_conventions_and_finds_caller_without_github() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.org",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    fs::write(root.join(".verdict.md"), "Always handle idle workers").unwrap();
+    fs::write(
+        root.join("jobs.py"),
+        "def take(queue):\n    return queue.pop(0)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("worker.py"),
+        "from jobs import take\njob = take(queue)\njob.run()\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "Fix idle worker handling"]);
+    git(&["switch", "-c", "candidate"]);
+    fs::write(root.join(".verdict.md"), "NEW_CANDIDATE_NOTE").unwrap();
+    fs::write(
+        root.join("jobs.py"),
+        "def take(queue):\n    return queue.pop(0) if queue else None\n",
+    )
+    .unwrap();
+    git(&["commit", "-am", "Allow empty queues"]);
+    fs::write(root.join("jobs.py"), "unsaved local modifications").unwrap();
+    let script = root.join("backend");
+    fs::write(&script,r#"#!/bin/sh
+set -eu
+grep -q 'Always handle idle workers' "$1"
+grep -q 'Fix idle worker handling' "$1"
+grep -q 'worker.py:2:job = take' "$1"
+! grep -q NEW_CANDIDATE_NOTE "$1"
+grep -q 'else None' jobs.py
+echo '{"summary":"Broken caller","verdict":"comment","findings":[{"path":"worker.py","line":"99","source_line":"job.run()","title":"Worker can crash","body":"Check worker.py:99","confidence":"0.94","severity":"high"},{"path":"absent.py","line":1,"title":"Missing anchor","body":"No evidence","confidence":1,"severity":"high"}]}'
+"#).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let cfg = root.join("config.toml");
+    fs::write(&cfg,format!("[github]\nowners=['example']\ngh_bin='no-such-gh-cli'\n[reviewer]\nbackend='custom'\nmodel='fixture'\ncustom_command=[{script:?},'{{prompt_file}}']\n")).unwrap();
+    let output = cli()
+        .current_dir(root)
+        .arg("--config")
+        .arg(&cfg)
+        .args(["check", "--json", "--fail-on", "high"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let d: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(d["items"][0]["withheld"], "Source file unavailable");
+    assert_eq!(d["items"][1]["finding"]["line"], 3);
+    assert_eq!(d["items"][1]["finding"]["body"], "Check worker.py:3");
+    assert_eq!(d["items"][1]["inline"], false);
+    assert_eq!(
+        fs::read_to_string(root.join("jobs.py")).unwrap(),
+        "unsaved local modifications"
+    );
+    assert!(!root.join(".verdict").exists());
+}
