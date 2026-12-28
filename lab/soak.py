@@ -2,6 +2,7 @@
 """Offline process-level failure tests against a built Verdict binary (POSIX)."""
 
 import argparse
+from contextlib import closing
 import datetime
 import json
 import os
@@ -82,6 +83,11 @@ case "$1 $2" in
         i=$((i+1))
       done
       touch "$FIX/model_released"
+    fi
+    if test -f "$FIX/hang_verifier" && test -f .verdict/candidates.json; then
+      echo '{"summary":"Incomplete verifier","verdict":"approve","findings":[]}'
+      touch "$FIX/approval_written"
+      exec sleep 15
     fi
     cat "$FIX/model" ;;
   *) echo "unexpected command: $*" >&2; exit 73 ;;
@@ -442,6 +448,32 @@ def bad_model(f):
     check(f.state() == ("posted",) and f.count("posts") == 1, "New head still blocked")
 
 
+def verifier_timeout(f):
+    config = f.path / "config.toml"
+    config.write_text(config.read_text().replace("timeout_secs=10", "timeout_secs=1")
+                      + 'mode="verified"\npost_when_clean=true\n')
+    gate = f.path / "hang_verifier"
+    gate.touch()
+    result = f.once(allow_failure=True)
+    check(result.returncode == 1 and (f.path / "approval_written").is_file(),
+          "Verifier did not reach the simulated timeout")
+    check(f.count("models") == 2 and not f.count("posts") and f.state() == ("failed",),
+          "An unfinished verifier published the draft or its own approval")
+    with closing(sqlite3.connect(f.path / "store" / "verdict.db")) as db:
+        failures, error = db.execute(
+            "SELECT failures,error FROM reviews WHERE repo=? AND pr_number=7 AND head_sha=?",
+            (REPO, f.head),
+        ).fetchone()
+    check(failures == 1 and "Verifying review evidence" in error and "timed out" in error,
+          "Lost the failed stage, timeout reason or retry count")
+    gate.unlink()
+    f.once()
+    f.once()
+    check(f.count("models") == 4 and f.count("posts") == 1 and f.state() == ("posted",),
+          "Retry failed or submitted twice for the same revision")
+    f.accepted()
+
+
 def empty_decisions(f):
     with (f.path / "config.toml").open("a") as settings:
         settings.write('post_when_clean=true\nmode="verified"\n')
@@ -531,6 +563,7 @@ def main():
         "oversize + recovery": size,
         "incomplete diff + recovery": incomplete,
         "invalid model output + retry budget": bad_model,
+        "verifier timeout + same-revision recovery": verifier_timeout,
         "explicit approval required for clean reviews": empty_decisions,
         "conflicting traces + clean-review settings": unresolved_trace,
         f"{args.cycles} revisions / {args.cycles*2} polls": lambda f: repeat(f, args.cycles),
