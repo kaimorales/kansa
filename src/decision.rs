@@ -60,15 +60,6 @@ impl Decision {
                     + 1;
             }
         }
-        let verdict = if output.verdict == "approve"
-            && traces
-                .iter()
-                .any(|t| t.outcome != crate::trace::Outcome::Holds)
-        {
-            "comment".to_owned()
-        } else {
-            output.verdict
-        };
         let items = indexed
             .into_iter()
             .map(|(_, mut f)| {
@@ -100,7 +91,7 @@ impl Decision {
             model,
             escalated,
             summary: output.summary,
-            verdict,
+            verdict: output.verdict,
             items,
             traces,
         }

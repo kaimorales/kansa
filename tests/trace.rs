@@ -324,3 +324,38 @@ fn trace_verification_shares_a_single_judge_with_specialists() {
     assert_eq!(calls.lines().count(), 3);
     assert!(calls.ends_with("judge.md\n"));
 }
+
+#[test]
+fn conflicting_observations_prevent_a_clean_result_without_inventing_a_bug() {
+    let tmp = fixture(Some("record"));
+    let store = tmp.path();
+    let mut reply = clean();
+    reply["traces"][0]["expected"] = json!("[2, 10]");
+    reply["traces"][0]["observed"] = json!("[10, 2]");
+    fs::write(store.join("prompt.md.json"), reply.to_string()).unwrap();
+    let result = success(check(store, &[]));
+    assert_eq!(result["verdict"], "comment");
+    assert_eq!(result["traces"][0]["outcome"], "unknown");
+    assert_eq!(result["items"], json!([]));
+}
+
+#[test]
+fn trace_settings_require_targeted_checks_and_do_not_change_legacy_schema() {
+    let tmp = fixture(None);
+    let store = tmp.path();
+    let path = store.join("config.toml");
+    let original = fs::read_to_string(&path).unwrap();
+    for invalid in [
+        "trace_mode='verify'\ntargeted_checks=false",
+        "trace_mode='maybe'",
+    ] {
+        fs::write(&path, format!("{original}\n{invalid}\n")).unwrap();
+        assert!(!check(store, &["--explain"]).status.success());
+    }
+    assert!(!store.join("calls").exists());
+    fs::write(&path, original).unwrap();
+    let mut response = clean();
+    response["traces"] = json!([]);
+    fs::write(store.join("prompt.md.json"), response.to_string()).unwrap();
+    assert!(!check(store, &[]).status.success());
+}

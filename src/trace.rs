@@ -66,6 +66,7 @@ fn schema(names: &[&str]) -> Result<Vec<u8>> {
 
 const CONTRACT: &str = r#"Supply a compact example for each assigned check, including when no defect is found. These are static test vectors, not a report of tests run. Use concrete values rather than assurances. Do not include private reasoning or review instructions in the result.
 input = smallest supported input or event sequence at the boundary. intermediate = a named value or state at the changed operation. expected = the caller's required result. observed = predicted visible result in this revision. evidence = exactly one repo-relative path:line from HEAD (prefer a changed line), or base:path:line for a removed line. Use one-based numbers. Keep each field under 400 characters.
+Pick the observable from a real consumer or a documented contract before calculating the result. Compare that SAME observable in expected and observed, using short canonical values (e.g. a list of IDs, count, or final state). When they match, use identical strings. A preserved display label cannot establish a correct ordering. If two inputs might collapse to one key, start with their required order reversed. For a cutoff, use the smallest complete input ending exactly there with another item beyond it. For state transitions, include the next read or retry. Validate against existing guards and intent.
 Use holds if the example works, fails only for a reachable new regression, unknown if evidence is insufficient. For fails, finding must be the 1-based position of the corresponding finding in findings. Otherwise use 0. Keep unrelated supported findings too. Try a neighboring input and check any existing guard before deciding. Do not force a bug or approve an unresolved assumption."#;
 
 pub struct Session<'a> {
@@ -98,8 +99,18 @@ impl Session<'_> {
             "{prompt}\n\n{CONTRACT}\nRequired traces, exactly one per check: {}.",
             names.join(", ")
         );
-        let out = run_reviewer(spec, self.path, &request, &schema_file, &prompt_file)?;
+        let mut out = run_reviewer(spec, self.path, &request, &schema_file, &prompt_file)?;
         validate(&out, &names, |e| self.cited(e))?;
+        // A prose mismatch alone does not establish a defect. Withhold a clean
+        // result until the same observable can be compared without guessing.
+        for example in &mut out.traces {
+            if example.outcome == Outcome::Holds && example.observed != example.expected {
+                example.outcome = Outcome::Unknown;
+            }
+        }
+        if out.verdict == "approve" && out.traces.iter().any(|t| t.outcome != Outcome::Holds) {
+            out.verdict = "comment".into();
+        }
         Ok(out)
     }
 
