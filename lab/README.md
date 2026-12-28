@@ -85,3 +85,24 @@ Useful flags:
 - **Regressions**: A case passes only on a **strict hit** — an active (`withheld: null`) finding anchored on an expected file and line range whose `title` + `body` matches all required concept groups. Near-misses (matching only a withheld finding, or matching file/line without the core concept) are reported separately and counted as misses. Extra unrelated active findings are counted explicitly rather than hidden.
 - **Clean controls**: A case passes only with **0 active findings**. Any active finding counts as a false positive regardless of severity.
 - **Scope**: Six tiny synthetic Python repositories are a smoke test and prompt/context calibration check — not a statistically representative benchmark of general PR-review accuracy across languages, large codebases, or production traffic. Treat results as directional signal only.
+
+## Local MLX run
+
+The [recorded run](gemma-12b.json) used the six synthetic cases with local 4-bit Gemma 4 12B instruction weights on Apple silicon. The model saw the prompt, schema, diff and all Python source files in each tiny checkout. It had no access to the scoring rules. Four regression findings matched the strict rules and both clean cases produced zero active findings. This run cannot tell us how a different backend would perform, how much history alone helped, or how Verdict compares with a commercial reviewer.
+
+To repeat the experiment with your own local MLX weights, install MLX LM in a Python environment on Apple silicon. Put the following in a separate configuration file, replacing all three absolute paths. Use this small-repository adapter only with the lab. The ordinary CLI backends can navigate a full checkout.
+
+```toml
+[github]
+owners = ["fixture"]
+
+[reviewer]
+backend = "custom"
+model = "local-mlx"
+custom_command = ["/path/to/python", "/path/to/verdict/lab/mlx_fixture.py", "/path/to/model", "{prompt_file}", "{schema_file}"]
+```
+
+```sh
+cargo build --release --locked
+python3 lab/bench.py --verdict target/release/verdict --config /path/to/lab.toml --json
+```
