@@ -530,7 +530,7 @@ pub fn inspect(
                     if let (Some((diff, _)), Some([provider])) =
                         (patch, definitions.get(&(lang, name)).map(Vec::as_slice))
                     {
-                        if local != changed.contains(files[provider.0].path.as_str()) {
+                        if local || changed.contains(files[provider.0].path.as_str()) {
                             pairs.consider(&files, diff, (i, r), *provider);
                         }
                     }

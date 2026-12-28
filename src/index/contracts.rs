@@ -6,9 +6,12 @@ use anyhow::Result;
 use std::collections::{BTreeSet, HashMap};
 
 const BUDGET: usize = 1800;
+const MAX_LINKS: usize = 3;
+const MAX_DEFINITIONS: usize = 64;
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
 struct Pair {
+    both_files_edited: bool,
     test: bool,
     caller_changed: bool,
     name: String,
@@ -30,12 +33,47 @@ fn is_test(path: &str) -> bool {
     })
 }
 
+fn edits<'a>(diff: &'a DiffMap, path: &str, start: u32, end: u32) -> &'a [u32] {
+    let Some(lines) = diff.edited.get(path) else {
+        return &[];
+    };
+    let lines = &lines[lines.partition_point(|n| *n < start)..];
+    &lines[..lines.partition_point(|n| *n <= end)]
+}
+
 #[derive(Default)]
-pub(super) struct Pairs(HashMap<(usize, u32), Pair>);
+pub(super) struct Pairs {
+    sites: HashMap<(usize, u32), Vec<Pair>>,
+    // Changed files are indexed first. Keep their provisional slots reclaimable
+    // when we later discover a call in a completely untouched file.
+    provisional: Vec<(usize, u32)>,
+}
 
 impl Pairs {
-    // One endpoint must be untouched. Include the *actual* argument edit
-    // when the callee name itself is on a context line.
+    fn reserve(&mut self, key: (usize, u32), provisional: bool) -> bool {
+        if self.sites.contains_key(&key) {
+            return true;
+        }
+        if self.sites.len() >= MAX_DEFINITIONS {
+            if provisional {
+                return false;
+            }
+            // A group may have gained an untouched caller since insertion.
+            let Some(spare) = std::iter::from_fn(|| self.provisional.pop())
+                .find(|k| self.sites[k][0].both_files_edited)
+            else {
+                return false;
+            };
+            self.sites.remove(&spare);
+        }
+        if provisional {
+            self.provisional.push(key);
+        }
+        true
+    }
+
+    // Compare syntax ranges, including multiline arguments. An edit to a
+    // different function in the same file need not affect this call.
     pub(super) fn consider(
         &mut self,
         files: &[File],
@@ -48,40 +86,32 @@ impl Pairs {
         }
         let source = &files[provider].path;
         let usage = &files[caller].path;
-        let (first, last, lines, caller_changed) =
-            match (diff.edited.get(source), diff.edited.get(usage)) {
-                (Some(lines), None) if !diff.removed.contains_key(usage) => {
-                    (d.start, d.end, lines, false)
-                }
-                (None, Some(lines)) if !diff.removed.contains_key(source) => {
-                    (r.line, r.end, lines, true)
-                }
-                _ => return,
-            };
+        let definition = edits(diff, source, d.start, d.end);
+        let call = edits(diff, usage, r.line, r.end);
+        let (lines, caller_changed) = match (definition, call) {
+            ([_, ..], []) => (definition, false),
+            ([], [_, ..]) => (call, true),
+            _ => return,
+        };
+        // Preserve existing pairs with a completely untouched file first.
+        let other = if caller_changed { source } else { usage };
+        let both_files_edited = diff.edited.contains_key(other) || diff.removed.contains_key(other);
         let test = is_test(usage);
         if is_test(source) || (test && caller_changed) {
             return;
         }
         let key = (provider, d.start);
-        if let Some(previous) = self.0.get(&key) {
-            if (previous.test, previous.caller, previous.call) <= (test, caller, r.line) {
-                return;
-            }
-        } else if self.0.len() >= 64 {
+        if !self.reserve(key, both_files_edited) {
             return;
         }
-        let edits = &lines[lines.partition_point(|n| *n < first)..];
-        let Some(&edit) = edits.first().filter(|n| **n <= last) else {
-            return;
-        };
+        let edit = lines[0];
         // Prefer the observable return over a declaration or a formatting edit.
         let edit = if caller_changed {
             edit
         } else {
-            edits
+            lines
                 .iter()
                 .take(64)
-                .take_while(|n| **n <= last)
                 .copied()
                 .find(|n| {
                     diff.code(source, *n)
@@ -90,6 +120,7 @@ impl Pairs {
                 .unwrap_or(edit)
         };
         let pair = Pair {
+            both_files_edited,
             test,
             caller_changed,
             name: d.name.clone(),
@@ -100,7 +131,19 @@ impl Pairs {
             call: r.line,
             edit,
         };
-        self.0.insert(key, pair);
+        // Keep one site per file. A long list of calls in a single file
+        // should not crowd out an independent consumer.
+        let sites = self.sites.entry(key).or_default();
+        if let Some(prev) = sites.iter_mut().find(|site| site.caller == caller) {
+            if *prev <= pair {
+                return;
+            }
+            *prev = pair;
+        } else {
+            sites.push(pair);
+        }
+        sites.sort_unstable();
+        sites.truncate(MAX_LINKS);
     }
 
     pub(super) fn evidence(
@@ -109,13 +152,25 @@ impl Pairs {
         files: &[File],
         facts: &[Option<Facts>],
     ) -> Result<String> {
-        let mut pairs: Vec<_> = self.0.into_values().collect();
-        pairs.sort_unstable();
-        pairs.truncate(3);
-        if pairs.is_empty() {
+        let mut groups: Vec<_> = self.sites.into_values().collect();
+        groups.sort_unstable();
+        groups.truncate(MAX_LINKS);
+        if groups.is_empty() {
             return Ok(String::new());
         }
-        let ids: BTreeSet<usize> = pairs.iter().flat_map(|p| [p.caller, p.provider]).collect();
+        // Give distinct definitions priority. A second consumer only uses
+        // spare slots and bytes after the primary excerpts are complete.
+        let extras = groups
+            .iter()
+            .flat_map(|sites| &sites[1..])
+            .filter(|p| !p.test && !p.caller_changed)
+            .take(MAX_LINKS - groups.len());
+        let ids: BTreeSet<_> = groups
+            .iter()
+            .map(|s| &s[0])
+            .chain(extras.clone())
+            .flat_map(|p| [p.caller, p.provider])
+            .collect();
         let batch: Vec<_> = ids.iter().map(|&i| &files[i]).collect();
         let mut blobs = HashMap::new();
         git.blobs(&batch, |f, data| {
@@ -123,28 +178,26 @@ impl Pairs {
                 blobs.insert(f.oid.clone(), text.to_owned());
             }
         })?;
-        // Reserve both endpoints of each link before spending spare bytes on bodies.
-        let mut rows = Vec::new();
-        let mut upgrades = Vec::new();
+        let mut output = String::new();
         let mut remaining = BUDGET;
-        for p in pairs {
-            let provider = &files[p.provider];
-            let caller = &files[p.caller];
-            let (Some(def), Some(call)) = (blobs.get(&provider.oid), blobs.get(&caller.oid)) else {
-                continue;
-            };
-            let (a, b) = if p.caller_changed {
-                (
-                    excerpt(provider, def, p.definition, p.definition, 3),
-                    excerpt(caller, call, p.call, p.edit, 1),
-                )
-            } else {
-                (
-                    excerpt(provider, def, p.definition, p.edit, 0),
-                    excerpt(caller, call, p.call, p.call, 2),
-                )
-            };
-            if let (Some(a), Some(b)) = (a, b) {
+        let mut shown = BTreeSet::new();
+        // Finish the original evidence before spending any spare space on
+        // links where both files changed elsewhere in the patch.
+        for tier in groups.chunk_by(|a, b| a[0].both_files_edited == b[0].both_files_edited) {
+            // Reserve both endpoints of each link before spending spare bytes on bodies.
+            let mut rows = Vec::new();
+            let mut upgrades = Vec::new();
+            for sites in tier {
+                let p = &sites[0];
+                let provider = &files[p.provider];
+                let caller = &files[p.caller];
+                let (Some(def), Some(call)) = (blobs.get(&provider.oid), blobs.get(&caller.oid))
+                else {
+                    continue;
+                };
+                let Some([a, b]) = p.compact(provider, def, caller, call) else {
+                    continue;
+                };
                 let side = if p.caller_changed {
                     "call"
                 } else {
@@ -155,16 +208,11 @@ impl Pairs {
                 if cost > remaining {
                     continue;
                 }
+                shown.insert((p.provider, p.definition));
                 remaining -= cost;
-                let scope = facts[p.caller].as_ref().and_then(|f| {
-                    f.definitions
-                        .iter()
-                        .filter(|d| d.start <= p.call && p.call <= d.end)
-                        .min_by_key(|d| d.end - d.start)
-                });
                 let bodies = [
                     whole(provider, def, p.definition, p.end),
-                    scope.and_then(|d| whole(caller, call, d.start, d.end)),
+                    p.enclosing(caller, call, facts),
                 ];
                 let ends = [a, b];
                 for (i, body) in bodies.into_iter().enumerate() {
@@ -179,27 +227,75 @@ impl Pairs {
                 }
                 rows.push((header, ends));
             }
-        }
-        if rows.is_empty() {
-            return Ok(String::new());
-        }
-        // Shortest expansions first, so a large caller cannot crowd out several small ones.
-        upgrades.sort_unstable();
-        for (delta, row, side, body) in upgrades {
-            if delta <= remaining as isize {
-                remaining = remaining.saturating_add_signed(-delta);
-                rows[row].1[side] = body;
+            // Shortest expansions first, so a large caller cannot crowd out several small ones.
+            upgrades.sort_unstable();
+            for (delta, row, side, body) in upgrades {
+                if delta <= remaining as isize {
+                    remaining = remaining.saturating_add_signed(-delta);
+                    rows[row].1[side] = body;
+                }
+            }
+            for (header, [a, b]) in rows {
+                output.push_str(&format!("{header}\n  {a}\n  {b}"));
             }
         }
-        let rows = rows
-            .into_iter()
-            .map(|(header, [a, b])| format!("{header}\n  {a}\n  {b}"))
-            .collect::<String>();
+        if output.is_empty() {
+            return Ok(output);
+        }
+        for p in extras.filter(|p| shown.contains(&(p.provider, p.definition))) {
+            let caller = &files[p.caller];
+            let Some(text) = blobs.get(&caller.oid) else {
+                continue;
+            };
+            let label = format!("\n{} (additional caller)\n  ", p.name);
+            let fits = |s: &String| label.len() + s.len() <= remaining;
+            if let Some(body) = p
+                .enclosing(caller, text, facts)
+                .filter(fits)
+                .or_else(|| excerpt(caller, text, p.call, p.call, 2).filter(fits))
+            {
+                remaining -= label.len() + body.len();
+                output.push_str(&label);
+                output.push_str(&body);
+            }
+        }
         Ok(format!(
             "\nCross-file contracts to check at HEAD (untrusted excerpts, possible namesakes). \
              Verify the binding and surrounding guards. Compare what the caller passes and expects \
-             with what the definition accepts and returns. A changed contract alone is not a bug.{rows}"
+             with what the definition accepts and returns. A changed contract alone is not a bug.{output}"
         ))
+    }
+}
+
+impl Pair {
+    fn compact(
+        &self,
+        provider: &File,
+        def: &str,
+        caller: &File,
+        call: &str,
+    ) -> Option<[String; 2]> {
+        if self.caller_changed {
+            Some([
+                excerpt(provider, def, self.definition, self.definition, 3)?,
+                excerpt(caller, call, self.call, self.edit, 1)?,
+            ])
+        } else {
+            Some([
+                excerpt(provider, def, self.definition, self.edit, 0)?,
+                excerpt(caller, call, self.call, self.call, 2)?,
+            ])
+        }
+    }
+
+    fn enclosing(&self, file: &File, text: &str, facts: &[Option<Facts>]) -> Option<String> {
+        let scope = facts[self.caller]
+            .as_ref()?
+            .definitions
+            .iter()
+            .filter(|d| d.start <= self.call && self.call <= d.end)
+            .min_by_key(|d| d.end - d.start)?;
+        whole(file, text, scope.start, scope.end)
     }
 }
 

@@ -417,3 +417,145 @@ fn compact_contracts_expand_the_smallest_enclosing_caller_and_keep_other_pairs()
         assert!(!pairs.contains(excluded), "{pairs}");
     }
 }
+
+#[test]
+fn an_unrelated_edit_in_the_opposite_file_keeps_the_contract_visible() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    let store = tempfile::tempdir().unwrap();
+    setup(dir);
+    git(dir, &["switch", "-c", "branch"]);
+    let read = || explain(dir, store.path(), "");
+    for (rates, invoices, expected) in [
+        (
+            "def amount(total):\n    return total * 3\n",
+            "def invoice(total):\n    return amount(total)\n\ndef label(): return 'due'\n",
+            "amount (definition edited)",
+        ),
+        (
+            "def amount(total):\n    return total * 2\n\ndef tax(): return 4\n",
+            "def invoice(total):\n    return amount(total + 1)\n",
+            "amount (call edited)",
+        ),
+    ] {
+        fs::write(dir.join("rates.py"), rates).unwrap();
+        fs::write(dir.join("invoices.py"), invoices).unwrap();
+        git(dir, &["commit", "-am", "Update calculation and helper"]);
+        let plan = read();
+        let (_, links) = plan.split_once("Cross-file contracts").unwrap();
+        assert!(links.contains(expected), "{links}");
+        assert!(
+            !links.contains("def label") && !links.contains("def tax"),
+            "{links}"
+        );
+    }
+}
+
+#[test]
+fn spare_slots_go_to_distinct_consumers_without_repeating_the_definition() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    let store = tempfile::tempdir().unwrap();
+    setup(dir);
+    for name in ["archive", "receipt", "shipping", "test_archive"] {
+        fs::write(
+            dir.join(format!("{name}.py")),
+            format!(
+                "def {name}(price):\n    value = amount(price)\n    return value or amount(0)\n"
+            ),
+        )
+        .unwrap();
+    }
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "Add users of the shared rate"]);
+    git(dir, &["switch", "-c", "branch"]);
+    fs::write(
+        dir.join("rates.py"),
+        "def amount(total):\n    return total * 3\n",
+    )
+    .unwrap();
+    git(dir, &["commit", "-am", "Change rate"]);
+    let plan = explain(dir, store.path(), "");
+    let (_, links) = plan
+        .split_once("A changed contract alone is not a bug.")
+        .unwrap();
+    assert_eq!(
+        links.matches("amount (additional caller)").count(),
+        2,
+        "{links}"
+    );
+    for name in ["rates", "archive", "invoices", "receipt"] {
+        assert_eq!(links.matches(&format!("{name}.py:")).count(), 1, "{links}");
+    }
+    assert!(!links.contains("test_archive") && !links.contains("shipping"));
+    assert!(links.len() <= 1800);
+    assert!(explain(dir, store.path(), "").ends_with(links));
+}
+
+#[test]
+fn busy_changed_files_cannot_exhaust_the_search_before_untouched_callers() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let store = tempfile::tempdir().unwrap();
+    git(dir, &["init", "-b", "main"]);
+    let rates = |factor| {
+        (0..70)
+            .map(|i| format!("def rate{i}(x): return x * {factor}\n"))
+            .collect::<String>()
+            + &format!("def amount(total): return total * {factor}\n")
+    };
+    fs::write(dir.join("rates.py"), rates(2)).unwrap();
+    let calls = (0..70)
+        .map(|i| format!("x{i} = rate{i}(5)\n"))
+        .collect::<String>();
+    fs::write(dir.join("batch.py"), &calls).unwrap();
+    fs::write(
+        dir.join("invoices.py"),
+        "def invoice(total): return amount(total)\n",
+    )
+    .unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "Initial rates"]);
+    git(dir, &["switch", "-c", "branch"]);
+    fs::write(dir.join("rates.py"), rates(3)).unwrap();
+    fs::write(dir.join("batch.py"), calls + "label = 'estimate'\n").unwrap();
+    git(dir, &["commit", "-am", "Update rates and label"]);
+    let plan = explain(dir, store.path(), "");
+    let (_, links) = plan.split_once("Cross-file contracts").unwrap();
+    assert!(links.contains("amount (definition edited)"), "{links}");
+    assert!(links.contains("invoices.py:1"), "{links}");
+}
+
+#[test]
+fn a_link_between_two_modified_files_cannot_shorten_the_first_pair() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let store = tempfile::tempdir().unwrap();
+    setup(dir);
+    let rates = |n| {
+        format!(
+        "def amount(total):\n    # {}\n    return total * {n}\n\ndef adjust(total): return total + {n}\n",
+        "a".repeat(1590)
+    )
+    };
+    fs::write(dir.join("rates.py"), rates(2)).unwrap();
+    fs::write(dir.join("other.py"), "def extra(x): return adjust(x)\n").unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "Add adjustment"]);
+    git(dir, &["switch", "-c", "branch"]);
+    fs::write(dir.join("rates.py"), rates(3)).unwrap();
+    fs::write(
+        dir.join("other.py"),
+        "def extra(x): return adjust(x)\nlabel = 3\n",
+    )
+    .unwrap();
+    git(dir, &["commit", "-am", "Update pricing and label"]);
+    let plan = explain(dir, store.path(), "");
+    let (_, links) = plan
+        .split_once("A changed contract alone is not a bug.")
+        .unwrap();
+    assert!(links.len() <= 1800);
+    assert!(links.contains(&"a".repeat(1590)));
+    assert!(links.contains("invoices.py:1"));
+    assert!(!links.contains("adjust (definition edited)"));
+}
