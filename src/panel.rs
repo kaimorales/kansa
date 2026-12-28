@@ -30,6 +30,9 @@ pub fn run(
     let second_model = cfg.peer();
     let judge_model = cfg.judge_model.as_deref();
     let challenge = cfg.verify_all() || (session.mode == Mode::Verify && !plan.is_empty());
+    if second_model.is_some() {
+        tracing::info!("starting a second independent review in parallel");
+    }
     let (assigned, remaining) = plan.split_at(count);
     let mut outputs = std::thread::scope(|scope| -> Result<Vec<ReviewOutput>> {
         let mut workers = vec![];
@@ -164,8 +167,17 @@ pub fn run(
     } else {
         question
     };
+    let candidates = primary.findings.len();
+    tracing::info!(candidates, model = %judge.model, "checking proposals against the source");
     let verified = session
         .review(&judge, &question, "judge.md", plan)
         .context("Verifying review evidence")?;
+    // The verifier can split or merge findings and can discover new ones.
+    // A difference in counts is not the number of rejected proposals.
+    tracing::info!(
+        candidates,
+        findings = verified.findings.len(),
+        "verification complete"
+    );
     Ok((verified, format!("{label} → {} verification", judge.model)))
 }
