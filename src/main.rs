@@ -1,7 +1,11 @@
 mod config;
+mod context;
+mod decision;
 mod diff;
 mod git;
 mod github;
+mod local;
+
 mod review;
 mod runner;
 mod state;
@@ -32,8 +36,38 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Review the committed branch locally, with no GitHub requests or posts
+    Check {
+        /// Compare from the merge base of this ref and HEAD
+        #[arg(long, default_value = "main")]
+        base: String,
+        #[arg(long)]
+        json: bool,
+        /// Exit 2 for eligible findings at this severity or higher
+        #[arg(long,value_parser=["critical","high","medium","low"])]
+        fail_on: Option<String>,
+    },
+    /// Trace earlier fixes and references for tracked files, from the repo root
+    Context {
+        #[arg(required = true)]
+        files: Vec<String>,
+    },
+    /// Explore a sample review offline, without credentials or a model
+    Demo {
+        /// Print the sample decisions as machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check your configuration, tools and GitHub login without running a review
+    Doctor,
     /// Write a starter config.toml at the default config path
     Init {
+        /// GitHub login or organization to watch
+        #[arg(long)]
+        owner: Option<String>,
+        /// Use your installed Codex or Claude CLI with its configured model
+        #[arg(long,value_parser=["codex","claude","agy"])]
+        backend: Option<String>,
         #[arg(long)]
         force: bool,
     },
@@ -67,14 +101,58 @@ fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("verdict=info")),
         )
+        .with_writer(std::io::stderr)
         .with_target(false)
         .init();
 
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Init { force } => {
-            let path = Config::write_example(cli.config.as_deref(), force)?;
+        Commands::Check {
+            base,
+            json,
+            fail_on,
+        } => {
+            let (mut cfg, _) = Config::load(cli.config.as_deref())?;
+            let tmp = tempfile::tempdir()?;
+            cfg.storage.data_dir = tmp.path().display().to_string();
+            let fail = local::check(&ReviewEngine::new(cfg)?, &base, json, fail_on.as_deref())?;
+            drop(tmp);
+            if fail {
+                std::process::exit(2)
+            }
+            Ok(())
+        }
+        Commands::Context { files } => {
+            let leads = context::inspect("git", std::path::Path::new("."), "HEAD", &files, None)?;
+            if leads.is_empty() {
+                println!("No related history or references found.");
+            } else {
+                println!("{leads}");
+            }
+            Ok(())
+        }
+        Commands::Demo { json } => {
+            let d = decision::demo();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&d)?);
+            } else {
+                d.print();
+            }
+            Ok(())
+        }
+        Commands::Doctor => doctor(&Config::load(cli.config.as_deref())?.0),
+        Commands::Init {
+            force,
+            owner,
+            backend,
+        } => {
+            let path = Config::write_example(
+                cli.config.as_deref(),
+                force,
+                owner.as_deref(),
+                backend.as_deref(),
+            )?;
             println!("Wrote starter config to {}", path.display());
             Ok(())
         }
@@ -129,8 +207,8 @@ fn main() -> Result<()> {
             println!("Config: {}", path.display());
             println!("Data:   {}", engine.cfg.data_dir().display());
             println!(
-                "Totals: {} total | {} posted | {} clean | {} seeded | {} failed | {} skipped\n",
-                sum.total, sum.posted, sum.clean, sum.seeded, sum.failed, sum.skipped
+                "Totals: {} total | {} posted | {} clean | {} quiet | {} seeded | {} failed | {} skipped\n",
+                sum.total, sum.posted, sum.clean, sum.quiet, sum.seeded, sum.failed, sum.skipped
             );
             for r in engine.db.recent(limit)? {
                 let short_sha = &r.head_sha[..r.head_sha.len().min(7)];
@@ -167,13 +245,88 @@ fn parse_pr_target(target: &str) -> Result<(String, u64)> {
     let Some((repo, num_str)) = target.split_once('#') else {
         bail!("expected PR target in `owner/repo#number` format, got `{target}`");
     };
-    if !repo.contains('/') {
+    let parts: Vec<_> = repo.split('/').collect();
+    if parts.len() != 2
+        || parts.iter().any(|p| {
+            p.is_empty()
+                || matches!(*p, "." | "..")
+                || p.starts_with('-')
+                || !p
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        })
+    {
         bail!("expected `owner/repo#number`, got `{target}`");
     }
     let num: u64 = num_str
         .parse()
         .map_err(|_| anyhow::anyhow!("invalid PR number in `{target}`"))?;
+    anyhow::ensure!(num > 0 && num <= i64::MAX as u64, "PR number out of range");
     Ok((repo.to_string(), num))
+}
+
+fn doctor(cfg: &Config) -> Result<()> {
+    use std::process::{Command, Stdio};
+    let mut ok = true;
+    let mut check = |name: &str, pass: bool| {
+        println!("{}  {name}", if pass { "ok  " } else { "FAIL" });
+        ok &= pass;
+    };
+    let run = |bin: &str, args: &[&str]| {
+        Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .is_ok_and(|r| r.status.success())
+    };
+    check("Git", run(&cfg.github.git_bin, &["--version"]));
+    check(
+        "GitHub CLI login (gh auth login)",
+        run(&cfg.github.gh_bin, &["auth", "status"]),
+    );
+    check(
+        "GitHub owners configured",
+        !cfg.github
+            .owners
+            .iter()
+            .any(|o| o.trim().is_empty() || o == "your-username"),
+    );
+    for (label, backend, bin, custom) in [
+        (
+            "Primary",
+            cfg.reviewer.backend,
+            &cfg.reviewer.bin,
+            &cfg.reviewer.custom_command,
+        ),
+        (
+            "Second opinion",
+            cfg.escalation.backend,
+            &cfg.escalation.bin,
+            &cfg.escalation.custom_command,
+        ),
+    ]
+    .into_iter()
+    .take(1 + usize::from(cfg.escalation.enabled))
+    {
+        if backend == config::BackendKind::Custom {
+            check(
+                &format!("{label} command configured (not executed)"),
+                custom.first().is_some_and(|s| !s.trim().is_empty()),
+            );
+        } else {
+            check(&format!("{label} CLI ({bin})"), run(bin, &["--version"]));
+        }
+    }
+    println!(
+        "Mode    {}",
+        if cfg.reviewer.dry_run {
+            "preview only"
+        } else {
+            "automatic GitHub comments"
+        }
+    );
+    anyhow::ensure!(ok, "Resolve the failed checks before polling.");
+    Ok(())
 }
 
 #[cfg(test)]

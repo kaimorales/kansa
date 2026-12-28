@@ -20,7 +20,6 @@ pub struct OpenPrCandidate {
 pub struct PrDetail {
     pub number: u64,
     pub title: String,
-    pub url: String,
     #[serde(default)]
     pub body: String,
     #[serde(default)]
@@ -297,7 +296,7 @@ impl GithubClient {
             "-R",
             repo,
             "--json",
-            "number,title,body,url,isDraft,isCrossRepository,state,baseRefOid,headRefOid,headRefName,baseRefName,additions,deletions,changedFiles",
+            "number,title,body,isDraft,isCrossRepository,state,baseRefOid,headRefOid,headRefName,baseRefName,additions,deletions,changedFiles",
         ])?;
         parse_pr_detail(&out, pr_number)
             .with_context(|| format!("invalid `gh pr view` response for {repo}#{pr_number}"))

@@ -14,6 +14,10 @@ exclude_repos = []
 # Skip forked repositories by default.
 include_forks = false
 
+# Independently skip PRs from external forks, even on your own repositories.
+# Only opt in inside a suitably isolated environment.
+allow_fork_prs = false
+
 # Skip draft PRs by default.
 include_drafts = false
 
@@ -73,7 +77,13 @@ max_failures_per_sha = 2
 # Post a brief summary comment even when no findings meet min_confidence.
 post_when_clean = false
 
-# Never post to GitHub; print reviews locally instead.
+# Suppress matching findings on consecutive pushes to the same PR.
+suppress_repeats = true
+
+# Include base-branch history and current reference lines in reviewer prompts.
+history_context = true
+
+# Preview only. Print the review without posting it.
 dry_run = false
 
 # Optional extra repo-agnostic instructions appended to the review prompt.
@@ -87,6 +97,8 @@ custom_command = []
 # Optional second-pass reviewer triggered only for critical/high findings
 # or sensitive file paths (e.g. escalate from Gemini Helium to Gemini Neon or Codex Astra).
 enabled = false
+# If a required second opinion fails, retry instead of publishing unverified claims.
+fallback_to_primary = false
 backend = "agy"
 bin = "agy"
 model = "gemini-4-neon"

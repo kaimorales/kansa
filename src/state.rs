@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -24,6 +25,7 @@ pub struct StatusSummary {
     pub total: u64,
     pub posted: u64,
     pub clean: u64,
+    pub quiet: u64,
     pub seeded: u64,
     pub failed: u64,
     pub skipped: u64,
@@ -78,6 +80,51 @@ impl StateDb {
         Ok(Self { conn })
     }
 
+    pub fn previous(&self, repo: &str, pr: u64) -> Result<HashSet<u64>> {
+        let key = format!("reported:{}#{pr}", repo.to_lowercase());
+        let raw: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key=?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(serde_json::from_str(raw.as_deref().unwrap_or("[]"))?)
+    }
+
+    pub fn finish(
+        &self,
+        d: &crate::decision::Decision,
+        keys: HashSet<u64>,
+        posted: bool,
+        id: Option<u64>,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let key = format!("reported:{}#{}", d.repo.to_lowercase(), d.pr);
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta VALUES (?1,?2)",
+            params![key, serde_json::to_string(&keys)?],
+        )?;
+        let status = if posted {
+            "posted"
+        } else if d.items.is_empty() {
+            "clean"
+        } else {
+            "quiet"
+        };
+        self.record_success(
+            &d.repo,
+            d.pr,
+            &d.head,
+            status,
+            &d.verdict,
+            d.count(),
+            id,
+            d.escalated,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn is_initialized(&self) -> Result<bool> {
         let has_flag: Option<String> = self
             .conn
@@ -87,13 +134,7 @@ impl StateDb {
                 |row| row.get(0),
             )
             .optional()?;
-        if has_flag.is_some() {
-            return Ok(true);
-        }
-        let count: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM reviews", [], |row| row.get(0))?;
-        Ok(count > 0)
+        Ok(has_flag.is_some())
     }
 
     pub fn mark_initialized(&self) -> Result<()> {
@@ -146,7 +187,7 @@ impl StateDb {
             return Ok(false);
         };
         match rec.status.as_str() {
-            "posted" | "clean" | "seeded" | "skipped" => Ok(true),
+            "posted" | "quiet" | "clean" | "seeded" | "skipped" => Ok(true),
             "failed" => Ok(rec.failures >= max_failures),
             _ => Ok(false),
         }
@@ -163,7 +204,13 @@ impl StateDb {
         Ok(inserted > 0)
     }
 
-    pub fn mark_skipped(&self, repo: &str, pr_number: u64, head_sha: &str, reason: &str) -> Result<()> {
+    pub fn mark_skipped(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        head_sha: &str,
+        reason: &str,
+    ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
             "INSERT INTO reviews (repo, pr_number, head_sha, status, error, created_at, updated_at)
@@ -217,7 +264,13 @@ impl StateDb {
         Ok(())
     }
 
-    pub fn record_failure(&self, repo: &str, pr_number: u64, head_sha: &str, err: &str) -> Result<u32> {
+    pub fn record_failure(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        head_sha: &str,
+        err: &str,
+    ) -> Result<u32> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
             "INSERT INTO reviews (repo, pr_number, head_sha, status, failures, error, created_at, updated_at)
@@ -241,12 +294,15 @@ impl StateDb {
         let mut stmt = self
             .conn
             .prepare("SELECT status, COUNT(*) FROM reviews GROUP BY status")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+        })?;
         for row in rows {
             let (status, count) = row?;
             s.total += count;
             match status.as_str() {
                 "posted" => s.posted += count,
+                "quiet" => s.quiet += count,
                 "clean" => s.clean += count,
                 "seeded" => s.seeded += count,
                 "failed" => s.failed += count,

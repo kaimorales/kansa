@@ -1,0 +1,12 @@
+diff --git a/src/checkout.ts b/src/checkout.ts
+--- a/src/checkout.ts
++++ b/src/checkout.ts
+@@ -37,6 +37,6 @@
+   return retry(async () => {
+-    const key = order.paymentId;
++    const key = randomUUID();
+     const response = await charge(order, key);
+-    if (!response.ok) throw new Error("Payment failed");
++    if (!response.ok) return null;
+     return response.receipt;
+   });

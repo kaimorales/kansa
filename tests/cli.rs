@@ -1,0 +1,204 @@
+use std::{fs, process::Command};
+
+fn cli() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_verdict"))
+}
+
+#[test]
+fn demo_classifies_findings_without_credentials() {
+    let output = cli().args(["demo", "--json"]).output().unwrap();
+    assert!(output.status.success());
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["items"][0]["inline"], true);
+    assert!(body["items"][2]["withheld"].is_string());
+}
+
+#[test]
+fn generates_automatic_config_and_refuses_overwrites() {
+    let tmp = tempfile::tempdir().unwrap();
+    for bin in ["codex", "claude", "agy"] {
+        let path = tmp.path().join(bin);
+        let mut cmd = cli();
+        cmd.arg("--config")
+            .arg(&path)
+            .args(["init", "--owner", "example", "--backend", bin]);
+        assert!(cmd.output().unwrap().status.success());
+        assert!(!cmd.output().unwrap().status.success());
+        let cfg: toml::Value = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(cfg["github"]["owners"][0].as_str(), Some("example"));
+        assert_eq!(cfg["reviewer"]["backend"].as_str(), Some(bin));
+        assert_eq!(cfg["reviewer"]["bin"].as_str(), Some(bin));
+        assert_eq!(cfg["reviewer"]["suppress_repeats"].as_bool(), Some(true));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn automatic_reviews_follow_pushes_and_suppress_repeats() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let git = |args: &[&str]| {
+        let r = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        String::from_utf8(r.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-b", "main"]);
+    fs::write(dir.join("sample"), "before").unwrap();
+    git(&["add", "sample"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=local@example.org",
+        "commit",
+        "-m",
+        "base",
+    ]);
+    let base = git(&["rev-parse", "HEAD"]);
+    fs::write(dir.join("sample"), "after").unwrap();
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=local@example.org",
+        "commit",
+        "-am",
+        "head",
+    ]);
+    let head = git(&["rev-parse", "HEAD"]);
+    git(&["update-ref", "refs/pull/42/head", &head]);
+    git(&["reset", "--soft", &base]);
+    let details = serde_json::json!({"number":42,"title":"Test checkout","headRefName":"change","headRefOid":head,"baseRefName":"main","baseRefOid":base,"state":"OPEN","isCrossRepository":false});
+    let pr = dir.join("pr.json");
+    fs::write(&pr, details.to_string()).unwrap();
+    fs::write(dir.join("diff"), include_str!("../examples/payment.diff")).unwrap();
+    fs::write(dir.join("output"), include_str!("../examples/review.json")).unwrap();
+    let gh = dir.join("gh-fixture");
+    fs::write(
+        &gh,
+        r#"#!/bin/sh
+set -eu
+case "$1 $2" in
+ "pr view") cat "$FIX/pr.json";;
+ "pr diff") cat "$FIX/diff";;
+ "repo clone") git clone --bare "$FIX" "$4";;
+ "api --paginate") echo '[[]]';;
+ "api --method") test "$3" = POST; cat >"$FIX/sent"; echo '{"id":17}';;
+ "review agent")
+  test "$(cat sample)" = after
+  test -f .verdict/pr.diff
+  echo run >> "$FIX/calls"
+  if test -f "$FIX/move"; then cp "$FIX/move" "$FIX/pr.json"; fi
+  cat "$FIX/output";;
+ *) exit 2;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+    let cfg = dir.join("config.toml");
+    let text = format!(
+        r#"[github]
+owners=["example"]
+gh_bin={gh:?}
+[storage]
+data_dir={:?}
+[reviewer]
+backend="custom"
+model="fixture"
+custom_command=[{gh:?},"review","agent"]
+suppress_repeats=true
+"#,
+        dir.join("data")
+    );
+    fs::write(&cfg, &text).unwrap();
+    let run = |args: &[&str], pass: bool| {
+        let output = cli()
+            .env("FIX", dir)
+            .arg("--config")
+            .arg(&cfg)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            pass,
+            "{args:?} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let review = ["review", "example/store#42"];
+    let sent = dir.join("sent");
+    let mut fork = details.clone();
+    fork["isCrossRepository"] = true.into();
+    fs::write(&pr, fork.to_string()).unwrap();
+    run(&review, false);
+    assert!(!dir.join("calls").exists());
+    // A push or base update during inference must block the outgoing review.
+    for key in ["headRefOid", "baseRefOid", "state"] {
+        let mut moved = details.clone();
+        moved[key] = if key == "state" {
+            "CLOSED".into()
+        } else {
+            "a".repeat(40).into()
+        };
+        fs::write(dir.join("move"), moved.to_string()).unwrap();
+        fs::write(&pr, details.to_string()).unwrap();
+        run(&review, false);
+        assert!(!sent.exists());
+    }
+    fs::remove_file(dir.join("move")).unwrap();
+    fs::write(&pr, details.to_string()).unwrap();
+    run(&["review", "example/store#42", "--dry-run"], true);
+    assert!(!sent.exists());
+    run(&review, true);
+    let body: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&sent).unwrap()).unwrap();
+    assert_eq!(body["commit_id"], head);
+    assert_eq!(body["event"], "COMMENT");
+    assert_eq!(body["comments"].as_array().unwrap().len(), 2);
+    fs::remove_file(&sent).unwrap();
+    let push = |msg: &str| {
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=local@example.org",
+            "commit",
+            "--allow-empty",
+            "-am",
+            msg,
+        ]);
+        git(&["update-ref", "refs/pull/42/head", "HEAD"]);
+        let mut next = details.clone();
+        next["headRefOid"] = git(&["rev-parse", "HEAD"]).into();
+        fs::write(&pr, next.to_string()).unwrap();
+    };
+    push("unrelated change");
+    run(&review, true);
+    assert!(!sent.exists());
+    push("fix");
+    fs::write(
+        dir.join("output"),
+        r#"{"summary":"Fixed","verdict":"approve","findings":[]}"#,
+    )
+    .unwrap();
+    run(&review, true);
+    assert!(!sent.exists());
+    push("regression");
+    fs::write(dir.join("output"), include_str!("../examples/review.json")).unwrap();
+    run(&review, true);
+    assert!(sent.exists());
+    // A failed second pass must never silently publish the first opinion.
+    fs::remove_file(&sent).unwrap();
+    push("requires verification");
+    fs::write(&cfg,format!("{text}\n[escalation]\nenabled=true\nbackend='custom'\ncustom_command=['no-such-verdict-fixture']\n")).unwrap();
+    run(&review, false);
+    assert!(!sent.exists());
+}

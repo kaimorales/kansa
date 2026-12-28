@@ -23,6 +23,8 @@ pub struct GithubConfig {
     #[serde(default)]
     pub include_forks: bool,
     #[serde(default)]
+    pub allow_fork_prs: bool,
+    #[serde(default)]
     pub include_drafts: bool,
     #[serde(default = "default_ignore_authors")]
     pub ignore_authors: Vec<String>,
@@ -77,6 +79,10 @@ pub struct ReviewerConfig {
     pub post_when_clean: bool,
     #[serde(default)]
     pub dry_run: bool,
+    #[serde(default = "default_true")]
+    pub suppress_repeats: bool,
+    #[serde(default = "default_true")]
+    pub history_context: bool,
     #[serde(default)]
     pub extra_instructions: String,
     #[serde(default)]
@@ -87,6 +93,8 @@ pub struct ReviewerConfig {
 pub struct EscalationConfig {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub fallback_to_primary: bool,
     #[serde(default = "default_escalation_backend")]
     pub backend: BackendKind,
     #[serde(default = "default_agy_bin")]
@@ -109,6 +117,7 @@ impl Default for EscalationConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            fallback_to_primary: false,
             backend: default_escalation_backend(),
             bin: default_agy_bin(),
             model: default_escalation_model(),
@@ -207,13 +216,30 @@ impl Config {
                 cfg_path.display()
             )
         })?;
-        let cfg: Config =
-            toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", cfg_path.display()))?;
+        let cfg: Config = toml::from_str(&raw)
+            .with_context(|| format!("invalid TOML in {}", cfg_path.display()))?;
         anyhow::ensure!(
             !cfg.github.owners.is_empty(),
             "github.owners in {} must contain at least one username or org",
             cfg_path.display()
         );
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&cfg.reviewer.min_confidence),
+            "reviewer.min_confidence must be between 0 and 1"
+        );
+        anyhow::ensure!(
+            cfg.reviewer.max_comments > 0
+                && cfg.reviewer.max_failures_per_sha > 0
+                && cfg.github.max_reviews_per_poll > 0,
+            "review and retry limits must be positive"
+        );
+        anyhow::ensure!(
+            cfg.github.max_pr_age_hours <= 876_000,
+            "max_pr_age_hours must not exceed 100 years"
+        );
+        for path in &cfg.escalation.trigger_paths {
+            globset::Glob::new(path).context("invalid escalation.trigger_paths glob")?;
+        }
         Ok((cfg, cfg_path))
     }
 
@@ -225,7 +251,12 @@ impl Config {
         }
     }
 
-    pub fn write_example(path: Option<&Path>, force: bool) -> Result<PathBuf> {
+    pub fn write_example(
+        path: Option<&Path>,
+        force: bool,
+        owner: Option<&str>,
+        backend: Option<&str>,
+    ) -> Result<PathBuf> {
         let cfg_path = path.map(PathBuf::from).unwrap_or_else(default_config_path);
         if cfg_path.exists() && !force {
             anyhow::bail!(
@@ -237,7 +268,26 @@ impl Config {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
-        fs::write(&cfg_path, EXAMPLE_CONFIG)
+        let mut example = EXAMPLE_CONFIG.to_string();
+        if let Some(owner) = owner {
+            anyhow::ensure!(
+                !owner.is_empty()
+                    && !owner.starts_with('-')
+                    && owner
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+                "Expected a GitHub owner name"
+            );
+            example = example.replace("your-username", owner);
+        }
+        if let Some(bin @ ("codex" | "claude")) = backend {
+            example = example
+                .replacen("backend = \"agy\"", &format!("backend = \"{bin}\""), 1)
+                .replacen("bin = \"agy\"", &format!("bin = \"{bin}\""), 1)
+                .replace("gemini-helium", "default")
+                .replace("effort = \"xhigh\"", "# effort = \"high\"");
+        }
+        fs::write(&cfg_path, example)
             .with_context(|| format!("failed to write {}", cfg_path.display()))?;
         Ok(cfg_path)
     }

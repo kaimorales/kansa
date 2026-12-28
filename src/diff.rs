@@ -7,11 +7,13 @@ use std::collections::{HashMap, HashSet};
 pub struct DiffMap {
     right_lines: HashMap<String, HashSet<u32>>,
     files: Vec<String>,
+    snippets: HashMap<String, HashMap<u32, String>>,
 }
 
 impl DiffMap {
     pub fn parse(diff: &str) -> Self {
         let mut right_lines: HashMap<String, HashSet<u32>> = HashMap::new();
+        let mut snippets: HashMap<String, HashMap<u32, String>> = HashMap::new();
         let mut files: Vec<String> = Vec::new();
         let mut seen_files: HashSet<String> = HashSet::new();
 
@@ -28,7 +30,7 @@ impl DiffMap {
                 continue;
             }
 
-            if let Some(rest) = line.strip_prefix("+++ ") {
+            if let Some(rest) = line.strip_prefix("+++ ").filter(|_| !in_hunk) {
                 in_hunk = false;
                 if rest == "/dev/null" {
                     current_file = None;
@@ -61,8 +63,15 @@ impl DiffMap {
                 continue;
             };
 
-            if (line.starts_with('+') && !line.starts_with("+++")) || line.starts_with(' ') {
-                right_lines.entry(path.clone()).or_default().insert(new_line);
+            if line.starts_with('+') || line.starts_with(' ') {
+                right_lines
+                    .entry(path.clone())
+                    .or_default()
+                    .insert(new_line);
+                snippets
+                    .entry(path.clone())
+                    .or_default()
+                    .insert(new_line, line[1..].chars().take(240).collect());
                 new_line = new_line.saturating_add(1);
             } else if line.starts_with('-') && !line.starts_with("---") {
                 // Deletion: advances old_line only.
@@ -71,15 +80,33 @@ impl DiffMap {
             }
         }
 
-        Self { right_lines, files }
+        Self {
+            right_lines,
+            files,
+            snippets,
+        }
     }
 
-    pub fn contains_right_line(&self, path: &str, line: u32) -> bool {
+    pub fn code(&self, path: &str, line: u32) -> Option<String> {
+        self.snippets.get(path)?.get(&line).cloned()
+    }
+
+    pub fn right_path(&self, path: &str, line: u32) -> Option<String> {
         let norm = normalize_rel_path(path);
+        let candidate = if self.right_lines.contains_key(&norm) {
+            norm.as_str()
+        } else {
+            norm.strip_prefix("b/").unwrap_or(&norm)
+        };
         self.right_lines
-            .get(&norm)
-            .map(|set| set.contains(&line))
-            .unwrap_or(false)
+            .get(candidate)
+            .filter(|s| s.contains(&line))
+            .map(|_| candidate.to_owned())
+    }
+
+    #[cfg(test)]
+    pub fn contains_right_line(&self, path: &str, line: u32) -> bool {
+        self.right_path(path, line).is_some()
     }
 
     pub fn changed_files(&self) -> &[String] {
@@ -89,11 +116,7 @@ impl DiffMap {
 
 pub fn normalize_rel_path(path: &str) -> String {
     let trimmed = path.trim().replace('\\', "/");
-    let stripped = trimmed
-        .strip_prefix("./")
-        .or_else(|| trimmed.strip_prefix("b/"))
-        .or_else(|| trimmed.strip_prefix("a/"))
-        .unwrap_or(&trimmed);
+    let stripped = trimmed.strip_prefix("./").unwrap_or(&trimmed);
     stripped.trim_start_matches('/').to_string()
 }
 
@@ -104,17 +127,16 @@ fn clean_diff_path(raw: &str) -> String {
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
         .unwrap_or(without_ts);
-    normalize_rel_path(unquoted)
+    normalize_rel_path(unquoted.strip_prefix("b/").unwrap_or(unquoted))
 }
 
 fn parse_hunk_new_start(header: &str) -> Option<u32> {
     // Format: `@@ -old_start,old_len +new_start,new_len @@ ...` or `@@ -1 +1 @@`
     let after_at = header.strip_prefix("@@ ")?;
-    let plus_part = after_at.split_whitespace().find(|tok| tok.starts_with('+'))?;
-    let num_part = plus_part
-        .strip_prefix('+')?
-        .split(',')
-        .next()?;
+    let plus_part = after_at
+        .split_whitespace()
+        .find(|tok| tok.starts_with('+'))?;
+    let num_part = plus_part.strip_prefix('+')?.split(',').next()?;
     num_part.parse::<u32>().ok()
 }
 
@@ -167,6 +189,13 @@ new file mode 100644
         assert!(map.contains_right_line("./src/new.rs", 1));
         assert!(map.contains_right_line("b/src/new.rs", 2));
         assert!(!map.contains_right_line("src/new.rs", 3));
+    }
+
+    #[test]
+    fn preserves_real_a_and_b_directories_and_plus_lines() {
+        let d = DiffMap::parse("+++ b/b/code.rs\n@@ -1 +1,3 @@\n+++ counter\n+next\n+last");
+        assert_eq!(d.right_path("b/code.rs", 3).as_deref(), Some("b/code.rs"));
+        assert!(!d.contains_right_line("code.rs", 2));
     }
 
     #[test]

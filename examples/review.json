@@ -1,0 +1,9 @@
+{
+  "summary": "Two changes affect how retries are handled.",
+  "verdict": "request_changes",
+  "findings": [
+    {"severity":"high","confidence":0.98,"path":"src/checkout.ts","line":38,"title":"A retry can charge the customer twice","body":"If the first charge succeeds but the response times out, the retry sends a new key. Reuse the payment ID across attempts.","suggestion":"    const key = order.paymentId;"},
+    {"severity":"medium","confidence":0.91,"path":"src/checkout.ts","line":40,"title":"Failed payments stop retrying","body":"The retry helper only retries thrown errors. Returning null turns a temporary failure into a successful result."},
+    {"severity":"low","confidence":0.54,"path":"src/checkout.ts","line":39,"title":"The request may need a longer timeout","body":"The upstream timeout is unknown. Check the client configuration before changing it."}
+  ]
+}
