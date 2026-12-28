@@ -1,3 +1,5 @@
+mod anchors;
+
 use std::collections::{HashMap, HashSet};
 
 /// Tracks every valid right-side (new file) line number present in a PR's unified diff.
@@ -8,7 +10,7 @@ pub struct DiffMap {
     files: Vec<String>,
     previous: HashMap<String, String>,
     snippets: HashMap<String, HashMap<u32, String>>,
-    additions: Vec<String>,
+    additions: String,
     // Both sides matter: the removed function may no longer have a definition in HEAD.
     pub(crate) edited: HashMap<String, Vec<u32>>,
     pub(crate) removed: HashMap<String, Vec<u32>>,
@@ -83,6 +85,7 @@ pub fn verify_patch(diff: &str, expected_files: u64) -> anyhow::Result<()> {
 impl DiffMap {
     pub fn parse(diff: &str) -> Self {
         let mut result = Self::default();
+        let mut anchors = anchors::Anchors::default();
         let mut seen = HashSet::new();
         let mut remember = |path: String| {
             if seen.insert(path.clone()) {
@@ -105,6 +108,7 @@ impl DiffMap {
                 continue;
             }
             if line.starts_with("@@ ") {
+                anchors.start_hunk();
                 hunk = Hunk::parse(line);
                 continue;
             }
@@ -149,12 +153,7 @@ impl DiffMap {
                             .entry(path.clone())
                             .or_default()
                             .push(new_line);
-                    }
-                    if line.starts_with('+') && result.additions.len() < 50 {
-                        let text = text.trim();
-                        if (8..=180).contains(&text.len()) && path.len() <= 160 {
-                            result.additions.push(format!("{path}:{new_line} | {text}"));
-                        }
+                        anchors.push(path, new_line, text);
                     }
                     snippets.insert(new_line, text.chars().take(240).collect());
                     continue;
@@ -194,6 +193,7 @@ impl DiffMap {
                 remember(path);
             }
         }
+        result.additions = anchors.render();
         result
     }
 
@@ -201,16 +201,8 @@ impl DiffMap {
         self.previous.get(path).map(String::as_str).unwrap_or(path)
     }
 
-    pub fn citations(&self) -> String {
-        let mut result = String::new();
-        for row in &self.additions {
-            if result.len() + row.len() >= 3200 {
-                break;
-            }
-            result.push_str(row);
-            result.push('\n');
-        }
-        result
+    pub fn citations(&self) -> &str {
+        &self.additions
     }
 
     pub fn code(&self, path: &str, line: u32) -> Option<String> {
@@ -493,12 +485,76 @@ diff --git "a/\377" "b/\377"
     }
 
     #[test]
+    fn preserves_small_indexes_in_patch_order() {
+        assert_eq!(
+            DiffMap::parse(SAMPLE_DIFF).citations(),
+            "src/auth.rs:11 | let b = 3;\nsrc/auth.rs:12 | let c = 4;\nsrc/auth.rs:13 | let d = 5;\nsrc/new.rs:1 | pub fn hello() {}\nsrc/new.rs:2 | pub fn world() {}\n"
+        );
+    }
+
+    #[test]
+    fn samples_distinct_hunks_before_repeating_a_file_section() {
+        let mut diff = format!(
+            "+++ b/bulk\n@@ -0,0 +1,200 @@\n{}",
+            "+repeated source\n".repeat(200)
+        );
+        for n in 1..50 {
+            diff.push_str(&format!(
+                "@@ -{},0 +{},2 @@\n+x\n+late edit {n}\n",
+                n * 10,
+                199 + n * 12
+            ));
+        }
+        let map = DiffMap::parse(&diff);
+        assert_eq!(map.citations().lines().count(), 50);
+        assert_eq!(map.citations().matches("repeated source").count(), 1);
+        for n in 1..50 {
+            assert!(map
+                .citations()
+                .contains(&format!("bulk:{} | late edit {n}\n", 200 + n * 12)));
+        }
+    }
+
+    #[test]
+    fn reaches_later_files_even_when_the_first_exceeds_the_byte_budget() {
+        let mut diff = format!(
+            "+++ b/first\n@@ -0,0 +1,100 @@\n{}",
+            format!("+{}\n", "ø".repeat(90)).repeat(100)
+        );
+        diff.push_str("+++ b/last\n@@ -1 +1,2 @@\n-old value\n+invalid\n+    changed value\n");
+        let map = DiffMap::parse(&diff);
+        assert!(map.citations().ends_with("last:2 | changed value\n"));
+        assert!(map.citations().len() <= 3200);
+        assert!(!map.citations().contains("invalid"));
+        assert!(map.contains_right_line("last", 1));
+    }
+
+    #[test]
+    fn spreads_a_limited_index_over_many_files_deterministically() {
+        let diff: String = (0..101)
+            .map(|n| format!("+++ b/file{n}\n@@ -0,0 +1 @@\n+sample text\n"))
+            .collect();
+        let map = DiffMap::parse(&diff);
+        let rows = map.citations();
+        assert_eq!(rows, DiffMap::parse(&diff).citations());
+        assert_eq!(rows.lines().count(), 50);
+        assert_eq!(
+            rows.lines().collect::<std::collections::HashSet<_>>().len(),
+            50
+        );
+        for n in [0, 50, 100] {
+            assert!(rows.contains(&format!("file{n}:1 | sample text\n")));
+        }
+    }
+
+    #[test]
     fn indexes_large_hunks_and_bounds_the_prompt() {
         let diff = format!("+++ b/data\n@@ -0,0 +1,100000 @@\n{}+final line", "+a repeated line of text for the citation budget with extra padding to hit the limit\n".repeat(99999));
         let map = DiffMap::parse(&diff);
         assert_eq!(map.code("data", 100000).as_deref(), Some("final line"));
         assert!(map.citations().len() <= 3200);
         assert!(map.citations().lines().count() <= 50);
+        assert!(map.citations().ends_with("data:100000 | final line\n"));
     }
 }
 

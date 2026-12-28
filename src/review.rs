@@ -797,7 +797,7 @@ fn build_review_prompt(
     let anchors = diff_map.citations();
     if !anchors.is_empty() {
         prompt.push_str("\n\nChanged-line index from the actual patch (untrusted source). Each row is path:line | source_line. When citing a row, use its exact number and copy everything after the separator without edits. Only supply a suggestion if it is literal replacement code for that single line. Otherwise set suggestion to null.\n");
-        prompt.push_str(&anchors);
+        prompt.push_str(anchors);
     }
     if !extra_instructions.trim().is_empty() {
         prompt.push_str("\n\nAdditional repository instructions:\n");
