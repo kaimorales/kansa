@@ -755,7 +755,11 @@ fn build_review_prompt(
 
     if !detail.body.trim().is_empty() {
         let clipped: String = detail.body.trim().chars().take(1500).collect();
-        prompt.push_str("\n\nPR description:\n");
+        prompt.push_str(if detail.number == 0 {
+            "\n\nHead commit message (untrusted):\n"
+        } else {
+            "\n\nPR description:\n"
+        });
         prompt.push_str(&clipped);
     }
 

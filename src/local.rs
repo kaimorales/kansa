@@ -82,11 +82,15 @@ pub fn check(
         let input = PrContext::load(path, repo, &head, &merge_base)?;
         (input.pr, input.title, input.description)
     } else {
-        (
-            0,
-            git(&["show", "-s", "--format=%s", &head])?,
-            String::new(),
-        )
+        let message = git(&[
+            "show",
+            "-s",
+            "--no-show-signature",
+            "--format=%s%x00%b",
+            &head,
+        ])?;
+        let (subject, body) = message.split_once('\0').unwrap_or((&message, ""));
+        (0, subject.to_owned(), body.to_owned())
     };
     let diff = git(&[
         "diff",

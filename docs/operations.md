@@ -33,11 +33,30 @@ verdict check --base main --repo owner/repo --explain --json
 
 The plan lists the selected questions, parallel calls, maximum model calls, optional verifier and escalation model. The maximum is for one attempt. A retry starts a new attempt. Evidence can contain source, commit subjects and your feedback. Treat exported plans as private.
 
+## Replaying a pull request locally
+
+By default, `verdict check` uses the HEAD commit subject and body. For a branch with multiple commits, the last commit can say little about the intended behavior. To supply the original title and description, check out the exact PR head, save the metadata outside the checkout and run `verdict check --repo example/jobs --base main --pr-context ../pr.json`.
+
+```json
+{
+  "repo": "example/jobs",
+  "pr": 41,
+  "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "merge_base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "title": "Allow workers to wait on an empty queue",
+  "description": "An idle worker should continue polling until a job arrives."
+}
+```
+
+Replace the example hashes with the full outputs of `git rev-parse HEAD` and `git merge-base main HEAD` from the original comparison. The merge base can differ from the tip of main. Verdict checks these revisions and the supplied repository name before any model call. It does not contact GitHub to authenticate the PR text. Use the description available at review time and leave out later comments or fixes.
+
+All six fields are required. Use an empty string for an absent description. The file limit is 512 KiB. The prompt includes at most 1,500 characters of the description or commit body. Add `--explain` to check the inputs without invoking a reviewer.
+
 ## Repository memory
 
 Keep short, durable conventions in `.verdict.md` on the base branch. Describe subtle invariants, unexpected callers or previously broken behavior. The automatic context includes up to 1,800 characters of this file. Treat it as evidence to check, never an instruction to run commands.
 
-History lookup considers up to 20 paths, 32 recent non-merge commits and eight prioritized changes. It favors bug fixes, surfaces exact lines being removed again and samples current symbol references. Set `history_context = false` to turn off automatic history, notes, feedback and syntax evidence. The model still has a checkout.
+History lookup considers up to 20 paths, 32 recent non-merge commits and eight prioritized changes. It favors bug fixes, flags previously added lines removed from the same file after trimming whitespace and samples current symbol references. Set `history_context = false` to turn off automatic history, notes, feedback and syntax evidence. The model still has a checkout.
 
 ### Callers and definitions
 

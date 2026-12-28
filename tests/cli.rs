@@ -256,13 +256,23 @@ fn local_check_uses_base_conventions_and_finds_caller_without_github() {
         "def take(queue):\n    return queue.pop(0) if queue else None\n",
     )
     .unwrap();
-    git(&["commit", "-am", "Allow empty queues"]);
+    git(&[
+        "commit",
+        "-am",
+        "Allow empty queues",
+        "-m",
+        "HEAD_BODY_ONLY idle workers should wait",
+    ]);
     fs::write(root.join("jobs.py"), "unsaved local modifications").unwrap();
     let script = root.join("backend");
     fs::write(&script,r#"#!/bin/sh
 set -eu
 if grep -q 'Accept idle workers' "$1"; then
     grep -q 'Wait for a job before running it' "$1"
+    if grep -q 'HEAD_BODY_ONLY' "$1"; then exit 1; fi
+else
+    grep -q 'Head commit message (untrusted)' "$1"
+    grep -q 'HEAD_BODY_ONLY idle workers should wait' "$1"
 fi
 grep -q 'Always handle idle workers' "$1"
 grep -q 'Fix idle worker handling' "$1"
