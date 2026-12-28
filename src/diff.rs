@@ -11,6 +11,8 @@ pub struct DiffMap {
     // Both sides matter: the removed function may no longer have a definition in HEAD.
     pub(crate) edited: HashMap<String, Vec<u32>>,
     pub(crate) removed: HashMap<String, Vec<u32>>,
+    // Anchor pure insertions near an existing line without treating it as deleted.
+    pub(crate) insertion_sites: HashMap<String, u32>,
 }
 
 /// A successful transport exit can still return a partial diff. Verify
@@ -117,6 +119,20 @@ impl DiffMap {
                                 .entry(path.clone())
                                 .or_default()
                                 .push(active.next_old);
+                        }
+                    }
+                    if line.starts_with('+') {
+                        if let Some(path) = &old_file {
+                            // A zero-context insertion uses the preceding line in the header.
+                            let anchor = if active.old_remaining == 0 && !active.empty_old_range {
+                                active.next_old.saturating_sub(1)
+                            } else {
+                                active.next_old
+                            };
+                            result
+                                .insertion_sites
+                                .entry(path.clone())
+                                .or_insert(anchor.max(1));
                         }
                     }
                     let Some(new_line) = active.consume(line) else {
@@ -265,6 +281,7 @@ pub(crate) fn clean_diff_path(raw: &str, prefix: &str) -> Option<String> {
 
 pub(crate) struct Hunk {
     old_remaining: u32,
+    empty_old_range: bool,
     new_remaining: u32,
     next_new: u32,
     pub(crate) next_old: u32,
@@ -291,6 +308,7 @@ impl Hunk {
             return None;
         }
         Some(Self {
+            empty_old_range: old_remaining == 0,
             old_remaining,
             next_old,
             new_remaining,
@@ -321,6 +339,23 @@ impl Hunk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insertion_anchors_use_old_coordinates_without_claiming_deletions() {
+        for (hunk, expected) in [
+            ("@@ -0,0 +1 @@\n+added", 1),
+            ("@@ -7,0 +8 @@\n+added", 7),
+            ("@@ -7 +7,2 @@\n old\n+added", 7),
+            ("@@ -7,2 +7,3 @@\n old\n+added\n next", 8),
+        ] {
+            let diff = DiffMap::parse(&format!("--- a/old.py\n+++ b/new.py\n{hunk}\n"));
+            assert_eq!(diff.insertion_sites["old.py"], expected);
+            assert!(diff.removed.is_empty());
+            assert!(!diff.insertion_sites.contains_key("new.py"));
+        }
+        let new_file = DiffMap::parse("--- /dev/null\n+++ b/new.py\n@@ -0,0 +1 @@\n+added\n");
+        assert!(new_file.insertion_sites.is_empty());
+    }
 
     const SAMPLE_DIFF: &str = r#"diff --git a/src/auth.rs b/src/auth.rs
 index 1111111..2222222 100644
