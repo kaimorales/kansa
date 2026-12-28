@@ -22,6 +22,7 @@ use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use config::Config;
 use review::ReviewEngine;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
@@ -150,6 +151,11 @@ fn main() -> Result<()> {
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("verdict=info")),
+        )
+        // Keep redirected stage timings readable by log consumers in CI.
+        .with_ansi(
+            std::io::stderr().is_terminal()
+                && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
         )
         .with_writer(std::io::stderr)
         .with_target(false)

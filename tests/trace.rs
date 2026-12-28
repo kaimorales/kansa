@@ -86,6 +86,7 @@ fn check(store: &Path, args: &[&str]) -> Output {
         .current_dir(store.join("repo"))
         .env("FIX", store)
         .env("RUST_LOG", "verdict=info")
+        .env_remove("NO_COLOR")
         .arg("--config")
         .arg(store.join("config.toml"))
         .args(["check", "--json"])
@@ -944,6 +945,7 @@ fn review_modes_plan_saved_settings_and_cli_overrides_without_persisting() {
         }
         let run = check(dir, &["--mode", mode]);
         let log = String::from_utf8_lossy(&run.stderr);
+        assert!(!log.contains('\x1b'));
         let timings: Vec<_> = log
             .lines()
             .filter(|l| l.contains("reviewer call finished"))
