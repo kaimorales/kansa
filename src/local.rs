@@ -233,6 +233,9 @@ pub fn check(
                 "{} · {} parallel call(s), {} maximum including verification and escalation",
                 plan.primary, plan.parallel_calls, plan.max_calls
             );
+            if let Some(second) = &plan.second_model {
+                println!("Independent full review · {second}");
+            }
             if let Some(index) = plan.syntax {
                 println!(
                     "Index · {} parsed, {} reused, {} skipped",
@@ -251,7 +254,9 @@ pub fn check(
                 println!("\n{} ({role})\n{}", t.name, t.brief);
             }
             if let Some(judge) = plan.judge {
-                if plan.trace_mode == crate::trace::Mode::Verify {
+                if plan.second_model.is_some() {
+                    println!("\nVerify both reviews including clean results · {judge}");
+                } else if plan.trace_mode == crate::trace::Mode::Verify {
                     println!("\nVerify examples including clean results · {judge}");
                 } else {
                     println!("\nVerifier if proposals exist · {judge}");

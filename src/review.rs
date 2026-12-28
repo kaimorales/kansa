@@ -31,6 +31,8 @@ pub struct IndexStats {
 #[derive(serde::Serialize)]
 pub struct ReviewPlan {
     pub primary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub second_model: Option<String>,
     pub parallel_calls: usize,
     pub max_calls: usize,
     pub specialists: usize,
@@ -513,15 +515,18 @@ impl ReviewEngine {
             vec![]
         };
         let specialists = cfg.specialists.min(plan.len());
-        let calls = 1 + specialists;
+        let calls = 1 + specialists + usize::from(cfg.second_model.is_some());
         let trace_mode = if plan.is_empty() {
             crate::trace::Mode::Off
         } else {
             cfg.trace_mode
         };
-        let verify = specialists > 0 || trace_mode == crate::trace::Mode::Verify;
+        let verify = cfg.second_model.is_some()
+            || specialists > 0
+            || trace_mode == crate::trace::Mode::Verify;
         ReviewPlan {
             primary: cfg.model.clone(),
+            second_model: cfg.second_model.clone(),
             specialists,
             trace_mode,
             parallel_calls: calls,
@@ -602,6 +607,7 @@ impl ReviewEngine {
             &prompt,
             &plan,
             cfg.specialists,
+            cfg.second_model.as_deref(),
             cfg.judge_model.as_deref(),
         )
         .context("primary reviewer failed")

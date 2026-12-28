@@ -98,6 +98,8 @@ pub struct ReviewerConfig {
     #[serde(default)]
     pub trace_mode: crate::trace::Mode,
     #[serde(default)]
+    pub second_model: Option<String>,
+    #[serde(default)]
     pub judge_model: Option<String>,
     #[serde(default)]
     pub extra_instructions: String,
@@ -291,13 +293,24 @@ impl Config {
             cfg.reviewer.trace_mode == crate::trace::Mode::Off || cfg.reviewer.targeted_checks,
             "trace_mode requires targeted_checks"
         );
+        if let Some(model) = &cfg.reviewer.second_model {
+            anyhow::ensure!(
+                cfg.reviewer.backend != BackendKind::Custom
+                    && [model, &cfg.reviewer.model].iter().all(|id| {
+                        !id.is_empty() && id.trim() == id.as_str() && id.as_str() != "default"
+                    })
+                    && model != &cfg.reviewer.model,
+                "second_model requires two distinct, explicit models on a named CLI backend"
+            );
+        }
         if let Some(model) = &cfg.reviewer.judge_model {
             anyhow::ensure!(
                 (cfg.reviewer.specialists > 0
+                    || cfg.reviewer.second_model.is_some()
                     || cfg.reviewer.trace_mode == crate::trace::Mode::Verify)
                     && !model.trim().is_empty()
                     && cfg.reviewer.backend != BackendKind::Custom,
-                "judge_model needs specialists or trace verification, and a named CLI backend"
+                "judge_model needs second_model, specialists or trace verification on a named CLI backend"
             );
         }
         // A backend specified without a binary should use that backend's CLI.
@@ -415,6 +428,31 @@ mod tests {
             Config::load(Some(&path)).unwrap().0.reviewer.bin,
             "override"
         );
+    }
+
+    #[test]
+    fn paired_reviews_require_distinct_named_models() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        for (backend, first, second) in [
+            ("codex", "default", "other"),
+            ("codex", "one", "default"),
+            ("codex", "one", "one"),
+            ("codex", "one", ""),
+            ("codex", "", "two"),
+            ("codex", " one", "two"),
+            ("codex", "one", "two "),
+            ("custom", "one", "two"),
+        ] {
+            fs::write(&path, format!(
+                "[github]\nowners=['test']\n[reviewer]\nbackend='{backend}'\nmodel='{first}'\nsecond_model='{second}'\n"
+            )).unwrap();
+            let err = Config::load(Some(&path)).unwrap_err().to_string();
+            assert!(
+                err.contains("second_model"),
+                "{backend} {first} {second}: {err}"
+            );
+        }
     }
 
     #[test]
