@@ -132,7 +132,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v3:{}:{}", self.grammar, self.oid)
+        format!("v4:{}:{}", self.grammar, self.oid)
     }
 }
 #[derive(Default, Debug)]
@@ -526,7 +526,7 @@ pub fn inspect(
             let local = changed.contains(files[i].path.as_str());
             for r in &f.references {
                 let name = r.name.as_str();
-                if hop == 1 && r.call {
+                if hop == 1 && r.direct {
                     if let (Some((diff, _)), Some([provider])) =
                         (patch, definitions.get(&(lang, name)).map(Vec::as_slice))
                     {

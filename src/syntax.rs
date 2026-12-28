@@ -26,6 +26,8 @@ pub struct Reference {
     pub end: u32,
     pub caller: Option<String>,
     pub call: bool,
+    /// A bare callee, not an attribute or a qualified path.
+    pub direct: bool,
 }
 
 fn grammar(path: &str) -> Option<(&'static str, Language)> {
@@ -306,6 +308,18 @@ impl Facts {
                     },
                     caller: caller.map(str::to_owned),
                     call,
+                    direct: call
+                        && node.parent().is_some_and(|p| {
+                            matches!(
+                                p.kind(),
+                                "call"
+                                    | "call_expression"
+                                    | "new_expression"
+                                    | "generic_function"
+                                    | "jsx_opening_element"
+                                    | "jsx_self_closing_element"
+                            )
+                        }),
                 });
             }
             return;
@@ -536,6 +550,37 @@ impl Request {
                 .map(|r| (r.name.as_str(), r.line, r.end))
                 .collect();
             assert_eq!(actual, expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn contract_excerpts_exclude_method_and_qualified_calls() {
+        for (path, code, expected) in [
+            (
+                "view.tsx",
+                "draw(); x.draw(); <Widget/>; <ui.Widget />",
+                vec!["draw", "Widget"],
+            ),
+            ("view.py", "convert(rows)\nrows.convert()", vec!["convert"]),
+            (
+                "view.go",
+                "package app\nfunc main(){ Lock(); mu.Lock() }",
+                vec!["Lock"],
+            ),
+            (
+                "view.rs",
+                "fn f(){ read_link(); std::fs::read_link(x); list.take(); }",
+                vec!["read_link"],
+            ),
+        ] {
+            let facts = parse(path, code.as_bytes()).unwrap();
+            let direct: Vec<_> = facts
+                .references
+                .iter()
+                .filter(|r| r.direct)
+                .map(|r| r.name.as_str())
+                .collect();
+            assert_eq!(direct, expected, "{path}");
         }
     }
 }
