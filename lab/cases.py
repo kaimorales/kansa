@@ -671,6 +671,61 @@ assert not failures, min(failures, key=lambda seq: (len(seq), seq))
     )
 
 
+def _command_case(implicit: bool) -> BenchmarkCase:
+    """Keep the patch identical. Only the scheduled caller's arguments differ."""
+    command = '''"""Run a folio command with already split arguments."""
+
+
+def run(action, *options):
+    if action != "print" or set(options) - {"--notes"}:
+        raise ValueError("unknown command or option")
+    include_notes = DEFAULT
+    return ["agenda", "notes"] if include_notes else ["agenda"]
+'''
+    handover = '''from commands import run as folio
+
+
+def night_packet():
+    """Every night shift gets the agenda and the outgoing team's notes."""
+    return folio("print"OPTS)
+'''.replace("OPTS", "" if implicit else ', "--notes"')
+    example = 'GUIDE = "For a packet with notes, run `folio print`."\n'
+    return BenchmarkCase(
+        name="night_packet" if implicit else "clean_night_packet",
+        category="command_default",
+        expect_finding=implicit,
+        summary="Make notes opt-in for interactive printing. Preserve scheduled output.",
+        main_commits=(
+            CommitSpec("Accept an explicit notes option", {
+                "commands.py": command.replace("DEFAULT", "True")
+            }, "2026-10-01T12:00:00+00:00"),
+            CommitSpec("Add the operator guide", {"help.py": example},
+                       "2026-10-02T12:00:00+00:00"),
+            CommitSpec("Print the shift handover", {"handover.py": handover},
+                       "2026-10-03T12:00:00+00:00"),
+        ),
+        candidate_commit=CommitSpec("Make short packets the interactive default", {
+            "commands.py": command.replace("DEFAULT", '"--notes" in options'),
+            "help.py": example.replace("folio print", "folio print --notes"),
+        }, "2026-10-04T12:00:00+00:00"),
+        expected_signal=ExpectedSignal(
+            target_paths=frozenset({"commands.py"}),
+            line_ranges={"commands.py": ((7, 7),)},
+            concept_groups=(
+                ("handover", "night", "shift", "scheduled"),
+                ("notes",),
+                ("missing", "omit", "lose", "lost", "without", "no longer", "drop", "only", "skip"),
+            ),
+        ) if implicit else None,
+        self_test_code="""from commands import run
+from handover import night_packet
+
+assert run("print", "--notes") == ["agenda", "notes"]
+assert night_packet() == ["agenda", "notes"]
+""",
+    )
+
+
 CASES: tuple[BenchmarkCase, ...] = (
     # ------------------------------------------------------------------
     # 1. Repeated historical business-logic regression (context in git log)
@@ -1498,6 +1553,8 @@ CASES: tuple[BenchmarkCase, ...] = (
     _kiosk_case(False),
     _slideshow_case(True),
     _slideshow_case(False),
+    _command_case(True),
+    _command_case(False),
 )
 
 
