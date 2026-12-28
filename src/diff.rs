@@ -7,7 +7,6 @@ use std::collections::{HashMap, HashSet};
 pub struct DiffMap {
     files: Vec<String>,
     snippets: HashMap<String, HashMap<u32, String>>,
-    additions: Vec<String>,
     // Both sides matter: the removed function may no longer have a definition in HEAD.
     pub(crate) edited: HashMap<String, Vec<u32>>,
     pub(crate) removed: HashMap<String, Vec<u32>>,
@@ -133,12 +132,6 @@ impl DiffMap {
                             .or_default()
                             .push(new_line);
                     }
-                    if line.starts_with('+') && result.additions.len() < 50 {
-                        let text = text.trim();
-                        if (8..=180).contains(&text.len()) && path.len() <= 160 {
-                            result.additions.push(format!("{path}:{new_line} | {text}"));
-                        }
-                    }
                     snippets.insert(new_line, text.chars().take(240).collect());
                     continue;
                 }
@@ -169,12 +162,39 @@ impl DiffMap {
 
     pub fn citations(&self) -> String {
         let mut result = String::new();
-        for row in &self.additions {
-            if result.len() + row.len() >= 3200 {
+        // Give each file a turn before spending the remaining budget on
+        // more edits from the same file. Keep patch order for stable ties.
+        let mut rows: Vec<_> = self
+            .files
+            .iter()
+            .filter_map(|path| {
+                if path.len() > 160 {
+                    return None;
+                }
+                let snippets = self.snippets.get(path)?;
+                Some(self.edited.get(path)?.iter().filter_map(move |line| {
+                    let raw = snippets.get(line)?;
+                    if raw.len() >= 240 {
+                        return None;
+                    }
+                    let text = raw.trim();
+                    ((8..=180).contains(&text.len())).then(|| format!("{path}:{line} | {text}\n"))
+                }))
+            })
+            .collect();
+        let mut count = 0;
+        while count < 50 {
+            let before = count;
+            for row in rows.iter_mut().filter_map(Iterator::next) {
+                if count == 50 || result.len() + row.len() > 3200 {
+                    return result;
+                }
+                result.push_str(&row);
+                count += 1;
+            }
+            if count == before {
                 break;
             }
-            result.push_str(row);
-            result.push('\n');
         }
         result
     }
@@ -437,6 +457,30 @@ diff --git "a/\377" "b/\377"
         let map = DiffMap::parse("diff --git a/photo x.bin b/photo x.bin\nBinary files a/photo x.bin and b/photo x.bin differ\ndiff --git a/run b/run\nold mode 100644\nnew mode 100755\n");
         assert_eq!(map.changed_files(), &["photo x.bin", "run"]);
         assert!(!map.contains_right_line("run", 1));
+    }
+
+    #[test]
+    fn a_large_first_file_cannot_hide_a_later_contract_change() {
+        let patch = format!(
+            "+++ b/large\n@@ -0,0 +1,80 @@\n{}diff --git a/api b/api\n--- a/api\n+++ b/api\n@@ -7 +7,2 @@\n-return old_value\n+\n+return new_value\n",
+            "+a repeated line\n".repeat(80)
+        );
+        let map = DiffMap::parse(&patch);
+        let sample = map.citations();
+        assert!(sample.starts_with(
+            "large:1 | a repeated line\napi:8 | return new_value\nlarge:2 | a repeated line\n"
+        ));
+        assert_eq!(sample.lines().count(), 50);
+        assert_eq!(sample, map.citations());
+    }
+
+    #[test]
+    fn citation_sampling_terminates_when_all_lines_are_ineligible() {
+        let patch = format!(
+            "+++ b/sample\n@@ -0,0 +1,3 @@\n+}}\n+\n+{}tail\n",
+            " ".repeat(225) + "some truncated output"
+        );
+        assert!(DiffMap::parse(&patch).citations().is_empty());
     }
 
     #[test]
