@@ -279,7 +279,7 @@ impl Decision {
                 f.body.trim()
             );
             if item.inline {
-                if let Some(s) = f.suggestion.as_deref().filter(|s| !s.trim().is_empty()) {
+                if let Some(s) = item.suggestion() {
                     text.push_str(&format!("\n\n```suggestion\n{}\n```", s.trim_end()));
                 }
                 comments.push(InlineComment {
@@ -331,7 +331,7 @@ impl Decision {
                     .as_deref()
                     .unwrap_or(if item.inline { "inline" } else { "summary" });
             println!(
-                "  {:>2}  {:<8} {:>3.0}%   {}   ·   {}\n      {}\n      {}\n",
+                "  {:>2}  {:<8} {:>3.0}%   {}   ·   {}\n      {}\n      {}",
                 n + 1,
                 f.severity.to_uppercase(),
                 f.confidence * 100.,
@@ -340,6 +340,13 @@ impl Decision {
                 f.title,
                 f.body
             );
+            if let Some(replacement) = item.suggestion() {
+                println!("      Suggested replacement");
+                for line in replacement.trim_end().lines() {
+                    println!("      + {line}");
+                }
+            }
+            println!();
         }
         println!(
             "  {} eligible  ·  {} withheld  ·  local only\n",
@@ -350,6 +357,16 @@ impl Decision {
 }
 
 impl Item {
+    fn suggestion(&self) -> Option<&str> {
+        if !self.inline || self.withheld.is_some() {
+            return None;
+        }
+        self.finding
+            .suggestion
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    }
+
     fn location(&self) -> String {
         if self.line_verified {
             format!("{}:{}", self.finding.path, self.finding.line)
@@ -460,6 +477,20 @@ pub fn demo() -> Decision {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn suggestions_require_an_eligible_inline_location() {
+        let mut item = demo().items.remove(0);
+        assert_eq!(item.suggestion(), Some("    const key = order.paymentId;"));
+        item.inline = false;
+        assert_eq!(item.suggestion(), None);
+        item.inline = true;
+        item.withheld = Some("Repeated".into());
+        assert_eq!(item.suggestion(), None);
+        item.withheld = None;
+        item.finding.suggestion = Some("  ".into());
+        assert_eq!(item.suggestion(), None);
+    }
+
     #[test]
     fn suppresses_repeated_anchors_before_the_cap() {
         let mut a = demo();

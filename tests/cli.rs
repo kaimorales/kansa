@@ -5,6 +5,15 @@ fn cli() -> Command {
 }
 
 #[test]
+fn local_output_includes_the_suggested_replacement_with_indentation() {
+    let output = cli().arg("demo").output().unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(text.matches("Suggested replacement").count(), 1);
+    assert!(text.contains("+     const key = order.paymentId;"));
+}
+
+#[test]
 fn demo_classifies_findings_without_credentials() {
     let output = cli().args(["demo", "--json"]).output().unwrap();
     assert!(output.status.success());
