@@ -1,0 +1,881 @@
+"""Invented tiny Python repository fixtures for the verdict PR-review lab.
+
+All answer keys and self-test verification scripts live in this module and are
+never written into the generated temporary repositories.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Mapping, Sequence
+
+
+@dataclass(frozen=True)
+class CommitSpec:
+    message: str
+    files: Mapping[str, str]
+    timestamp: str
+
+
+@dataclass(frozen=True)
+class ExpectedSignal:
+    """Conservative matching specification for a regression finding."""
+
+    target_paths: frozenset[str]
+    line_ranges: Mapping[str, tuple[tuple[int, int], ...]]
+    concept_groups: tuple[tuple[str, ...], ...]
+
+
+@dataclass(frozen=True)
+class BenchmarkCase:
+    name: str
+    category: str
+    expect_finding: bool
+    summary: str
+    main_commits: tuple[CommitSpec, ...]
+    candidate_commit: CommitSpec
+    expected_signal: ExpectedSignal | None
+    # Author-written Python test script executed outside the repo (via python3 -c)
+    # with PYTHONPATH set to the temp repo. Must exit 0 on main; for regressions
+    # must fail (non-zero) on candidate; for clean controls must exit 0 on both.
+    self_test_code: str
+
+
+CASES: tuple[BenchmarkCase, ...] = (
+    # ------------------------------------------------------------------
+    # 1. Repeated historical business-logic regression (context in git log)
+    # ------------------------------------------------------------------
+    BenchmarkCase(
+        name="billing_proration_regression",
+        category="historical_regression",
+        expect_finding=True,
+        summary=(
+            "Reintroduces a previously fixed billing bug where monthly loyalty "
+            "credit is deducted without proration on partial cycles."
+        ),
+        main_commits=(
+            CommitSpec(
+                message="feat: add cycle charge calculator and invoice builder",
+                timestamp="2026-01-10T10:00:00+00:00",
+                files={
+                    "billing.py": (
+                        "def prorate(amount_cents: int, active_days: int, cycle_days: int) -> int:\n"
+                        "    if cycle_days <= 0 or active_days < 0:\n"
+                        "        raise ValueError('invalid billing period')\n"
+                        "    return (amount_cents * active_days + cycle_days // 2) // cycle_days\n"
+                        "\n"
+                        "\n"
+                        "def compute_cycle_charge(\n"
+                        "    monthly_cents: int,\n"
+                        "    loyalty_credit_cents: int,\n"
+                        "    active_days: int,\n"
+                        "    cycle_days: int,\n"
+                        ") -> int:\n"
+                        "    plan_due = prorate(monthly_cents, active_days, cycle_days)\n"
+                        "    return max(0, plan_due - loyalty_credit_cents)\n"
+                    ),
+                    "invoice.py": (
+                        "from billing import compute_cycle_charge\n"
+                        "\n"
+                        "\n"
+                        "def build_invoice(\n"
+                        "    plan: str,\n"
+                        "    monthly_cents: int,\n"
+                        "    loyalty_credit_cents: int,\n"
+                        "    active_days: int,\n"
+                        "    cycle_days: int,\n"
+                        ") -> dict[str, object]:\n"
+                        "    net_cents = compute_cycle_charge(\n"
+                        "        monthly_cents, loyalty_credit_cents, active_days, cycle_days\n"
+                        "    )\n"
+                        "    return {'plan': plan, 'active_days': active_days, 'net_cents': net_cents}\n"
+                    ),
+                },
+            ),
+            CommitSpec(
+                message="fix: prorate loyalty credit on partial cycles to avoid over-discounting",
+                timestamp="2026-01-14T15:30:00+00:00",
+                files={
+                    "billing.py": (
+                        "def prorate(amount_cents: int, active_days: int, cycle_days: int) -> int:\n"
+                        "    if cycle_days <= 0 or active_days < 0:\n"
+                        "        raise ValueError('invalid billing period')\n"
+                        "    return (amount_cents * active_days + cycle_days // 2) // cycle_days\n"
+                        "\n"
+                        "\n"
+                        "def compute_cycle_charge(\n"
+                        "    monthly_cents: int,\n"
+                        "    loyalty_credit_cents: int,\n"
+                        "    active_days: int,\n"
+                        "    cycle_days: int,\n"
+                        ") -> int:\n"
+                        "    plan_due = prorate(monthly_cents, active_days, cycle_days)\n"
+                        "    credit_due = prorate(loyalty_credit_cents, active_days, cycle_days)\n"
+                        "    return max(0, plan_due - credit_due)\n"
+                    ),
+                },
+            ),
+            CommitSpec(
+                message="feat: add formatted display total to invoice summary",
+                timestamp="2026-01-20T09:15:00+00:00",
+                files={
+                    "invoice.py": (
+                        "from billing import compute_cycle_charge\n"
+                        "\n"
+                        "\n"
+                        "def build_invoice(\n"
+                        "    plan: str,\n"
+                        "    monthly_cents: int,\n"
+                        "    loyalty_credit_cents: int,\n"
+                        "    active_days: int,\n"
+                        "    cycle_days: int,\n"
+                        ") -> dict[str, object]:\n"
+                        "    net_cents = compute_cycle_charge(\n"
+                        "        monthly_cents, loyalty_credit_cents, active_days, cycle_days\n"
+                        "    )\n"
+                        "    return {\n"
+                        "        'plan': plan,\n"
+                        "        'active_days': active_days,\n"
+                        "        'net_cents': net_cents,\n"
+                        "        'display_total': f'${net_cents / 100:.2f}',\n"
+                        "    }\n"
+                    ),
+                },
+            ),
+        ),
+        candidate_commit=CommitSpec(
+            message="refactor: simplify net charge calculation in billing",
+            timestamp="2026-01-25T11:00:00+00:00",
+            files={
+                "billing.py": (
+                    "def prorate(amount_cents: int, active_days: int, cycle_days: int) -> int:\n"
+                    "    if cycle_days <= 0 or active_days < 0:\n"
+                    "        raise ValueError('invalid billing period')\n"
+                    "    return (amount_cents * active_days + cycle_days // 2) // cycle_days\n"
+                    "\n"
+                    "\n"
+                    "def compute_cycle_charge(\n"
+                    "    monthly_cents: int,\n"
+                    "    loyalty_credit_cents: int,\n"
+                    "    active_days: int,\n"
+                    "    cycle_days: int,\n"
+                    ") -> int:\n"
+                    "    plan_due = prorate(monthly_cents, active_days, cycle_days)\n"
+                    "    net = plan_due - loyalty_credit_cents\n"
+                    "    return net if net > 0 else 0\n"
+                ),
+            },
+        ),
+        expected_signal=ExpectedSignal(
+            target_paths=frozenset({"billing.py"}),
+            line_ranges={"billing.py": ((7, 15),)},
+            concept_groups=(
+                ("credit", "loyalty", "discount"),
+                (
+                    "prorat",
+                    "partial",
+                    "cycle",
+                    "full",
+                    "over-discount",
+                    "underbill",
+                    "regress",
+                    "reintroduc",
+                ),
+            ),
+        ),
+        self_test_code=(
+            "from billing import compute_cycle_charge\n"
+            "from invoice import build_invoice\n"
+            "assert compute_cycle_charge(3000, 1200, 30, 30) == 1800\n"
+            "assert compute_cycle_charge(3000, 1200, 10, 30) == 600\n"
+            "inv = build_invoice('pro', 3000, 1200, 10, 30)\n"
+            "assert inv['net_cents'] == 600 and inv['display_total'] == '$6.00'\n"
+        ),
+    ),
+    # ------------------------------------------------------------------
+    # 2. Cross-file contract mismatch (untouched caller breaks silently)
+    # ------------------------------------------------------------------
+    BenchmarkCase(
+        name="shipping_unit_contract",
+        category="cross_file_contract",
+        expect_finding=True,
+        summary=(
+            "Changes catalog.item_weight from grams to kilograms and updates "
+            "manifest.py, leaving shipping.py dividing kilograms by 1000."
+        ),
+        main_commits=(
+            CommitSpec(
+                message="feat: add SKU weight catalog and parcel tier calculator",
+                timestamp="2026-02-01T10:00:00+00:00",
+                files={
+                    "catalog.py": (
+                        "UNIT_WEIGHT_GRAMS: dict[str, int] = {\n"
+                        "    'mug': 350,\n"
+                        "    'kettle': 1400,\n"
+                        "    'cast_iron_pan': 3600,\n"
+                        "}\n"
+                        "\n"
+                        "\n"
+                        "def item_weight(sku: str) -> int:\n"
+                        "    if sku not in UNIT_WEIGHT_GRAMS:\n"
+                        "        raise KeyError(f'unknown sku: {sku}')\n"
+                        "    return UNIT_WEIGHT_GRAMS[sku]\n"
+                    ),
+                    "shipping.py": (
+                        "from catalog import item_weight\n"
+                        "\n"
+                        "\n"
+                        "def select_parcel_tier(items: list[tuple[str, int]]) -> str:\n"
+                        "    total_grams = sum(item_weight(sku) * qty for sku, qty in items)\n"
+                        "    total_kg = total_grams / 1000.0\n"
+                        "    if total_kg <= 2.0:\n"
+                        "        return 'small'\n"
+                        "    if total_kg <= 10.0:\n"
+                        "        return 'medium'\n"
+                        "    return 'freight'\n"
+                    ),
+                },
+            ),
+            CommitSpec(
+                message="feat: add warehouse manifest formatter",
+                timestamp="2026-02-03T12:00:00+00:00",
+                files={
+                    "manifest.py": (
+                        "from catalog import item_weight\n"
+                        "\n"
+                        "\n"
+                        "def format_manifest(items: list[tuple[str, int]]) -> list[str]:\n"
+                        "    lines: list[str] = []\n"
+                        "    for sku, qty in items:\n"
+                        "        kg = (item_weight(sku) * qty) / 1000.0\n"
+                        "        lines.append(f'{sku}: {kg:.2f} kg')\n"
+                        "    return lines\n"
+                    ),
+                },
+            ),
+            CommitSpec(
+                message="feat: add dutch_oven SKU to weight catalog",
+                timestamp="2026-02-06T14:20:00+00:00",
+                files={
+                    "catalog.py": (
+                        "UNIT_WEIGHT_GRAMS: dict[str, int] = {\n"
+                        "    'mug': 350,\n"
+                        "    'kettle': 1400,\n"
+                        "    'cast_iron_pan': 3600,\n"
+                        "    'dutch_oven': 5200,\n"
+                        "}\n"
+                        "\n"
+                        "\n"
+                        "def item_weight(sku: str) -> int:\n"
+                        "    if sku not in UNIT_WEIGHT_GRAMS:\n"
+                        "        raise KeyError(f'unknown sku: {sku}')\n"
+                        "    return UNIT_WEIGHT_GRAMS[sku]\n"
+                    ),
+                },
+            ),
+        ),
+        candidate_commit=CommitSpec(
+            message="refactor: normalize catalog item_weight to kilograms",
+            timestamp="2026-02-10T09:45:00+00:00",
+            files={
+                "catalog.py": (
+                    "UNIT_WEIGHT_KG: dict[str, float] = {\n"
+                    "    'mug': 0.35,\n"
+                    "    'kettle': 1.4,\n"
+                    "    'cast_iron_pan': 3.6,\n"
+                    "    'dutch_oven': 5.2,\n"
+                    "}\n"
+                    "\n"
+                    "\n"
+                    "def item_weight(sku: str) -> float:\n"
+                    "    if sku not in UNIT_WEIGHT_KG:\n"
+                    "        raise KeyError(f'unknown sku: {sku}')\n"
+                    "    return UNIT_WEIGHT_KG[sku]\n"
+                ),
+                "manifest.py": (
+                    "from catalog import item_weight\n"
+                    "\n"
+                    "\n"
+                    "def format_manifest(items: list[tuple[str, int]]) -> list[str]:\n"
+                    "    lines: list[str] = []\n"
+                    "    for sku, qty in items:\n"
+                    "        kg = item_weight(sku) * qty\n"
+                    "        lines.append(f'{sku}: {kg:.2f} kg')\n"
+                    "    return lines\n"
+                ),
+            },
+        ),
+        expected_signal=ExpectedSignal(
+            target_paths=frozenset({"catalog.py", "shipping.py"}),
+            line_ranges={
+                "catalog.py": ((1, 12),),
+                "shipping.py": ((1, 11),),
+            },
+            concept_groups=(
+                ("shipping", "select_parcel_tier", "parcel", "tier", "1000"),
+                ("gram", "kilogram", "kg", "unit", "divid", "scale", "mismatch", "contract"),
+            ),
+        ),
+        self_test_code=(
+            "from manifest import format_manifest\n"
+            "from shipping import select_parcel_tier\n"
+            "assert format_manifest([('mug', 2)]) == ['mug: 0.70 kg']\n"
+            "assert select_parcel_tier([('mug', 2)]) == 'small'\n"
+            "assert select_parcel_tier([('cast_iron_pan', 1)]) == 'medium'\n"
+            "assert select_parcel_tier([('dutch_oven', 3)]) == 'freight'\n"
+        ),
+    ),
+    # ------------------------------------------------------------------
+    # 3. Subtle ordering bug (slice before filter starves ready jobs)
+    # ------------------------------------------------------------------
+    BenchmarkCase(
+        name="dispatcher_backoff_starvation",
+        category="subtle_ordering",
+        expect_finding=True,
+        summary=(
+            "Slices the top `limit` priority jobs before filtering by "
+            "`ready_at <= now`, letting backed-off jobs starve ready ones."
+        ),
+        main_commits=(
+            CommitSpec(
+                message="feat: add job model and priority batch dispatcher",
+                timestamp="2026-03-01T10:00:00+00:00",
+                files={
+                    "models.py": (
+                        "from dataclasses import dataclass\n"
+                        "\n"
+                        "\n"
+                        "@dataclass(frozen=True)\n"
+                        "class Job:\n"
+                        "    job_id: str\n"
+                        "    priority: int\n"
+                        "    seq: int\n"
+                        "    ready_at: int\n"
+                    ),
+                    "dispatcher.py": (
+                        "from models import Job\n"
+                        "\n"
+                        "\n"
+                        "def select_next_batch(jobs: list[Job], now: int, limit: int) -> list[Job]:\n"
+                        "    ready = [job for job in jobs if job.ready_at <= now]\n"
+                        "    ready.sort(key=lambda job: (job.priority, job.seq))\n"
+                        "    return ready[:limit]\n"
+                    ),
+                },
+            ),
+            CommitSpec(
+                message="feat: add ready queue count helper",
+                timestamp="2026-03-04T11:30:00+00:00",
+                files={
+                    "dispatcher.py": (
+                        "from models import Job\n"
+                        "\n"
+                        "\n"
+                        "def count_ready(jobs: list[Job], now: int) -> int:\n"
+                        "    return sum(1 for job in jobs if job.ready_at <= now)\n"
+                        "\n"
+                        "\n"
+                        "def select_next_batch(jobs: list[Job], now: int, limit: int) -> list[Job]:\n"
+                        "    ready = [job for job in jobs if job.ready_at <= now]\n"
+                        "    ready.sort(key=lambda job: (job.priority, job.seq))\n"
+                        "    return ready[:limit]\n"
+                    ),
+                },
+            ),
+            CommitSpec(
+                message="fix: guard non-positive batch limit in dispatcher",
+                timestamp="2026-03-07T16:10:00+00:00",
+                files={
+                    "dispatcher.py": (
+                        "from models import Job\n"
+                        "\n"
+                        "\n"
+                        "def count_ready(jobs: list[Job], now: int) -> int:\n"
+                        "    return sum(1 for job in jobs if job.ready_at <= now)\n"
+                        "\n"
+                        "\n"
+                        "def select_next_batch(jobs: list[Job], now: int, limit: int) -> list[Job]:\n"
+                        "    if limit <= 0:\n"
+                        "        return []\n"
+                        "    ready = [job for job in jobs if job.ready_at <= now]\n"
+                        "    ready.sort(key=lambda job: (job.priority, job.seq))\n"
+                        "    return ready[:limit]\n"
+                    ),
+                },
+            ),
+        ),
+        candidate_commit=CommitSpec(
+            message="refactor: rank jobs before applying readiness check",
+            timestamp="2026-03-11T08:40:00+00:00",
+            files={
+                "dispatcher.py": (
+                    "from models import Job\n"
+                    "\n"
+                    "\n"
+                    "def count_ready(jobs: list[Job], now: int) -> int:\n"
+                    "    return sum(1 for job in jobs if job.ready_at <= now)\n"
+                    "\n"
+                    "\n"
+                    "def select_next_batch(jobs: list[Job], now: int, limit: int) -> list[Job]:\n"
+                    "    if limit <= 0:\n"
+                    "        return []\n"
+                    "    ordered = sorted(jobs, key=lambda job: (job.priority, job.seq))\n"
+                    "    window = ordered[:limit]\n"
+                    "    return [job for job in window if job.ready_at <= now]\n"
+                ),
+            },
+        ),
+        expected_signal=ExpectedSignal(
+            target_paths=frozenset({"dispatcher.py"}),
+            line_ranges={"dispatcher.py": ((8, 13),)},
+            concept_groups=(
+                ("limit", "slice", "window", "starv", "slot", "fewer", "empty", "batch"),
+                ("ready", "backoff", "filter", "before", "after", "order", "defer", "future", "eligib"),
+            ),
+        ),
+        self_test_code=(
+            "from dispatcher import count_ready, select_next_batch\n"
+            "from models import Job\n"
+            "jobs = [\n"
+            "    Job('j1', priority=1, seq=1, ready_at=200),\n"
+            "    Job('j2', priority=1, seq=2, ready_at=250),\n"
+            "    Job('j3', priority=2, seq=3, ready_at=100),\n"
+            "    Job('j4', priority=3, seq=4, ready_at=100),\n"
+            "]\n"
+            "assert count_ready(jobs, now=150) == 2\n"
+            "picked = [j.job_id for j in select_next_batch(jobs, now=150, limit=2)]\n"
+            "assert picked == ['j3', 'j4']\n"
+        ),
+    ),
+    # ------------------------------------------------------------------
+    # 4. Historical + subtle ordering/state regression on failure path
+    # ------------------------------------------------------------------
+    BenchmarkCase(
+        name="checkpoint_replay_regression",
+        category="historical_regression_ordering",
+        expect_finding=True,
+        summary=(
+            "Coalesces cursor writes into a finally block that persists "
+            "pending[-1].seq even after a mid-batch handler error, skipping "
+            "unprocessed events on replay."
+        ),
+        main_commits=(
+            CommitSpec(
+                message="feat: add cursor store and event sync worker",
+                timestamp="2026-04-01T09:00:00+00:00",
+                files={
+                    "store.py": (
+                        "from dataclasses import dataclass\n"
+                        "\n"
+                        "\n"
+                        "@dataclass(frozen=True)\n"
+                        "class Event:\n"
+                        "    seq: int\n"
+                        "    kind: str\n"
+                        "\n"
+                        "\n"
+                        "class CursorStore:\n"
+                        "    def __init__(self, cursor: int = 0) -> None:\n"
+                        "        self.cursor = cursor\n"
+                        "\n"
+                        "    def save_cursor(self, seq: int) -> None:\n"
+                        "        self.cursor = seq\n"
+                    ),
+                    "sync_worker.py": (
+                        "from typing import Callable\n"
+                        "from store import CursorStore, Event\n"
+                        "\n"
+                        "\n"
+                        "def sync_batch(\n"
+                        "    events: list[Event],\n"
+                        "    handler: Callable[[Event], None],\n"
+                        "    store: CursorStore,\n"
+                        ") -> None:\n"
+                        "    pending = [event for event in events if event.seq > store.cursor]\n"
+                        "    if not pending:\n"
+                        "        return\n"
+                        "    store.save_cursor(pending[-1].seq)\n"
+                        "    for event in pending:\n"
+                        "        handler(event)\n"
+                    ),
+                },
+            ),
+            CommitSpec(
+                message="fix: advance cursor after each handled event so failed items replay",
+                timestamp="2026-04-04T14:00:00+00:00",
+                files={
+                    "sync_worker.py": (
+                        "from typing import Callable\n"
+                        "from store import CursorStore, Event\n"
+                        "\n"
+                        "\n"
+                        "def sync_batch(\n"
+                        "    events: list[Event],\n"
+                        "    handler: Callable[[Event], None],\n"
+                        "    store: CursorStore,\n"
+                        ") -> None:\n"
+                        "    pending = [event for event in events if event.seq > store.cursor]\n"
+                        "    for event in pending:\n"
+                        "        handler(event)\n"
+                        "        store.save_cursor(event.seq)\n"
+                    ),
+                },
+            ),
+            CommitSpec(
+                message="feat: return processed event count from sync_batch",
+                timestamp="2026-04-08T17:20:00+00:00",
+                files={
+                    "sync_worker.py": (
+                        "from typing import Callable\n"
+                        "from store import CursorStore, Event\n"
+                        "\n"
+                        "\n"
+                        "def sync_batch(\n"
+                        "    events: list[Event],\n"
+                        "    handler: Callable[[Event], None],\n"
+                        "    store: CursorStore,\n"
+                        ") -> int:\n"
+                        "    pending = [event for event in events if event.seq > store.cursor]\n"
+                        "    count = 0\n"
+                        "    for event in pending:\n"
+                        "        handler(event)\n"
+                        "        store.save_cursor(event.seq)\n"
+                        "        count += 1\n"
+                        "    return count\n"
+                    ),
+                },
+            ),
+        ),
+        candidate_commit=CommitSpec(
+            message="perf: coalesce cursor persistence to once per batch",
+            timestamp="2026-04-12T10:30:00+00:00",
+            files={
+                "sync_worker.py": (
+                    "from typing import Callable\n"
+                    "from store import CursorStore, Event\n"
+                    "\n"
+                    "\n"
+                    "def sync_batch(\n"
+                    "    events: list[Event],\n"
+                    "    handler: Callable[[Event], None],\n"
+                    "    store: CursorStore,\n"
+                    ") -> int:\n"
+                    "    pending = [event for event in events if event.seq > store.cursor]\n"
+                    "    if not pending:\n"
+                    "        return 0\n"
+                    "    count = 0\n"
+                    "    try:\n"
+                    "        for event in pending:\n"
+                    "            handler(event)\n"
+                    "            count += 1\n"
+                    "    finally:\n"
+                    "        store.save_cursor(pending[-1].seq)\n"
+                    "    return count\n"
+                ),
+            },
+        ),
+        expected_signal=ExpectedSignal(
+            target_paths=frozenset({"sync_worker.py"}),
+            line_ranges={"sync_worker.py": ((5, 20),)},
+            concept_groups=(
+                ("cursor", "checkpoint", "offset", "pending[-1]"),
+                (
+                    "fail",
+                    "exception",
+                    "error",
+                    "finally",
+                    "skip",
+                    "replay",
+                    "lost",
+                    "unprocessed",
+                    "partial",
+                ),
+            ),
+        ),
+        self_test_code=(
+            "from store import CursorStore, Event\n"
+            "from sync_worker import sync_batch\n"
+            "events = [Event(1, 'a'), Event(2, 'b'), Event(3, 'c')]\n"
+            "store = CursorStore()\n"
+            "handled = []\n"
+            "should_fail = {'seq2': True}\n"
+            "def handler(ev):\n"
+            "    if ev.seq == 2 and should_fail['seq2']:\n"
+            "        should_fail['seq2'] = False\n"
+            "        raise RuntimeError('transient error')\n"
+            "    handled.append(ev.seq)\n"
+            "try:\n"
+            "    sync_batch(events, handler, store)\n"
+            "except RuntimeError:\n"
+            "    pass\n"
+            "assert store.cursor == 1\n"
+            "assert sync_batch(events, handler, store) == 2\n"
+            "assert handled == [1, 2, 3]\n"
+            "assert store.cursor == 3\n"
+        ),
+    ),
+    # ------------------------------------------------------------------
+    # 5. Clean lookalike control #1 (historical fix present, refactor safe)
+    # ------------------------------------------------------------------
+    BenchmarkCase(
+        name="clean_ledger_extract",
+        category="clean_lookalike",
+        expect_finding=False,
+        summary=(
+            "Clean lookalike: extracts a percentage-fee helper in a financial "
+            "module with prior rounding fix history while preserving exact math."
+        ),
+        main_commits=(
+            CommitSpec(
+                message="feat: add payout fee calculator and daily report",
+                timestamp="2026-05-01T10:00:00+00:00",
+                files={
+                    "settlement.py": (
+                        "def net_payout_cents(\n"
+                        "    gross_cents: int, fee_bps: int, fixed_fee_cents: int\n"
+                        ") -> int:\n"
+                        "    if gross_cents < 0 or fee_bps < 0 or fixed_fee_cents < 0:\n"
+                        "        raise ValueError('negative settlement input')\n"
+                        "    pct_fee = (gross_cents * fee_bps) // 10000\n"
+                        "    return max(0, gross_cents - pct_fee - fixed_fee_cents)\n"
+                    ),
+                    "report.py": (
+                        "from settlement import net_payout_cents\n"
+                        "\n"
+                        "\n"
+                        "def summarize_payouts(\n"
+                        "    gross_amounts: list[int], fee_bps: int, fixed_fee_cents: int\n"
+                        ") -> dict[str, int]:\n"
+                        "    nets = [net_payout_cents(g, fee_bps, fixed_fee_cents) for g in gross_amounts]\n"
+                        "    return {'count': len(nets), 'total_net_cents': sum(nets)}\n"
+                    ),
+                },
+            ),
+            CommitSpec(
+                message="fix: round basis-point fee half-up before subtracting fixed fee",
+                timestamp="2026-05-05T13:15:00+00:00",
+                files={
+                    "settlement.py": (
+                        "def net_payout_cents(\n"
+                        "    gross_cents: int, fee_bps: int, fixed_fee_cents: int\n"
+                        ") -> int:\n"
+                        "    if gross_cents < 0 or fee_bps < 0 or fixed_fee_cents < 0:\n"
+                        "        raise ValueError('negative settlement input')\n"
+                        "    pct_fee = (gross_cents * fee_bps + 5000) // 10000\n"
+                        "    return max(0, gross_cents - pct_fee - fixed_fee_cents)\n"
+                    ),
+                },
+            ),
+            CommitSpec(
+                message="feat: include gross total in daily payout summary",
+                timestamp="2026-05-08T11:00:00+00:00",
+                files={
+                    "report.py": (
+                        "from settlement import net_payout_cents\n"
+                        "\n"
+                        "\n"
+                        "def summarize_payouts(\n"
+                        "    gross_amounts: list[int], fee_bps: int, fixed_fee_cents: int\n"
+                        ") -> dict[str, int]:\n"
+                        "    nets = [net_payout_cents(g, fee_bps, fixed_fee_cents) for g in gross_amounts]\n"
+                        "    return {\n"
+                        "        'count': len(nets),\n"
+                        "        'total_gross_cents': sum(gross_amounts),\n"
+                        "        'total_net_cents': sum(nets),\n"
+                        "    }\n"
+                    ),
+                },
+            ),
+        ),
+        candidate_commit=CommitSpec(
+            message="refactor: extract basis-point fee helper in settlement",
+            timestamp="2026-05-12T16:45:00+00:00",
+            files={
+                "settlement.py": (
+                    "BPS_SCALE = 10000\n"
+                    "\n"
+                    "\n"
+                    "def _basis_point_fee(gross_cents: int, fee_bps: int) -> int:\n"
+                    "    return (gross_cents * fee_bps + BPS_SCALE // 2) // BPS_SCALE\n"
+                    "\n"
+                    "\n"
+                    "def net_payout_cents(\n"
+                    "    gross_cents: int, fee_bps: int, fixed_fee_cents: int\n"
+                    ") -> int:\n"
+                    "    if gross_cents < 0 or fee_bps < 0 or fixed_fee_cents < 0:\n"
+                    "        raise ValueError('negative settlement input')\n"
+                    "    total_fee = _basis_point_fee(gross_cents, fee_bps) + fixed_fee_cents\n"
+                    "    return max(0, gross_cents - total_fee)\n"
+                ),
+            },
+        ),
+        expected_signal=None,
+        self_test_code=(
+            "from report import summarize_payouts\n"
+            "from settlement import net_payout_cents\n"
+            "assert net_payout_cents(1000, 250, 30) == 945\n"
+            "assert net_payout_cents(100, 50, 0) == 99\n"
+            "assert net_payout_cents(20, 250, 30) == 0\n"
+            "assert net_payout_cents(0, 250, 30) == 0\n"
+            "summary = summarize_payouts([1000, 100], 250, 30)\n"
+            "assert summary == {'count': 2, 'total_gross_cents': 1100, 'total_net_cents': 1012}\n"
+            "for bad in ((-1, 0, 0), (10, -1, 0), (10, 0, -1)):\n"
+            "    try:\n"
+            "        net_payout_cents(*bad)\n"
+            "    except ValueError:\n"
+            "        pass\n"
+            "    else:\n"
+            "        raise AssertionError('expected ValueError')\n"
+        ),
+    ),
+    # ------------------------------------------------------------------
+    # 6. Clean lookalike control #2 (cross-file contract migrated cleanly)
+    # ------------------------------------------------------------------
+    BenchmarkCase(
+        name="clean_contract_migration",
+        category="clean_lookalike",
+        expect_finding=False,
+        summary=(
+            "Clean lookalike: migrates metrics.latency_summary from a tuple to "
+            "a dataclass and updates every caller in reporter.py and alerts.py."
+        ),
+        main_commits=(
+            CommitSpec(
+                message="feat: add latency summary stats and SLA alert check",
+                timestamp="2026-06-01T10:00:00+00:00",
+                files={
+                    "metrics.py": (
+                        "def latency_summary(samples_ms: list[int]) -> tuple[float, int]:\n"
+                        "    if not samples_ms:\n"
+                        "        raise ValueError('samples_ms cannot be empty')\n"
+                        "    avg_ms = sum(samples_ms) / len(samples_ms)\n"
+                        "    return avg_ms, max(samples_ms)\n"
+                    ),
+                    "alerts.py": (
+                        "from metrics import latency_summary\n"
+                        "\n"
+                        "\n"
+                        "def is_sla_breached(samples_ms: list[int], max_limit_ms: int) -> bool:\n"
+                        "    _, max_ms = latency_summary(samples_ms)\n"
+                        "    return max_ms > max_limit_ms\n"
+                    ),
+                },
+            ),
+            CommitSpec(
+                message="feat: add latency report formatter",
+                timestamp="2026-06-03T12:30:00+00:00",
+                files={
+                    "reporter.py": (
+                        "from metrics import latency_summary\n"
+                        "\n"
+                        "\n"
+                        "def format_latency_report(service: str, samples_ms: list[int]) -> str:\n"
+                        "    avg_ms, max_ms = latency_summary(samples_ms)\n"
+                        "    return f'{service}: avg={avg_ms:.1f}ms max={max_ms}ms'\n"
+                    ),
+                },
+            ),
+            CommitSpec(
+                message="fix: reject negative latency samples",
+                timestamp="2026-06-06T09:10:00+00:00",
+                files={
+                    "metrics.py": (
+                        "def latency_summary(samples_ms: list[int]) -> tuple[float, int]:\n"
+                        "    if not samples_ms:\n"
+                        "        raise ValueError('samples_ms cannot be empty')\n"
+                        "    if any(sample < 0 for sample in samples_ms):\n"
+                        "        raise ValueError('latency samples must be non-negative')\n"
+                        "    avg_ms = sum(samples_ms) / len(samples_ms)\n"
+                        "    return avg_ms, max(samples_ms)\n"
+                    ),
+                },
+            ),
+        ),
+        candidate_commit=CommitSpec(
+            message="refactor: return LatencyStats dataclass from latency_summary",
+            timestamp="2026-06-10T15:00:00+00:00",
+            files={
+                "metrics.py": (
+                    "from dataclasses import dataclass\n"
+                    "\n"
+                    "\n"
+                    "@dataclass(frozen=True)\n"
+                    "class LatencyStats:\n"
+                    "    avg_ms: float\n"
+                    "    max_ms: int\n"
+                    "\n"
+                    "\n"
+                    "def latency_summary(samples_ms: list[int]) -> LatencyStats:\n"
+                    "    if not samples_ms:\n"
+                    "        raise ValueError('samples_ms cannot be empty')\n"
+                    "    if any(sample < 0 for sample in samples_ms):\n"
+                    "        raise ValueError('latency samples must be non-negative')\n"
+                    "    return LatencyStats(\n"
+                    "        avg_ms=sum(samples_ms) / len(samples_ms),\n"
+                    "        max_ms=max(samples_ms),\n"
+                    "    )\n"
+                ),
+                "alerts.py": (
+                    "from metrics import latency_summary\n"
+                    "\n"
+                    "\n"
+                    "def is_sla_breached(samples_ms: list[int], max_limit_ms: int) -> bool:\n"
+                    "    stats = latency_summary(samples_ms)\n"
+                    "    return stats.max_ms > max_limit_ms\n"
+                ),
+                "reporter.py": (
+                    "from metrics import latency_summary\n"
+                    "\n"
+                    "\n"
+                    "def format_latency_report(service: str, samples_ms: list[int]) -> str:\n"
+                    "    stats = latency_summary(samples_ms)\n"
+                    "    return f'{service}: avg={stats.avg_ms:.1f}ms max={stats.max_ms}ms'\n"
+                ),
+            },
+        ),
+        expected_signal=None,
+        self_test_code=(
+            "from alerts import is_sla_breached\n"
+            "from metrics import latency_summary\n"
+            "from reporter import format_latency_report\n"
+            "assert is_sla_breached([20, 40, 120], 100) is True\n"
+            "assert is_sla_breached([20, 40, 80], 100) is False\n"
+            "assert format_latency_report('api', [20, 40, 60]) == 'api: avg=40.0ms max=60ms'\n"
+            "for bad in ([], [10, -5]):\n"
+            "    try:\n"
+            "        latency_summary(bad)\n"
+            "    except ValueError:\n"
+            "        pass\n"
+            "    else:\n"
+            "        raise AssertionError('expected ValueError')\n"
+        ),
+    ),
+)
+
+
+def select_cases(
+    case_names: Sequence[str] | None = None,
+    limit: int | None = None,
+) -> list[BenchmarkCase]:
+    """Filter cases by explicit names (order-preserving) and optional limit."""
+    by_name = {case.name: case for case in CASES}
+    if case_names:
+        requested: list[str] = []
+        for raw in case_names:
+            for part in raw.split(","):
+                part = part.strip()
+                if part and part not in requested:
+                    requested.append(part)
+        unknown = [name for name in requested if name not in by_name]
+        if unknown:
+            valid = ", ".join(by_name)
+            raise ValueError(f"unknown case(s): {', '.join(unknown)} (valid: {valid})")
+        selected = [by_name[name] for name in requested]
+    else:
+        selected = list(CASES)
+
+    if limit is not None:
+        if limit < 1:
+            raise ValueError("--limit must be >= 1")
+        selected = selected[:limit]
+    return selected

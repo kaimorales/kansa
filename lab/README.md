@@ -1,0 +1,87 @@
+# verdict lab
+
+A tiny, stdlib-only Python benchmark harness for calibrating real-model PR reviews run through `verdict check --base main --json`.
+
+It creates 6 small invented Python repositories (<120 lines of code each) at runtime in temporary directories using `git init` (no `git worktree`, no git hooks, explicit local fixture author, no network). Every repository has a multi-commit `main` history and a `candidate` branch checked out at `HEAD`.
+
+## Cases
+
+| Case | Kind | Category | What it tests |
+| --- | --- | --- | --- |
+| `billing_proration_regression` | regression | `historical_regression` | Reintroduces a billing over-discounting bug that was explicitly fixed earlier on `main` (context lives in git history, not comments). |
+| `shipping_unit_contract` | regression | `cross_file_contract` | Changes `catalog.item_weight` from grams to kilograms and updates `manifest.py`, leaving untouched `shipping.py` dividing by `1000`. |
+| `dispatcher_backoff_starvation` | regression | `subtle_ordering` | Slices `[:limit]` before filtering `ready_at <= now`, starving ready jobs behind backed-off higher-priority jobs. |
+| `checkpoint_replay_regression` | regression | `historical_regression_ordering` | Coalesces cursor persistence into `finally` using `pending[-1].seq`, skipping failed/unprocessed events on replay despite an earlier fix on `main`. |
+| `clean_ledger_extract` | clean control | `clean_lookalike` | Extracts a percentage-fee helper in a module with prior rounding-fix history while preserving identical math and validation. |
+| `clean_contract_migration` | clean control | `clean_lookalike` | Migrates `latency_summary` from a tuple to a `LatencyStats` dataclass and updates every caller (`alerts.py`, `reporter.py`). |
+
+None of the cases contain security issues or vulnerabilities; all are pure business-logic scenarios. Answer keys and author-written verification assertions live strictly in `lab/cases.py` and are never written into the generated temporary repositories.
+
+## Usage
+
+Requires Python 3 and `git` (no third-party packages).
+
+### 1. Run local fixture & harness self-tests (no model calls)
+
+```bash
+python3 lab/bench.py --self-test
+```
+
+`--self-test` materializes each repository, checks repo hygiene (<120 lines, >=3 `main` commits, clean working tree, no answer-key leakage), runs author-written assertions against both `main` and `candidate` (verifying regressions pass on `main` and fail on `candidate`, while clean controls pass on both), and exercises the conservative scorer and mock `verdict` CLI plumbing.
+
+### 2. List cases or run a subset
+
+```bash
+python3 lab/bench.py --list
+python3 lab/bench.py --self-test --case billing_proration_regression
+python3 lab/bench.py --self-test --limit 2
+```
+
+### 3. Run against a real `verdict` binary
+
+```bash
+python3 lab/bench.py \
+  --verdict /abs/path/to/verdict \
+  --config /abs/path/to/config.toml
+```
+
+For each selected case, `bench.py` executes:
+
+```text
+/abs/path/to/verdict --config /abs/path/to/config.toml check --base main --json
+```
+
+in the materialized temporary repository at `candidate` `HEAD`, and parses stdout JSON matching:
+
+```json
+{
+  "items": [
+    {
+      "finding": {
+        "title": "...",
+        "body": "...",
+        "path": "...",
+        "line": 14,
+        "severity": "high"
+      },
+      "withheld": null,
+      "inline": true
+    }
+  ]
+}
+```
+
+Useful flags:
+
+- `--case NAME` (repeatable or comma-separated): run specific case(s)
+- `--limit N`: run at most `N` selected cases
+- `--base REF`: override base branch name (default `main`)
+- `--timeout SECS`: per-case subprocess timeout (default `300`)
+- `--json`: emit machine-readable JSON results
+- `--keep-repos`: keep generated temporary directories for manual inspection
+
+## Conservative Scoring & Limitations
+
+- **Regressions**: A case passes only on a **strict hit** — an active (`withheld: null`) finding anchored on an expected file and line range whose `title` + `body` matches all required concept groups. Near-misses (matching only a withheld finding, or matching file/line without the core concept) are reported separately and counted as misses. Extra unrelated active findings are counted explicitly rather than hidden.
+- **Clean controls**: A case passes only with **0 active findings**. Any active finding counts as a false positive regardless of severity.
+- **Scope**: Six tiny synthetic Python repositories are a smoke test and prompt/context calibration check — not a statistically representative benchmark of general PR-review accuracy across languages, large codebases, or production traffic. Treat results as directional signal only.
