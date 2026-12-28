@@ -320,6 +320,7 @@ impl Decision {
             self.model,
             self.title
         );
+        println!("  {} · {}\n", self.verdict, self.summary.trim());
         for t in &self.traces {
             println!("  {} · {:?} · {}", t.check, t.outcome, t.evidence);
         }
@@ -500,6 +501,7 @@ mod tests {
         }))
         .unwrap();
         let output = ReviewOutput {
+            questions: None,
             summary: "Test".into(),
             verdict: "comment".into(),
             findings,

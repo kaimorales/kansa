@@ -253,11 +253,19 @@ pub fn check(
                 };
                 println!("\n{} ({role})\n{}", t.name, t.brief);
             }
+            if plan.adaptive_questions > 0 {
+                println!(
+                    "Adaptive review · up to {} questions in one shared verification pass",
+                    plan.adaptive_questions
+                );
+            }
             if let Some(judge) = plan.judge {
                 if plan.second_model.is_some() {
                     println!("\nVerify both reviews including clean results · {judge}");
                 } else if plan.trace_mode == crate::trace::Mode::Verify {
                     println!("\nVerify examples including clean results · {judge}");
+                } else if plan.adaptive_questions > 0 {
+                    println!("\nVerifier if questions or specialist proposals exist · {judge}");
                 } else {
                     println!("\nVerifier if proposals exist · {judge}");
                 }

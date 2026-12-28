@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Debug, Default, Clone)]
 pub struct DiffMap {
     files: Vec<String>,
+    previous: HashMap<String, String>,
     snippets: HashMap<String, HashMap<u32, String>>,
     additions: Vec<String>,
     // Both sides matter: the removed function may no longer have a definition in HEAD.
@@ -163,6 +164,9 @@ impl DiffMap {
             if let Some(raw) = line.strip_prefix("+++ ") {
                 file = clean_diff_path(raw, "b/").map(|path| {
                     remember(path.clone());
+                    if let Some(old) = old_file.as_ref().filter(|old| *old != &path) {
+                        result.previous.insert(path.clone(), old.clone());
+                    }
                     let snippets = result.snippets.entry(path.clone()).or_default();
                     (path, snippets)
                 });
@@ -172,15 +176,29 @@ impl DiffMap {
                 if let Some(path) = old_file.clone() {
                     remember(path);
                 }
-            } else if let Some(path) = ["rename from ", "rename to ", "copy from ", "copy to "]
-                .iter()
-                .find_map(|prefix| line.strip_prefix(prefix))
+            } else if let Some(path) = line
+                .strip_prefix("rename from ")
+                .or_else(|| line.strip_prefix("copy from "))
                 .and_then(|raw| clean_diff_path(raw, ""))
             {
+                old_file = Some(path.clone());
+                remember(path);
+            } else if let Some(path) = line
+                .strip_prefix("rename to ")
+                .or_else(|| line.strip_prefix("copy to "))
+                .and_then(|raw| clean_diff_path(raw, ""))
+            {
+                if let Some(old) = old_file.take() {
+                    result.previous.insert(path.clone(), old);
+                }
                 remember(path);
             }
         }
         result
+    }
+
+    pub fn previous_path<'a>(&'a self, path: &'a str) -> &'a str {
+        self.previous.get(path).map(String::as_str).unwrap_or(path)
     }
 
     pub fn citations(&self) -> String {

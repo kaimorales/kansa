@@ -42,6 +42,12 @@ pub const REVIEW_JSON_SCHEMA: &str = r#"{
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewOutput {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "questions"
+    )]
+    pub questions: Option<Vec<crate::adaptive::Question>>,
     pub summary: String,
     pub verdict: String,
     #[serde(deserialize_with = "objects")]
@@ -99,6 +105,12 @@ fn objects<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 ) -> Result<Vec<T>, D::Error> {
     let rows = Vec::<Object<T>>::deserialize(de)?;
     Ok(rows.into_iter().map(|Object(row)| row).collect())
+}
+
+fn questions<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<Vec<crate::adaptive::Question>>, D::Error> {
+    objects(de).map(Some)
 }
 
 // Absence uses the legacy response format. An explicit empty array does
@@ -394,7 +406,7 @@ fn decode(raw: &str) -> Result<ReviewOutput> {
                     s.to_ascii_lowercase().as_str(),
                     "success" | "ok" | "completed"
                 ))
-            && !["summary", "verdict", "findings"]
+            && !["summary", "verdict", "findings", "questions"]
                 .iter()
                 .any(|k| env.extra.contains_key(*k)),
         "Reviewer returned an unsuccessful or ambiguous result"

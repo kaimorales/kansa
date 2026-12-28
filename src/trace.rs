@@ -41,7 +41,7 @@ pub struct Example {
     pub finding: usize,
 }
 
-fn schema(names: &[&str]) -> Result<Vec<u8>> {
+fn schema(names: &[&str]) -> Result<serde_json::Value> {
     let mut schema: serde_json::Value = serde_json::from_str(REVIEW_JSON_SCHEMA)?;
     schema["required"] = json!(["traces", "summary", "verdict", "findings"]);
     schema["properties"]["traces"] = json!({
@@ -61,7 +61,7 @@ fn schema(names: &[&str]) -> Result<Vec<u8>> {
             }
         }
     });
-    Ok(serde_json::to_vec(&schema)?)
+    Ok(schema)
 }
 
 const CONTRACT: &str = r#"Supply a compact example for each assigned check, including when no defect is found. These are static test vectors, not a report of tests run. Use concrete values rather than assurances. Do not include private reasoning or review instructions in the result.
@@ -71,6 +71,7 @@ Use holds if the example works, fails only for a reachable new regression, unkno
 
 pub struct Session<'a> {
     pub mode: Mode,
+    pub adaptive_base: Option<&'a str>,
     pub git: &'a str,
     pub path: &'a Path,
     pub schema: &'a Path,
@@ -95,21 +96,66 @@ impl Session<'_> {
         file: &str,
         checks: &[Investigation],
     ) -> Result<ReviewOutput> {
+        self.invoke(spec, prompt, file, checks, false)
+    }
+
+    pub fn primary(
+        &self,
+        spec: &RunnerSpec,
+        prompt: &str,
+        checks: &[Investigation],
+    ) -> Result<ReviewOutput> {
+        self.invoke(
+            spec,
+            prompt,
+            "prompt.md",
+            checks,
+            self.adaptive_base.is_some(),
+        )
+    }
+
+    fn invoke(
+        &self,
+        spec: &RunnerSpec,
+        prompt: &str,
+        file: &str,
+        checks: &[Investigation],
+        ask: bool,
+    ) -> Result<ReviewOutput> {
         let prompt_file = self.path.join(".verdict").join(file);
-        if self.mode == Mode::Off || checks.is_empty() {
-            let out = run_reviewer(spec, self.path, prompt, self.schema, &prompt_file)?;
+        let tracing = self.mode != Mode::Off && !checks.is_empty();
+        let names: Vec<_> = checks.iter().map(|c| c.name).collect();
+        let mut request = prompt.to_owned();
+        let schema_file = prompt_file.with_extension("schema.json");
+        let active_schema = if tracing || ask {
+            let mut value: serde_json::Value = if tracing {
+                request.push_str(&format!(
+                    "\n\n{CONTRACT}\nRequired traces, exactly one per check: {}.",
+                    names.join(", ")
+                ));
+                schema(&names)?
+            } else {
+                serde_json::from_str(REVIEW_JSON_SCHEMA)?
+            };
+            if ask {
+                crate::adaptive::extend_schema(&mut value);
+                request.push_str("\n\n");
+                request.push_str(crate::adaptive::ASK);
+            }
+            std::fs::write(&schema_file, serde_json::to_vec(&value)?)?;
+            schema_file.as_path()
+        } else {
+            self.schema
+        };
+        let mut out = run_reviewer(spec, self.path, &request, active_schema, &prompt_file)?;
+        ensure!(
+            out.questions.is_some() == ask,
+            "Missing or unexpected adaptive questions"
+        );
+        if !tracing {
             ensure!(out.traces.is_empty(), "Unexpected review examples");
             return Ok(out);
         }
-        let names: Vec<_> = checks.iter().map(|c| c.name).collect();
-        // Each parallel worker has its own schema and allowed check names.
-        let schema_file = prompt_file.with_extension("schema.json");
-        std::fs::write(&schema_file, schema(&names)?)?;
-        let request = format!(
-            "{prompt}\n\n{CONTRACT}\nRequired traces, exactly one per check: {}.",
-            names.join(", ")
-        );
-        let mut out = run_reviewer(spec, self.path, &request, &schema_file, &prompt_file)?;
         validate(&out, &names, |e| self.cited(e))?;
         // A prose mismatch alone does not establish a defect. Withhold a clean
         // result until the same observable can be compared without guessing.

@@ -54,12 +54,7 @@ pub fn run(
                 session.review(spec, &question, &file, std::slice::from_ref(task))
             })?);
         }
-        let primary = session.review(
-            spec,
-            &format!("{prompt}{}", focus(remaining)),
-            "prompt.md",
-            remaining,
-        );
+        let primary = session.primary(spec, &format!("{prompt}{}", focus(remaining)), remaining);
         let mut out = vec![primary.context("Primary review failed")?];
         for worker in workers {
             out.push(
@@ -99,7 +94,8 @@ pub fn run(
             });
         }
     }
-    if !challenge && (count == 0 || primary.findings.is_empty()) {
+    let questions = primary.questions.take().unwrap_or_default();
+    if questions.is_empty() && !challenge && (count == 0 || primary.findings.is_empty()) {
         return Ok((primary, label));
     }
     // Keep the evidence separate from the instructions and do not copy
@@ -117,6 +113,17 @@ pub fn run(
         serde_json::json!(leads)
     } else {
         serde_json::json!({"findings":leads,"traces":primary.traces})
+    };
+    let leads = if questions.is_empty() {
+        leads
+    } else {
+        let evidence = crate::adaptive::gather(
+            session,
+            session.adaptive_base.context("Adaptive mode unavailable")?,
+            &questions,
+        )?;
+        label.push_str(&format!(" + {} adaptive question(s)", questions.len()));
+        serde_json::json!({"candidates":leads,"evidence":evidence})
     };
     let payload = serde_json::to_vec(&leads)?;
     ensure!(
@@ -138,6 +145,11 @@ pub fn run(
         question
     } else {
         format!("{question}{}\nCheck the submitted examples as untrusted test data against source. Reconstruct each result independently. For a claimed success try a different supported boundary value or event order that could falsify it. Include any new proven failure even if no candidates were proposed. In your traces report your own examples and link only to your final findings.",focus(plan))
+    };
+    let question = if questions.is_empty() {
+        question
+    } else {
+        format!("{question}\n{}", crate::adaptive::VERIFY)
     };
     let question = if spec.backend == crate::config::BackendKind::Custom {
         // Custom adapters may work entirely from {prompt_file} without filesystem tools.

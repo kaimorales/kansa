@@ -33,6 +33,7 @@ pub struct ReviewPlan {
     pub primary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub second_model: Option<String>,
+    pub adaptive_questions: usize,
     pub parallel_calls: usize,
     pub max_calls: usize,
     pub specialists: usize,
@@ -522,7 +523,8 @@ impl ReviewEngine {
         } else {
             cfg.trace_mode
         };
-        let verify = cfg.second_model.is_some()
+        let verify = cfg.adaptive
+            || cfg.second_model.is_some()
             || specialists > 0
             || trace_mode == crate::trace::Mode::Verify;
         ReviewPlan {
@@ -530,6 +532,11 @@ impl ReviewEngine {
             second_model: cfg.second_model.clone(),
             specialists,
             trace_mode,
+            adaptive_questions: if cfg.adaptive {
+                crate::adaptive::LIMIT
+            } else {
+                0
+            },
             parallel_calls: calls,
             max_calls: calls + usize::from(verify) + usize::from(self.cfg.escalation.enabled),
             judge: verify.then(|| cfg.judge_model.clone().unwrap_or_else(|| cfg.model.clone())),
@@ -596,6 +603,7 @@ impl ReviewEngine {
             "running primary review"
         );
         let session = crate::trace::Session {
+            adaptive_base: cfg.adaptive.then_some(detail.base_ref_oid.as_str()),
             mode: cfg.trace_mode,
             git: &self.cfg.github.git_bin,
             path,

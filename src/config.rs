@@ -93,6 +93,8 @@ pub struct ReviewerConfig {
     pub syntax_index: bool,
     #[serde(default)]
     pub compare_base: bool,
+    #[serde(default)]
+    pub adaptive: bool,
     #[serde(default = "default_true")]
     pub targeted_checks: bool,
     #[serde(default)]
@@ -295,6 +297,10 @@ impl Config {
             cfg.reviewer.trace_mode == crate::trace::Mode::Off || cfg.reviewer.targeted_checks,
             "trace_mode requires targeted_checks"
         );
+        anyhow::ensure!(
+            !cfg.reviewer.adaptive || cfg.reviewer.history_context,
+            "adaptive investigations require history_context"
+        );
         if let Some(model) = &cfg.reviewer.second_model {
             anyhow::ensure!(
                 cfg.reviewer.backend != BackendKind::Custom
@@ -307,12 +313,12 @@ impl Config {
         }
         if let Some(model) = &cfg.reviewer.judge_model {
             anyhow::ensure!(
-                (cfg.reviewer.specialists > 0
+                (cfg.reviewer.adaptive || cfg.reviewer.specialists > 0
                     || cfg.reviewer.second_model.is_some()
                     || cfg.reviewer.trace_mode == crate::trace::Mode::Verify)
                     && !model.trim().is_empty()
                     && cfg.reviewer.backend != BackendKind::Custom,
-                "judge_model needs second_model, specialists or trace verification on a named CLI backend"
+                "judge_model needs adaptive, second_model, specialists or trace verification on a named CLI backend"
             );
         }
         // A backend specified without a binary should use that backend's CLI.
