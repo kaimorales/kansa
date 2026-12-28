@@ -315,6 +315,14 @@ def recovery(f):
     (f.path / "malformed").unlink()
     f.once()
     check(f.state() == ("posted",) and f.count("posts") == 3, "Missing explicit retry")
+    f.push("Retry after acknowledgement")
+    (f.path / "disconnect").touch()
+    run("review", target, "--force", expected=1)
+    f.write("reviews", f.accepted())
+    (f.path / "disconnect").unlink()
+    run("review", target, "--force")
+    check(f.state() == ("posted",) and f.count("posts") == 4,
+          "Confirmation of a previous attempt created a duplicate")
 
 
 def outage(f):

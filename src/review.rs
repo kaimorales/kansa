@@ -134,7 +134,7 @@ impl ReviewEngine {
                 continue;
             }
             if !self.cfg.reviewer.dry_run {
-                if let Err(e) = self.reconcile(&cand.repo, &detail, false) {
+                if let Err(e) = self.reconcile(&cand.repo, &detail) {
                     if e.is::<RateLimited>() {
                         return Err(e);
                     }
@@ -194,7 +194,10 @@ impl ReviewEngine {
             }
         }
 
-        anyhow::ensure!(errors==0,"Poll incomplete: {errors} PR(s) failed, {reviewed} reviewed. See logs and verdict status.");
+        anyhow::ensure!(
+            errors == 0,
+            "Poll incomplete: {errors} PR(s) failed, {reviewed} reviewed. See logs and verdict status."
+        );
         Ok(reviewed)
     }
 
@@ -207,8 +210,10 @@ impl ReviewEngine {
     ) -> Result<()> {
         let _lock = self.lock()?;
         let detail = self.gh.get_pr_detail(repo, pr_number)?;
-        if !(dry_run || self.cfg.reviewer.dry_run) {
-            self.reconcile(repo, &detail, force)?;
+        if !(dry_run || self.cfg.reviewer.dry_run) && self.reconcile(repo, &detail)? {
+            // Even --force must not create a second review as a side effect
+            // of acknowledging a previously uncertain delivery.
+            return Ok(());
         }
         let mut attempts = 0;
         self.review_pr_detail(repo, &detail, dry_run, force, &mut attempts)?;
@@ -229,14 +234,18 @@ impl ReviewEngine {
             self.db.confirm_delivery(repo, pr, sha, &token, id)?;
             println!("Confirmed GitHub review {id} for {repo}#{pr}. No review sent.");
         } else {
-            anyhow::ensure!(confirm_not_sent,"Review still unconfirmed. Verify the active account and GitHub review history before using --confirm-not-sent.");
+            anyhow::ensure!(
+                confirm_not_sent,
+                "Review still unconfirmed. Verify the active account and GitHub review history before using --confirm-not-sent."
+            );
             self.db.release_delivery(repo, pr, sha, &token)?;
             println!("Released {repo}#{pr} at {sha} for a future retry. No review sent.");
         }
         Ok(())
     }
 
-    fn reconcile(&self, repo: &str, detail: &PrDetail, force: bool) -> Result<()> {
+    fn reconcile(&self, repo: &str, detail: &PrDetail) -> Result<bool> {
+        let mut recovered_current = false;
         for (sha, token) in self.db.pending(repo, detail.number)? {
             if let Some(id) = self
                 .gh
@@ -244,13 +253,13 @@ impl ReviewEngine {
             {
                 self.db
                     .confirm_delivery(repo, detail.number, &sha, &token, id)?;
+                recovered_current |= sha == detail.head_ref_oid;
                 info!(repo,pr=detail.number,%sha,id,"Recovered GitHub delivery");
             } else if sha == detail.head_ref_oid {
-                anyhow::ensure!(!force,"Cannot force an unresolved delivery. Verify GitHub first and use verdict resolve.");
                 anyhow::bail!("Delivery pending for {repo}#{} at {sha}. No automatic resend. Verify on GitHub before using verdict resolve.",detail.number);
             }
         }
-        Ok(())
+        Ok(recovered_current)
     }
 
     fn review_pr_detail(
