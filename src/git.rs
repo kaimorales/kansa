@@ -119,18 +119,37 @@ impl GitWorkspace {
 
         // Prune any stale worktree metadata before creating a fresh detached worktree.
         let _ = Command::new(&self.git_bin)
-            .args(["--git-dir", &mirror_path.to_string_lossy(), "worktree", "prune"])
+            .args([
+                "--git-dir",
+                &mirror_path.to_string_lossy(),
+                "worktree",
+                "prune",
+            ])
             .output();
 
-        let short_sha = &head_sha[..head_sha.len().min(8)];
-        let wt_path = self
-            .worktrees_dir
-            .join(format!("{slug}__pr{pr_number}__{short_sha}"));
+        anyhow::ensure!(
+            head_sha.len() == 40 && head_sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid PR commit ID"
+        );
+        let target_ref = format!("refs/verdict/pr-{pr_number}");
+        let fetched = Command::new(&self.git_bin)
+            .arg("--git-dir")
+            .arg(&mirror_path)
+            .args(["rev-parse", "--verify", &target_ref])
+            .output()?;
+        anyhow::ensure!(
+            fetched.status.success() && String::from_utf8_lossy(&fetched.stdout).trim() == head_sha,
+            "PR moved during checkout. Retry the review."
+        );
+        let short_sha = &head_sha[..8];
+        let wt_path = self.worktrees_dir.join(format!(
+            "{slug}__pr{pr_number}__{short_sha}__{}",
+            std::process::id()
+        ));
         if wt_path.exists() {
             let _ = fs::remove_dir_all(&wt_path);
         }
 
-        let target_ref = format!("refs/verdict/pr-{pr_number}");
         let add = Command::new(&self.git_bin)
             .args([
                 "--git-dir",
@@ -140,7 +159,7 @@ impl GitWorkspace {
                 "--detach",
                 "--force",
                 &wt_path.to_string_lossy(),
-                &target_ref,
+                head_sha,
             ])
             .output()
             .context("failed to run git worktree add")?;
