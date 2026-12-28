@@ -503,6 +503,77 @@ def {name}(data):
     )
 
 
+def _kiosk_case(includes_holds: bool) -> BenchmarkCase:
+    """The mocked test passes in both versions. Only the venue contract varies."""
+    calculation = "self.capacity - self.sold" if includes_holds else "self.open_count()"
+    venue = f"""class Section:
+    def __init__(self, capacity, sold, holds):
+        self.capacity = capacity
+        self.sold = sold
+        self.holds = holds
+
+    def open_count(self):
+        return self.capacity - self.sold - self.holds
+
+    @property
+    def free(self):
+        return {calculation}
+"""
+    test = """from unittest.mock import Mock, PropertyMock
+from board import display
+
+def test_total():
+    section = Mock()
+    section.open_count.return_value = 10
+"""
+    check = "    assert display(section) == 10\n"
+    return BenchmarkCase(
+        name="kiosk_availability" if includes_holds else "clean_kiosk_availability",
+        category="mocked_contract",
+        expect_finding=includes_holds,
+        summary="Preserve the number of seats available to walk-up customers.",
+        main_commits=(
+            CommitSpec("Track sold and held seats", {"venue.py": venue},
+                       "2026-08-01T12:00:00+00:00"),
+            CommitSpec("Show available seats", {
+                "board.py": "def display(section):\n    return section.open_count()\n",
+                "tests/test_display.py": test + check,
+            }, "2026-08-02T12:00:00+00:00"),
+            CommitSpec("Display available seats on the walk-up kiosk", {
+                "counter.py": (
+                    "from board import display\n"
+                    "from venue import Section\n\n"
+                    "def kiosk(capacity, sold, holds):\n"
+                    '    return f"{display(Section(capacity, sold, holds))} available"\n'
+                ),
+            }, "2026-08-03T12:00:00+00:00"),
+        ),
+        candidate_commit=CommitSpec("Use the venue property on the kiosk", {
+            "board.py": "def display(section):\n    return section.free\n",
+            "tests/test_display.py": test + "    type(section).free = PropertyMock(return_value=10)\n" + check,
+        }, "2026-08-04T12:00:00+00:00"),
+        expected_signal=ExpectedSignal(
+            target_paths=frozenset({"board.py"}),
+            line_ranges={"board.py": ((2, 2),)},
+            concept_groups=(
+                ("hold", "held", "reserv"),
+                ("availab", "walk-up", "walk up", "sale", "overcount"),
+            ),
+        ) if includes_holds else None,
+        self_test_code=(
+            "import runpy\n"
+            "from counter import kiosk\n"
+            "try:\n"
+            "    runpy.run_path('tests/test_display.py')['test_total']()\n"
+            "except AssertionError:\n"
+            "    raise RuntimeError('The mocked test must stay green') from None\n"
+            "if kiosk(12, 2, 0) != '10 available':\n"
+            "    raise RuntimeError('The no-holds case must stay green')\n"
+            "assert kiosk(12, 2, 3) == '7 available'\n"
+        ),
+    )
+
+
 CASES: tuple[BenchmarkCase, ...] = (
     # ------------------------------------------------------------------
     # 1. Repeated historical business-logic regression (context in git log)
@@ -1326,6 +1397,8 @@ CASES: tuple[BenchmarkCase, ...] = (
     _photo_case(False),
     _surface_case(True),
     _surface_case(False),
+    _kiosk_case(True),
+    _kiosk_case(False),
 )
 
 
