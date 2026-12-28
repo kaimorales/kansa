@@ -23,6 +23,7 @@ pub struct Definition {
 pub struct Reference {
     pub name: String,
     pub line: u32,
+    pub end: u32,
     pub caller: Option<String>,
     pub call: bool,
 }
@@ -229,6 +230,29 @@ fn child_role(parent: &str, field: &str, role: Role) -> Role {
     }
 }
 
+// The callee name often stays on an unchanged line while its arguments
+// change below it. Limit the span to the nearest call or JSX opening tag.
+fn call_end(mut node: Node<'_>) -> u32 {
+    let line = node.start_position().row as u32 + 1;
+    for _ in 0..12 {
+        let Some(parent) = node.parent() else { break };
+        if matches!(
+            parent.kind(),
+            "call"
+                | "call_expression"
+                | "new_expression"
+                | "macro_invocation"
+                | "jsx_opening_element"
+                | "jsx_self_closing_element"
+        ) {
+            let end = parent.end_position();
+            return end.row as u32 + u32::from(end.column != 0);
+        }
+        node = parent;
+    }
+    line
+}
+
 impl Facts {
     fn visit(
         &mut self,
@@ -275,6 +299,11 @@ impl Facts {
                 self.references.push(Reference {
                     name: name.to_owned(),
                     line: node.start_position().row as u32 + 1,
+                    end: if call {
+                        call_end(node)
+                    } else {
+                        node.start_position().row as u32 + 1
+                    },
                     caller: caller.map(str::to_owned),
                     call,
                 });
@@ -473,5 +502,40 @@ impl Request {
         let busy = format!("{}deliver()", "x;".repeat(MAX_REFERENCES));
         let facts = parse("app.js", busy.as_bytes()).unwrap();
         assert_eq!(calls(&facts), [("deliver", 1, None)]);
+    }
+
+    #[test]
+    fn multiline_calls_stop_at_their_own_delimiter() {
+        for (path, source, expected) in [
+            (
+                "view.tsx",
+                "const item = <Widget\n  value={load(\n    n\n  )}\n/>;",
+                vec![("Widget", 1, 5), ("load", 2, 4)],
+            ),
+            (
+                "view.py",
+                "value = api.fetch(\n  normalize(\n    arg),\n)\n",
+                vec![("fetch", 1, 4), ("normalize", 2, 3)],
+            ),
+            (
+                "view.rs",
+                "fn draw(){ model.render(\n amount,\n); }",
+                vec![("render", 1, 3)],
+            ),
+            (
+                "view.go",
+                "package app\nfunc draw(){ api.Render(\n amount,\n) }",
+                vec![("Render", 2, 4)],
+            ),
+        ] {
+            let facts = parse(path, source.as_bytes()).unwrap();
+            let actual: Vec<_> = facts
+                .references
+                .iter()
+                .filter(|r| r.call)
+                .map(|r| (r.name.as_str(), r.line, r.end))
+                .collect();
+            assert_eq!(actual, expected, "{path}");
+        }
     }
 }

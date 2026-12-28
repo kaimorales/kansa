@@ -131,7 +131,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v2:{}:{}", self.grammar, self.oid)
+        format!("v3:{}:{}", self.grammar, self.oid)
     }
 }
 #[derive(Default, Debug)]
@@ -332,10 +332,7 @@ fn matching_paths(
             }
         }
         for r in &parsed.references {
-            if r.call
-                && r.name.len() >= 5
-                && lines.is_some_and(|l| l.binary_search(&r.line).is_ok())
-            {
+            if r.call && r.name.len() >= 5 && lines.is_some_and(|l| intersects(l, r.line, r.end)) {
                 names.insert(r.name.as_str());
             }
         }
@@ -477,30 +474,36 @@ pub fn inspect(
     }
     let mut anchors = BTreeMap::new();
     let mut outgoing = BTreeSet::new();
-    let mut definitions: HashMap<&str, Vec<(usize, u32)>> = HashMap::new();
+    let mut definitions = HashMap::<_, Vec<_>>::new();
     for (i, entry) in facts.iter().enumerate() {
         let Some(f) = entry else { continue };
         let path = files[i].path.as_str();
+        let lang = family(files[i].grammar);
         let old = (heads..base_end).contains(&i);
         let lines = patch
             .map(|(diff, _)| if old { &diff.removed } else { &diff.edited })
             .and_then(|m| m.get(path));
         for d in &f.definitions {
             if !old {
-                definitions.entry(&d.name).or_default().push((i, d.start));
+                definitions
+                    .entry((lang, d.name.as_str()))
+                    .or_default()
+                    .push((i, d));
             }
             if changed.contains(path)
                 && (patch.is_none() || lines.is_some_and(|l| intersects(l, d.start, d.end)))
             {
-                anchors.entry(d.name.as_str()).or_insert((i, d.start, old));
+                anchors
+                    .entry((lang, d.name.as_str()))
+                    .or_insert((i, d.start, old));
             }
         }
         if !old && changed.contains(path) {
             for r in &f.references {
                 if r.call
-                    && (patch.is_none() || lines.is_some_and(|l| l.binary_search(&r.line).is_ok()))
+                    && (patch.is_none() || lines.is_some_and(|l| intersects(l, r.line, r.end)))
                 {
-                    outgoing.insert(r.name.as_str());
+                    outgoing.insert((lang, r.name.as_str()));
                 }
             }
         }
@@ -517,39 +520,42 @@ pub fn inspect(
             if (heads..base_end).contains(&i) {
                 continue;
             }
+            let lang = family(files[i].grammar);
             let local = changed.contains(files[i].path.as_str());
             for r in &f.references {
                 let name = r.name.as_str();
                 let seed = if hop == 1 {
-                    if !anchors.get(name).is_some_and(|(owner, _, _)| {
-                        family(files[*owner].grammar) == family(files[i].grammar)
-                    }) {
+                    if !anchors.contains_key(&(lang, name)) {
                         continue;
                     }
                     name
                 } else {
-                    let Some(seed) = next.get(name) else { continue };
+                    let Some(seed) = next.get(&(lang, name)) else {
+                        continue;
+                    };
                     *seed
                 };
                 if r.caller.as_deref() == Some(name) || name.len() < 3 || (hop == 2 && !r.call) {
                     continue;
                 }
-                let n = counts.entry((name, r.call, local)).or_insert(0);
+                let n = counts.entry((lang, name, r.call, local)).or_insert(0);
                 if *n >= 40 {
                     continue;
                 }
                 *n += 1;
-                let ambiguous = definitions.get(name).is_some_and(|v| v.len() > 1);
+                let ambiguous = definitions.get(&(lang, name)).is_some_and(|v| v.len() > 1);
                 let caller = r.caller.as_deref().unwrap_or("<module>");
                 if hop == 1
                     && r.call
                     && !ambiguous
                     && caller.len() > 3
-                    && definitions.get(caller).is_some_and(|v| v.len() == 1)
-                    && !anchors.contains_key(caller)
+                    && definitions
+                        .get(&(lang, caller))
+                        .is_some_and(|v| v.len() == 1 && v[0].0 == i)
+                    && !anchors.contains_key(&(lang, caller))
                     && following.len() < 64
                 {
-                    following.entry(caller).or_insert(seed);
+                    following.entry((lang, caller)).or_insert(seed);
                 }
                 let rank = if !r.call {
                     5
@@ -585,15 +591,15 @@ pub fn inspect(
             break;
         }
     }
-    for name in outgoing {
-        if let Some(defs) = definitions.get(name).filter(|ds| ds.len() <= 3) {
-            for &(i, line) in defs {
+    for (lang, name) in outgoing {
+        if let Some(defs) = definitions.get(&(lang, name)).filter(|ds| ds.len() <= 3) {
+            for &(i, def) in defs {
                 if !changed.contains(files[i].path.as_str()) {
                     candidates.push((
                         1,
                         name,
                         i,
-                        line,
+                        def.start,
                         format!("definition of {name} called by changed code"),
                     ));
                 }
@@ -605,7 +611,7 @@ pub fn inspect(
     let mut per_file = HashMap::new();
     let mut hits = BTreeSet::new();
     let mut text = Vec::new();
-    for (name, &(i, line, old)) in anchors.iter().take(12) {
+    for ((_, name), &(i, line, old)) in anchors.iter().take(12) {
         text.push(format!(
             "{} {}:{line} {name}",
             if old { "base" } else { "head" },
@@ -758,5 +764,59 @@ mod tests {
         let text = evidence();
         assert!(text.contains("base a.py:1 calculate"), "{text}");
         assert!(text.contains("caller → calculate"), "{text}");
+    }
+
+    #[test]
+    fn caller_and_definition_search_stays_in_its_language_family() {
+        let repo = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        git(dir, &["init", "-b", "main"]);
+        for (path, text) in [
+            (
+                "api.ts",
+                "export function amount(){ return convert(\n  10\n); }\n",
+            ),
+            ("units.js", "export function convert(n){return n * 100;}\n"),
+            ("cart.tsx", "export function checkout(){return amount();}\n"),
+            (
+                "receipt.js",
+                "export function receipt(){return checkout();}\n",
+            ),
+            (
+                "unrelated.py",
+                "def convert(amount): return amount\ndef other(): return checkout()\n",
+            ),
+        ] {
+            fs::write(dir.join(path), text).unwrap();
+        }
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "initial"]);
+        git(dir, &["switch", "-c", "update"]);
+        fs::write(
+            dir.join("api.ts"),
+            "export function amount(){ return convert(\n  12\n); }\n",
+        )
+        .unwrap();
+        git(dir, &["commit", "-am", "price update"]);
+        let diff = DiffMap::parse(&git(dir, &["diff", "main...HEAD"]));
+        let evidence = inspect(
+            "git",
+            dir,
+            cache.path(),
+            diff.changed_files(),
+            Some((&diff, "main")),
+        )
+        .unwrap()
+        .text;
+        assert!(
+            evidence.contains("receipt → checkout → amount"),
+            "{evidence}"
+        );
+        assert!(
+            evidence.contains("units.js:1  definition of convert"),
+            "{evidence}"
+        );
+        assert!(!evidence.contains("unrelated.py"), "{evidence}");
     }
 }
