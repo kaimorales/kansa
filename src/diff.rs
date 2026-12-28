@@ -30,12 +30,30 @@ impl DiffMap {
                 continue;
             }
 
+            // Both sides can carry intent. Old paths inform history lookup and
+            // escalation, while only the new side can receive inline comments.
+            if !in_hunk {
+                let old = line
+                    .strip_prefix("--- ")
+                    .filter(|p| *p != "/dev/null")
+                    .map(|s| clean_diff_path(s, "a/"));
+                let moved = line
+                    .strip_prefix("rename from ")
+                    .or_else(|| line.strip_prefix("rename to "))
+                    .map(|s| clean_diff_path(s, ""));
+                if let Some(path) = old.or(moved) {
+                    if seen_files.insert(path.clone()) {
+                        files.push(path);
+                    }
+                    continue;
+                }
+            }
             if let Some(rest) = line.strip_prefix("+++ ").filter(|_| !in_hunk) {
                 in_hunk = false;
                 if rest == "/dev/null" {
                     current_file = None;
                 } else {
-                    let path = clean_diff_path(rest);
+                    let path = clean_diff_path(rest, "b/");
                     if seen_files.insert(path.clone()) {
                         files.push(path.clone());
                     }
@@ -120,14 +138,14 @@ pub fn normalize_rel_path(path: &str) -> String {
     stripped.trim_start_matches('/').to_string()
 }
 
-fn clean_diff_path(raw: &str) -> String {
+fn clean_diff_path(raw: &str, prefix: &str) -> String {
     // Handle optional tab timestamp (`+++ b/foo.rs\t2026-...`) and quoted paths.
     let without_ts = raw.split('\t').next().unwrap_or(raw).trim();
     let unquoted = without_ts
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
         .unwrap_or(without_ts);
-    normalize_rel_path(unquoted.strip_prefix("b/").unwrap_or(unquoted))
+    normalize_rel_path(unquoted.strip_prefix(prefix).unwrap_or(unquoted))
 }
 
 fn parse_hunk_new_start(header: &str) -> Option<u32> {
@@ -173,9 +191,12 @@ new file mode 100644
 "#;
 
     #[test]
-    fn tracks_valid_right_lines_and_ignores_deleted_files() {
+    fn tracks_deletions_without_anchoring_to_removed_lines() {
         let map = DiffMap::parse(SAMPLE_DIFF);
-        assert_eq!(map.changed_files(), &["src/auth.rs", "src/new.rs"]);
+        assert_eq!(
+            map.changed_files(),
+            &["src/auth.rs", "src/deleted.rs", "src/new.rs"]
+        );
         // Context line 10, added lines 11, 12, 13, context lines 14, 15
         for line in 10..=15 {
             assert!(
@@ -196,6 +217,13 @@ new file mode 100644
         let d = DiffMap::parse("+++ b/b/code.rs\n@@ -1 +1,3 @@\n+++ counter\n+next\n+last");
         assert_eq!(d.right_path("b/code.rs", 3).as_deref(), Some("b/code.rs"));
         assert!(!d.contains_right_line("code.rs", 2));
+    }
+
+    #[test]
+    fn keeps_both_paths_when_renaming_without_hunks() {
+        let map=DiffMap::parse("diff --git a/old name b/new name\nsimilarity index 100%\nrename from old name\nrename to new name");
+        assert_eq!(map.changed_files(), &["old name", "new name"]);
+        assert!(!map.contains_right_line("new name", 1));
     }
 
     #[test]
