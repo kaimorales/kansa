@@ -72,7 +72,7 @@ For two independent reviews, set [`second_model`](docs/operations.md#two-indepen
 
 ### Give your coding agent a second review
 
-The [Verdict Review skill](skills/verdict-review/SKILL.md) lets an agent review the final state of tracked edits before you commit. It calls the configured reviewer in a private checkout and leaves your index alone. To install it in Codex, run this from the Verdict source checkout after setting up the CLI.
+The [Verdict Review skill](skills/verdict-review/SKILL.md) lets an agent review exactly what you staged with `--base HEAD --staged`, or all tracked edits with `--base HEAD --worktree`. It calls the configured reviewer in a private checkout and leaves your index alone. To install it in Codex, run this from the Verdict source checkout after setting up the CLI.
 
 ```sh
 skills_dir="${CODEX_HOME:-$HOME/.codex}/skills"

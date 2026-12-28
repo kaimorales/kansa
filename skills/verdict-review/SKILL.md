@@ -11,6 +11,7 @@ Work from the target checkout. Use a configured Verdict binary, Git and Python 3
 
 - Use the requested local base ref, normally `main` or `origin/main`. Confirm the merge base and inspect `git status --short`. Do not fetch, switch branches, stage, stash or reset anything.
 - Default to committed changes for a branch review. For uncommitted work alone, use `--base HEAD --worktree`. For branch plus working edits or any authorized fix loop, use `--base main --worktree` from pass one. This includes **all** final tracked edits, even unrelated ones. If this exceeds the approved scope, stop and explain.
+- For a staged-only review, use `--base HEAD --staged`. This includes newly staged files at their indexed contents and excludes further unstaged changes. A branch base such as `main` includes committed changes too. Do not combine `--staged` with `--worktree` or `--include`.
 - Add `--include 'relative/path'` for each in-scope untracked regular file, including new regression tests. Never include an entire folder. Report exclusions. Ignored files and edits inside submodules are outside this workflow.
 
 ## Run one pass

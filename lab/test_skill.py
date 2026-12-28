@@ -41,6 +41,10 @@ with (root / 'calls').open("a") as f:
     f.write("call" + chr(10))
 files = {f.name: f.read_text() for f in pathlib.Path.cwd().iterdir() if f.is_file()}
 (root / 'seen').write_text(json.dumps(files))
+if os.environ.get("RESTAGE"):
+    import subprocess
+    (root / "work tree/app").write_text("new index")
+    subprocess.check_call(["git", "add", "app"], cwd=root / "work tree")
 if os.environ.get("MUTATE"):
     (root / 'work tree/app').write_text('concurrent edit')
 print(json.dumps(dict(summary="Checked",verdict="approve",findings=[])))
@@ -86,6 +90,33 @@ print(json.dumps(dict(summary="Checked",verdict="approve",findings=[])))
         self.assertEqual(self.file.read_text(), "working")
         self.assertEqual(self.git("show", ":app"), b"staged")
         self.assertFalse((self.repo / ".verdict").exists())
+
+    def test_staged_scope_ignores_unstaged_and_untracked_files(self):
+        self.file.write_text("approved edit")
+        added = self.repo / "new file"
+        added.write_text("new contents")
+        self.git("add", "app", "new file")
+        self.file.write_text("still working")
+        added.unlink()
+        (self.repo / "untracked").write_text("unrelated")
+        index = (self.repo / ".git/index").read_bytes()
+        report = self.review("--staged", base="HEAD")
+        self.assertTrue(report["staged"])
+        self.assertFalse(report["worktree"])
+        self.assertEqual(self.seen(), {"app": "approved edit", "new file": "new contents",
+                                      ".gitignore": "ignored\n"})
+        self.assertEqual(index, (self.repo / ".git/index").read_bytes())
+        self.assertEqual(self.file.read_text(), "still working")
+        self.assertFalse(added.exists())
+        self.review("--worktree", base="HEAD", error="mode or base changed")
+        self.review("--staged", "--include", "untracked", error="requires --worktree")
+
+    def test_stale_index_discards_review(self):
+        self.file.write_text("before")
+        self.git("add", "app")
+        self.env["RESTAGE"] = "yes"
+        self.review("--staged", base="HEAD", error="Discarding stale review")
+        self.assertEqual(self.git("show", ":app"), b"new index")
 
     def test_committed_snapshot_and_pin(self):
         self.file.write_text("unrelated")

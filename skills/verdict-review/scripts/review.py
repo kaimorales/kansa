@@ -47,9 +47,9 @@ def private_repo(root, target):
         git(target, "update-ref", *line.split())
 
 
-def snapshot(root, target, head, include):
+def snapshot(root, target, head, include, staged):
     require(not git(root, "ls-files", "--unmerged", "-z"), "Resolve merge conflicts before review")
-    patch = git(root, "diff", "--binary", "--full-index", "--no-renames", "--no-color",
+    patch = git(root, "diff", *(["--cached"] if staged else []), "--binary", "--full-index", "--no-renames", "--no-color",
                 "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
                 "--ignore-submodules=none", head, "--")
     git(target, "read-tree", head)
@@ -84,10 +84,10 @@ def run(args):
             head, base = oid(root, "HEAD"), oid(root, args.base)
             tree = value(root, "rev-parse", head + "^{tree}")
             repo, reviewed = root, head
-            if args.worktree:
+            if args.worktree or args.staged:
                 repo = Path(temp) / "snapshot"
                 private_repo(root, repo)
-                current = snapshot(root, repo, head, args.include)
+                current = snapshot(root, repo, head, args.include, args.staged)
                 if current != tree:
                     reviewed = value(repo, "-c", "user.name=Local review", "-c",
                                      "user.email=review@example.invalid", "commit-tree", current,
@@ -96,7 +96,7 @@ def run(args):
                 tree = current
 
             state = session / "passes.json"
-            identity = [str(root), base, args.worktree, args.repo]
+            identity = [str(root), base, "staged" if args.staged else args.worktree, args.repo]
             # Keep sessions created without an explicit mode compatible.
             if args.mode:
                 identity.append(args.mode)
@@ -133,11 +133,13 @@ def run(args):
                     "Invalid or mismatched review result")
             require(oid(root, "HEAD") == head and oid(root, args.base) == base,
                     "Branch or base moved. Discarding stale review.")
-            if args.worktree:
-                require(snapshot(root, repo, head, args.include) == tree,
+            if args.worktree or args.staged:
+                require(snapshot(root, repo, head, args.include, args.staged) == tree,
                         "Working changes moved. Discarding stale review.")
             result["snapshot"] = dict(source_head=head, tree=tree, worktree=args.worktree,
                                       included=args.include, pass_number=len(trees))
+            if args.staged:
+                result["snapshot"]["staged"] = True
             if args.mode:
                 result["snapshot"]["mode"] = args.mode
             print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -149,7 +151,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", required=True, help="Local base ref or commit")
     parser.add_argument("--session", type=Path, required=True, help="Private directory shared by all passes")
-    parser.add_argument("--worktree", action="store_true", help="Include the final state of tracked edits")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--staged", action="store_true", help="Use the index, excluding unstaged edits")
+    scope.add_argument("--worktree", action="store_true", help="Include the final state of tracked edits")
     parser.add_argument("--include", action="append", default=[], help="One untracked file, relative to repo root")
     parser.add_argument("--repo", help="Owner/repo for local feedback")
     parser.add_argument("--mode", choices=("fast", "verified", "deep"),
