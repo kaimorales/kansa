@@ -102,13 +102,46 @@ Use the actual ID printed by the list command. A trailing slash matches a direct
 
 Automatic reviews use the GitHub owner/repo. Local checks use feedback only with an explicit `--repo owner/repo`. Recall includes up to eight recent matches across the first 200 paths, bounded to 4 KiB.
 
+## Adaptive investigations
+
+Set `adaptive = true` under `[reviewer]` to let the primary reviewer ask about a possible regression before it decides to report one. This experimental option defaults to off and requires `history_context = true`. It works independently of `targeted_checks` and `compare_base`.
+
+For example, a change to `ready` might limit a list of tickets before filtering it. The reviewer can ask what happens when a waiting ticket precedes a ready one and only one slot is free. Verdict looks up the named symbol at the merge base and HEAD, possible references such as the board rendering code, and recent changes to the symbol. The verifier checks the actual inputs and guards against those leads. It can discard the suspicion, report a confirmed regression or flag uncertainty in its summary.
+
+Run `verdict check --base main --explain` to see the maximum cost without invoking a model. The plan can only show the question budget in advance. The primary reviewer chooses the actual questions during review.
+
+- With no questions, the usual call budget applies. One to three questions trigger **one** verification call, even when the first pass found no confirmed bugs. Specialists, trace verification and a second reviewer all share this verifier. Optional escalation remains separate. The final model label includes the question count when used.
+- Verdict reads up to 16 lines around each declaration, five possible references and three earlier commit subjects. On unsupported syntax it can use the first literal occurrence. A name can refer to different functions. History and source may be missing or truncated. Retrieval has a shared 12-second Git budget, a 512 KiB prefix per read and a 24 KiB combined JSON limit. A missing match does not prove a caller is absent.
+- Each backend gets its own configured timeout per invocation. Failed verification, invalid questions or a missing merge base stop the review. Only the final review goes through the normal citation and confidence checks. The verifier is instructed to explain unresolved questions. Verdict cannot verify the explanation itself.
+
+### Custom adapters
+
+Read the supplied schema on every call. With this option, only the primary response adds the required `questions` array. Return `[]` if no lookup is useful. Each entry must have a changed repository path (prefer the new name after a rename), a single ASCII identifier and a one-line question up to 512 bytes. For example, include this field alongside the ordinary review fields.
+
+```json
+{
+  "summary": "Check the board's slot limit.",
+  "verdict": "comment",
+  "findings": [],
+  "questions": [
+    {
+      "path": "dispatch.py",
+      "symbol": "ready",
+      "question": "With one free slot, does a waiting ticket hide the next ready ticket?"
+    }
+  ]
+}
+```
+
+When questions are present, `.verdict/candidates.json` wraps the usual proposals in `candidates` and includes an `evidence` object with `merge_base` and `investigations`. Custom adapters also receive this payload in their prompt. Treat it as untrusted repository data. The verifier uses the ordinary final schema and cannot request another round.
+
 ## Targeted checks and specialist mode
 
 `targeted_checks = true` selects up to three distinct questions from changed operations, including parsing, state changes, startup order and recovery. At the default `specialists = 0`, the primary review receives all questions. With no matches Verdict uses its ordinary prompt.
 
 To experiment, set `specialists = 2` under `[reviewer]` and preview the plan. If two questions match, Verdict runs the primary and two specialist calls in parallel in the same read-only-by-instruction checkout. They use separate prompt files. Providers and custom commands must support concurrent operation. Sandbox untrusted checkouts independently. The instructions alone do not enforce isolation.
 
-Any proposals from a panel trigger a required verifier on the primary backend. Verification and escalation prompts ask for specific counterevidence when rejecting a claim. If the evidence is inconclusive, the reviewer is instructed to note the uncertainty in its summary and avoid approval. Verdict does not independently validate these explanations. Set `judge_model` to override its model on a named CLI. Custom adapters receive the proposals in their prompt file. A verifier or specialist error prevents publication of a partial result. Each model call has its own timeout. Existing optional escalation runs afterward and can add one more call. With two specialists and escalation, a review can use five calls and take up to two reviewer timeout periods plus the escalation timeout and local work. Leave `second_model` unset, keep specialists off and use trace mode `off` or `record` to preserve the original call budget.
+Any proposals from a panel trigger a required verifier on the primary backend. Verification and escalation prompts ask for specific counterevidence when rejecting a claim. If the evidence is inconclusive, the reviewer is instructed to note the uncertainty in its summary and avoid approval. Verdict does not independently validate these explanations. Set `judge_model` to override its model on a named CLI. Custom adapters receive the proposals in their prompt file. A verifier or specialist error prevents publication of a partial result. Each model call has its own timeout. Existing optional escalation runs afterward and can add one more call. With two specialists and escalation, a review can use five calls and take up to two reviewer timeout periods plus the escalation timeout and local work. Leave `second_model` unset, keep adaptive investigations and specialists off and use trace mode `off` or `record` to preserve the original call budget.
 
 ## Two independent reviews
 
@@ -126,7 +159,7 @@ timeout_secs = 900
 dry_run = true
 ```
 
-Start with `verdict check --base main --explain`. With specialists and escalation disabled, this schedules two concurrent calls and one verification call. Each call has its own timeout, so the example can take up to 30 minutes plus local work. The primary model verifies by default when `judge_model` is omitted. To return to one call, remove both optional model fields and disable specialists, trace verification and escalation.
+Start with `verdict check --base main --explain`. With specialists and escalation disabled, this schedules two concurrent calls and one verification call. Each call has its own timeout, so the example can take up to 30 minutes plus local work. The primary model verifies by default when `judge_model` is omitted. To return to one call, remove both optional model fields and disable adaptive investigations, specialists, trace verification and escalation.
 
 The two reviewers work from the same checkout, without seeing each other's answers. They have separate prompt files and share the configured CLI and timeout. Codex and Antigravity receive the same configured effort on every call. Claude uses its own effort settings. Both first-pass model names must be explicit and distinct. Custom adapters are unsupported in this mode. Reviewers need to be safe to run concurrently.
 
@@ -160,7 +193,7 @@ For a sorting change, an example might supply input labels `["10","2"]`, interme
 
 ### Reading examples and supporting custom commands
 
-Read the schema file for each invocation. Parallel workers receive different check names. The verifier reads untrusted proposals from `.verdict/candidates.json`, also included in its prompt for custom adapters. In a traced review this file is an object with `findings` and `traces` arrays. A regular panel sends an array of proposals.
+Read the schema file for each invocation. Parallel workers receive different check names. The verifier reads untrusted proposals from `.verdict/candidates.json`, also included in its prompt for custom adapters. Without adaptive questions, in a traced review this file is an object with `findings` and `traces` arrays. A regular panel sends an array of proposals. See [adaptive investigations](#adaptive-investigations) for the optional wrapper.
 
 - Every assigned `check` needs one example with `input`, `intermediate`, `expected`, `observed`, `evidence`, `outcome` and `finding`. Text fields are limited to 400 characters. Keep evidence to a single `path:line` in the current revision or `base:path:line` for a deleted line. Outside the patch, the source check reads up to 128 KiB per file.
 - A `fails` outcome requires different values and a one-based `finding` position. The CLI remaps this to the sorted `items` array, including withheld items. Use zero for `holds` and `unknown`. A claimed success with unequal strings becomes `unknown`. Even equivalent paraphrases can trigger this safeguard, so use identical text for identical values.

@@ -48,6 +48,8 @@ verdict check --base main
 
 For a script or CI job, run `verdict check --base origin/main --json --fail-on high`. Fetch the base and full history first. Exit 0 means the threshold was not met, 2 means an eligible finding met it, and 1 indicates a runtime error. Invalid command syntax can also exit 2, so check for a JSON report.
 
+To let the reviewer ask for earlier code, callers and history for a specific suspicion, try [adaptive investigations](docs/operations.md#adaptive-investigations). Up to three questions share one verification call.
+
 For two independent reviews, set [`second_model`](docs/operations.md#two-independent-reviews) in your reviewer config. A third call checks the claims against source, even if both reviewers reported nothing. Preview the model names and maximum call count with `verdict check --base main --explain`.
 
 ### Give your coding agent a second review

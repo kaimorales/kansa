@@ -95,6 +95,11 @@ syntax_index = true
 # Requires history_context and syntax_index. Adds context without a model call.
 compare_base = false
 
+# Experimental. Let the primary reviewer ask up to three questions about
+# changed symbols. One shared verifier runs if it asks. Requires history_context.
+# Preview the maximum calls with verdict check --base main --explain.
+adaptive = false
+
 # Add up to three questions selected from the actual changed operations.
 # At the default of zero specialists, these use the primary call.
 targeted_checks = true
