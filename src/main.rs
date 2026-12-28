@@ -169,24 +169,38 @@ fn main() -> Result<()> {
             Ok(())
         }
         Commands::Context { files } => {
-            let leads = context::inspect("git", std::path::Path::new("."), "HEAD", &files, None)?;
-            let store = if let Some(path) = cli.config.as_deref() {
-                Config::load(Some(path))?.0.data_dir()
-            } else {
-                config::default_data_dir()
-            };
-            let index = index::inspect("git", std::path::Path::new("."), &store, &files, None)?;
-            println!(
-                "Syntax index: {} parsed, {} reused, {} skipped",
-                index.parsed, index.reused, index.skipped
-            );
-            if !index.text.is_empty() {
-                println!("{}", index.text);
+            let (bin, store, enabled) =
+                if cli.config.is_some() || config::default_config_path().try_exists()? {
+                    let cfg = Config::load(cli.config.as_deref())?.0;
+                    let store = cfg.data_dir();
+                    (cfg.github.git_bin, store, cfg.reviewer.syntax_index)
+                } else {
+                    ("git".to_owned(), config::default_data_dir(), true)
+                };
+            let dir = std::path::Path::new(".");
+            let leads = context::inspect(&bin, dir, "HEAD", &files, None)?;
+            let mut shown = false;
+            if enabled {
+                match index::inspect(&bin, dir, &store, &files, None) {
+                    Ok(index) => {
+                        println!(
+                            "Syntax index: {} parsed, {} reused, {} skipped",
+                            index.parsed, index.reused, index.skipped
+                        );
+                        if !index.text.is_empty() {
+                            println!("{}", index.text);
+                            shown = true;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error=%e,"Syntax index unavailable. Using history and references.")
+                    }
+                }
             }
-            if leads.is_empty() && index.text.is_empty() {
-                println!("No related history or references found.");
-            } else {
+            if !leads.is_empty() {
                 println!("{leads}");
+            } else if !shown {
+                println!("No related history or references found.");
             }
             Ok(())
         }

@@ -144,7 +144,15 @@ pub struct Evidence {
 
 fn cache(dir: &Path) -> Result<Connection> {
     std::fs::create_dir_all(dir)?;
-    let db = Connection::open(dir.join("syntax.sqlite3"))?;
+    let path = dir.join("syntax.sqlite3");
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    options.create(true).append(true).open(&path)?;
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.busy_timeout(Duration::from_millis(350))?;
     db.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
@@ -159,15 +167,24 @@ fn load(
     files: &[File],
     db: &mut Option<Connection>,
     stats: &mut Evidence,
+    max_refs: usize,
 ) -> Result<Vec<Option<Facts>>> {
     let mut result = Vec::new();
     let mut refs = 0;
     let mut first = 0;
-    while first < files.len() && refs < MAX_REFS && git.start.elapsed() < MAX_TIME {
+    while first < files.len() && refs < max_refs && git.start.elapsed() < MAX_TIME {
         let mut end = first;
         let mut bytes = 0;
+        // Fetch missing blobs in batches but charge the reference budget
+        // strictly in file order. A cache hit must never displace a changed file.
         let mut misses = Vec::new();
-        while end < files.len() && end - first < 256 && bytes < 3 * 1024 * 1024 {
+        let mut batch = Vec::new();
+        let mut read_ahead = 0;
+        while end < files.len()
+            && end - first < 256
+            && bytes < 3 * 1024 * 1024
+            && refs + read_ahead < max_refs
+        {
             let f = &files[end];
             let cached = db.as_ref().and_then(|db| {
                 let raw: Vec<u8> = db
@@ -181,40 +198,42 @@ fn load(
                 serde_json::from_slice::<Facts>(&raw).ok()
             });
             if let Some(facts) = &cached {
-                stats.reused += 1;
-                refs += facts.references.len();
+                read_ahead += facts.references.len();
             } else {
                 misses.push(f);
                 bytes += f.size;
             }
-            result.push(cached);
+            batch.push(cached);
             end += 1;
-            if refs >= MAX_REFS {
+        }
+        let mut sources = Vec::new();
+        git.blobs(&misses, |_, body| sources.push(body.to_vec()))?;
+        let mut bodies = sources.into_iter();
+        let mut updates = Vec::new();
+        for (i, entry) in (first..end).zip(batch) {
+            if refs >= max_refs || git.start.elapsed() >= MAX_TIME {
                 break;
             }
-        }
-        let mut updates = Vec::new();
-        let mut cursor = first;
-        git.blobs(&misses, |f, body| {
-            while result[cursor].is_some() {
-                cursor += 1;
-            }
-            if refs < MAX_REFS && git.start.elapsed() < MAX_TIME {
-                if let Some(facts) = syntax::parse(&f.path, body) {
-                    refs += facts.references.len();
+            let f = &files[i];
+            let facts = if let Some(cached) = entry {
+                stats.reused += 1;
+                Some(cached)
+            } else {
+                let bytes = bodies.next().context("Missing source blob")?;
+                let parsed = syntax::parse(&f.path, &bytes);
+                if parsed.is_some() {
                     if db.is_some() {
-                        updates.push((f.key(), cursor));
+                        updates.push((f.key(), i));
                     }
-                    result[cursor] = Some(facts);
                     stats.parsed += 1;
                 } else {
                     stats.skipped += 1;
                 }
-            } else {
-                stats.skipped += 1;
-            }
-            cursor += 1;
-        })?;
+                parsed
+            };
+            refs += facts.as_ref().map_or(0, |f| f.references.len());
+            result.push(facts);
+        }
         if !updates.is_empty() {
             if let Some(conn) = db {
                 let write = || -> Result<()> {
@@ -233,6 +252,9 @@ fn load(
                     *db = None;
                 }
             }
+        }
+        if result.len() < end {
+            break;
         }
         first = end;
     }
@@ -292,7 +314,7 @@ pub fn inspect(
     if let Some((diff, base)) = patch {
         let removed: Vec<_> = paths
             .iter()
-            .filter(|s| diff.removed.contains_key(*s))
+            .filter(|s| syntax::language(s).is_some() && diff.removed.contains_key(*s))
             .take(64)
             .map(String::as_str)
             .collect();
@@ -315,7 +337,7 @@ pub fn inspect(
     let mut db = cache(store)
         .map_err(|e| tracing::warn!(error=%e,"Index cache unavailable"))
         .ok();
-    let facts = load(&git, &files, &mut db, &mut stats)?;
+    let facts = load(&git, &files, &mut db, &mut stats, MAX_REFS)?;
     let mut anchors = BTreeMap::new();
     let mut outgoing = BTreeSet::new();
     let mut definitions: HashMap<&str, Vec<(usize, u32)>> = HashMap::new();
@@ -370,10 +392,10 @@ pub fn inspect(
                     let Some(seed) = next.get(name) else { continue };
                     *seed
                 };
-                if r.caller.as_deref() == Some(name) || name.len() < 3 {
+                if r.caller.as_deref() == Some(name) || name.len() < 3 || (hop == 2 && !r.call) {
                     continue;
                 }
-                let n = counts.entry(name).or_insert(0);
+                let n = counts.entry((name, r.call, local)).or_insert(0);
                 if *n >= 40 {
                     continue;
                 }
@@ -384,7 +406,6 @@ pub fn inspect(
                     && r.call
                     && !ambiguous
                     && caller.len() > 3
-                    && next.is_empty()
                     && definitions.get(caller).is_some_and(|v| v.len() == 1)
                     && !anchors.contains_key(caller)
                     && following.len() < 64
@@ -405,14 +426,18 @@ pub fn inspect(
                     seed,
                     i,
                     r.line,
-                    format!(
-                        "{caller} → {name}{}",
-                        if hop == 2 {
-                            format!(" → {seed}")
-                        } else {
-                            String::new()
-                        }
-                    ),
+                    if !r.call {
+                        format!("{caller} references {name}")
+                    } else {
+                        format!(
+                            "{caller} → {name}{}",
+                            if hop == 2 {
+                                format!(" → {seed}")
+                            } else {
+                                String::new()
+                            }
+                        )
+                    },
                 ));
             }
         }
@@ -467,4 +492,99 @@ pub fn inspect(
             stats.parsed+stats.reused,stats.skipped,text.join("\n").chars().take(3400).collect::<String>());
     }
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    fn git(root: &Path, args: &[&str]) -> String {
+        let o = Command::new("git")
+            .current_dir(root)
+            .args([
+                "-c",
+                "user.name=Sample",
+                "-c",
+                "user.email=sample@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.autocrlf=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap()
+    }
+    #[test]
+    fn cached_tail_cannot_consume_budget_before_modified_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-b", "main"]);
+        fs::write(dir.join("a.py"), "def charge(): return amount()\n").unwrap();
+        fs::write(
+            dir.join("z.py"),
+            "def older(): return many(first(), second())\n",
+        )
+        .unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "Initial"]);
+        let g = Git {
+            bin: "git",
+            dir,
+            start: Instant::now(),
+        };
+        let files = g.files("HEAD", &[]).unwrap();
+        let mut db = Some(cache(dir).unwrap());
+        load(&g, &files[1..], &mut db, &mut Evidence::default(), 100).unwrap();
+        let mut stats = Evidence::default();
+        let facts = load(&g, &files, &mut db, &mut stats, 1).unwrap();
+        assert_eq!(stats.parsed, 1);
+        assert_eq!(stats.skipped, 1);
+        assert_eq!(facts[0].as_ref().unwrap().definitions[0].name, "charge");
+    }
+
+    #[test]
+    fn a_body_only_edit_finds_callers_even_after_many_non_calls_and_deletion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-b", "main"]);
+        fs::write(dir.join("a.py"), "def calculate():\n    return 1\n").unwrap();
+        fs::write(dir.join("b.py"), "saved = calculate\n".repeat(55)).unwrap();
+        fs::write(dir.join("z.py"), "def caller(): return calculate()\n").unwrap();
+        for i in 0..65 {
+            fs::write(dir.join(format!("0{i}.md")), "example\n").unwrap();
+        }
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "Initial"]);
+        git(dir, &["checkout", "-b", "candidate"]);
+        let evidence = || {
+            let raw = git(dir, &["diff", "-U0", "main...HEAD"]);
+            let diff = DiffMap::parse(&raw);
+            inspect(
+                "git",
+                dir,
+                cache.path(),
+                diff.changed_files(),
+                Some((&diff, "main")),
+            )
+            .unwrap()
+            .text
+        };
+        fs::write(dir.join("a.py"), "def calculate():\n    return 2\n").unwrap();
+        git(dir, &["commit", "-am", "Body only"]);
+        let text = evidence();
+        assert!(text.contains("head a.py:1 calculate"), "{text}");
+        assert!(text.contains("caller → calculate"), "{text}");
+        assert!(text.contains("references calculate"), "{text}");
+        git(dir, &["rm", "a.py", "*.md"]);
+        git(dir, &["commit", "-m", "Retire"]);
+        let text = evidence();
+        assert!(text.contains("base a.py:1 calculate"), "{text}");
+        assert!(text.contains("caller → calculate"), "{text}");
+    }
 }

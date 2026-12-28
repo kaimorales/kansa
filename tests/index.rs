@@ -132,6 +132,7 @@ specialist-*.md)
 judge.md)
  grep -q 'Verification pass' "$1"
  grep -q 'Dropped fraction' .verdict/candidates.json
+ grep -q "Dropped fraction" "$1"
  test ! -e "$FIX/fail-judge"
  ;;
 *) exit 69;;
