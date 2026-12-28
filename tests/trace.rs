@@ -7,33 +7,35 @@ use std::{
     process::{Command, Output},
 };
 
+fn git(repo: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=Sample",
+            "-c",
+            "user.email=sample@example.org",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn fixture(mode: Option<&str>) -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     let store = tmp.path();
     let repo = store.join("repo");
     fs::create_dir(&repo).unwrap();
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .current_dir(&repo)
-            .args([
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "user.name=Sample",
-                "-c",
-                "user.email=sample@example.org",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
+    let git = |args: &[&str]| git(&repo, args);
     git(&["init", "-b", "main"]);
     let rates = repo.join("rates.py");
     fs::write(&rates, "def rate(total):\n    return float(total)\n").unwrap();
@@ -567,4 +569,243 @@ fn second_reviews_keep_trace_indices_and_share_the_verifier() {
     let evidence: Value = serde_json::from_slice(&fs::read(dir.join("evidence")).unwrap()).unwrap();
     assert_eq!(evidence["traces"][0]["finding"], 1);
     assert_eq!(evidence["traces"][1]["finding"], 2);
+}
+
+fn enable_adaptive(dir: &Path) {
+    let cfg = dir.join("config.toml");
+    let contents = fs::read_to_string(&cfg).unwrap();
+    fs::write(cfg, format!("{contents}\nadaptive=true\n")).unwrap();
+}
+
+fn ask() -> Value {
+    json!({"path":"rates.py","symbol":"rate","question":"Does converting 4.75 lose a fraction used in an invoice?"})
+}
+
+fn initial(questions: Value) -> Value {
+    json!({"summary":"Check the caller","verdict":"comment","findings":[],"questions":questions})
+}
+
+#[test]
+fn adaptive_empty_request_consumes_one_call_and_still_accepts_a_direct_finding() {
+    let tmp = fixture(None);
+    let dir = tmp.path();
+    enable_adaptive(dir);
+    let plan = success(check(dir, &["--explain"]));
+    assert_eq!(plan["plan"]["adaptive_questions"], 3);
+    assert_eq!(plan["plan"]["max_calls"], 2);
+    assert!(!dir.join("calls").exists());
+    let mut reply = initial(json!([]));
+    reply["findings"] = json!([{"path":"rates.py","line":2,"severity":"high","confidence":0.99,"title":"Lost precision","body":"A rate of 2.5 returns 2."}]);
+    fs::write(dir.join("prompt.md.json"), reply.to_string()).unwrap();
+    let result = success(check(dir, &[]));
+    assert_eq!(result["items"].as_array().unwrap().len(), 1);
+    assert_calls(dir, &["prompt.md"]);
+    assert_eq!(
+        schema(dir, "prompt.md")["properties"]["questions"]["maxItems"],
+        3
+    );
+}
+
+#[test]
+fn adaptive_question_can_find_a_regression_after_an_empty_first_pass() {
+    let tmp = fixture(None);
+    let dir = tmp.path();
+    enable_adaptive(dir);
+    let repo = dir.join("repo");
+    fs::write(
+        repo.join("invoice.py"),
+        "def charge(amount): return rate(amount)\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "invoice.py"]);
+    git(&repo, &["commit", "-m", "Use the new rate"]);
+    fs::write(repo.join("rates.py"), "uncommitted data").unwrap();
+    fs::write(
+        dir.join("prompt.md.json"),
+        initial(json!([ask()])).to_string(),
+    )
+    .unwrap();
+    let judge = json!({"summary":"Invoices truncate fractions","verdict":"comment","findings":[{"path":"rates.py","line":2,"title":"Lost precision","severity":"high","confidence":0.98,"body":"charge(4.75) now bills 4."}]});
+    fs::write(dir.join("judge.md.json"), judge.to_string()).unwrap();
+    let result = success(check(dir, &[]));
+    assert_eq!(result["summary"], judge["summary"]);
+    assert!(result["items"][0]["withheld"].is_null());
+    assert_eq!(result["items"][0]["finding"]["title"], "Lost precision");
+    assert_calls(dir, &["prompt.md", "judge.md"]);
+    assert!(schema(dir, "judge.md")["properties"]
+        .get("questions")
+        .is_none());
+    let prompt = fs::read_to_string(dir.join("judge.md")).unwrap();
+    let packet: Value = serde_json::from_str(prompt.lines().last().unwrap()).unwrap();
+    let evidence = &packet["evidence"]["investigations"][0];
+    assert!(evidence["before"]
+        .as_str()
+        .unwrap()
+        .contains("return float(total)"));
+    assert!(evidence["after"]
+        .as_str()
+        .unwrap()
+        .contains("return int(total)"));
+    assert!(evidence["possible_references"][0]
+        .as_str()
+        .unwrap()
+        .contains("invoice.py:1"));
+    assert!(evidence["earlier_changes"][0]
+        .as_str()
+        .unwrap()
+        .contains("Preserve fractional rates"));
+    assert!(!prompt.contains("uncommitted data"));
+    assert!(!result.to_string().contains("Does converting"));
+}
+
+#[test]
+fn invalid_or_recursive_requests_cannot_publish_partial_answers() {
+    let tmp = fixture(None);
+    let dir = tmp.path();
+    enable_adaptive(dir);
+    let mut bad_path = ask();
+    bad_path["path"] = json!("other.py");
+    let mut bad_symbol = ask();
+    bad_symbol["symbol"] = json!("rate(2)");
+    for question in [
+        Value::Null,
+        json!([bad_path]),
+        json!([bad_symbol]),
+        json!([ask(), ask(), ask(), ask()]),
+        json!([["rates.py", "rate", "why"]]),
+    ] {
+        fs::write(dir.join("prompt.md.json"), initial(question).to_string()).unwrap();
+        let out = check(dir, &[]);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(!dir.join("judge.md").exists());
+    }
+    let mut reply = initial(json!([ask()]));
+    reply["findings"] = json!([{"path":"rates.py","line":2,"severity":"high","confidence":0.99,"title":"Lost precision","body":"A rate of 2.5 returns 2."}]);
+    fs::write(dir.join("prompt.md.json"), reply.to_string()).unwrap();
+    let failed = check(dir, &[]);
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    fs::write(dir.join("judge.md.json"), reply.to_string()).unwrap();
+    let recursive = check(dir, &[]);
+    assert!(!recursive.status.success() && recursive.stdout.is_empty());
+}
+
+#[test]
+fn adaptive_reuses_trace_and_peer_verification() {
+    let tmp = paired("adaptive=true\ntrace_mode='verify'");
+    let dir = tmp.path();
+    let mut first = clean();
+    first["questions"] = json!([ask()]);
+    fs::write(dir.join("first.json"), first.to_string()).unwrap();
+    for response in ["second.json", "judge.json"] {
+        fs::write(dir.join(response), clean().to_string()).unwrap();
+    }
+    assert_eq!(success(check(dir, &["--explain"]))["plan"]["max_calls"], 3);
+    let result = success(check(dir, &[]));
+    assert_eq!(result["traces"], clean()["traces"]);
+    let packet: Value = serde_json::from_slice(&fs::read(dir.join("evidence")).unwrap()).unwrap();
+    assert_eq!(packet["evidence"]["investigations"][0]["request"], ask());
+    assert_eq!(packet["candidates"]["traces"].as_array().unwrap().len(), 2);
+    for file in ["second.in", "judge.in"] {
+        assert!(!fs::read_to_string(dir.join(file))
+            .unwrap()
+            .contains("Return questions: []"));
+    }
+}
+
+#[test]
+fn adaptive_handles_a_pure_rename_and_preserves_same_file_callers() {
+    let tmp = fixture(None);
+    let dir = tmp.path();
+    let repo = dir.join("repo");
+    enable_adaptive(dir);
+    let git = |args: &[&str]| git(&repo, args);
+    git(&["switch", "main"]);
+    fs::write(
+        repo.join("rates.py"),
+        format!(
+            "def rate(total):\n    return float(total)\n{}def caller(): return rate(7)\n",
+            "\n".repeat(20)
+        ),
+    )
+    .unwrap();
+    git(&["commit", "-am", "Track the invoice caller"]);
+    git(&["switch", "-c", "rename"]);
+    git(&["mv", "rates.py", "new rates.py"]);
+    git(&["commit", "-m", "Move the functions"]);
+    let mut query = ask();
+    query["path"] = json!("new rates.py");
+    fs::write(
+        dir.join("prompt.md.json"),
+        initial(json!([query])).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("judge.md.json"),
+        json!({"summary":"The conversion already existed.","verdict":"approve","findings":[]})
+            .to_string(),
+    )
+    .unwrap();
+    let result = success(check(dir, &[]));
+    assert_eq!(result["verdict"], "approve");
+    let prompt = fs::read_to_string(dir.join("judge.md")).unwrap();
+    let packet: Value = serde_json::from_str(prompt.lines().last().unwrap()).unwrap();
+    let row = &packet["evidence"]["investigations"][0];
+    assert_eq!(row["previous_path"], "rates.py");
+    assert_eq!(row["before"], row["after"]);
+    assert!(row["before"].as_str().unwrap().contains("float(total)"));
+    assert_eq!(
+        row["possible_references"],
+        json!(["HEAD:new rates.py:23:def caller(): return rate(7)"])
+    );
+}
+
+#[test]
+fn adaptive_plain_text_reports_the_verifiers_uncertainty() {
+    let tmp = fixture(None);
+    let dir = tmp.path();
+    enable_adaptive(dir);
+    fs::write(
+        dir.join("prompt.md.json"),
+        initial(json!([ask()])).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("judge.md.json"),
+        json!({"summary":"Rounding policy remains unresolved.","verdict":"comment","findings":[]})
+            .to_string(),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_verdict"))
+        .current_dir(dir.join("repo"))
+        .env("FIX", dir)
+        .arg("--config")
+        .arg(dir.join("config.toml"))
+        .arg("check")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("comment · Rounding policy remains unresolved."));
+}
+
+#[test]
+fn questions_require_explicit_opt_in_and_history() {
+    let tmp = fixture(None);
+    let dir = tmp.path();
+    fs::write(
+        dir.join("prompt.md.json"),
+        initial(json!([ask()])).to_string(),
+    )
+    .unwrap();
+    let out = check(dir, &[]);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    enable_adaptive(dir);
+    let cfg = dir.join("config.toml");
+    let contents = fs::read_to_string(&cfg).unwrap();
+    fs::write(&cfg, format!("{contents}\nhistory_context=false\n")).unwrap();
+    let out = check(dir, &["--explain"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("require history_context"));
+    assert_calls(dir, &["prompt.md"]);
 }
