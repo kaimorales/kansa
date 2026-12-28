@@ -48,6 +48,22 @@ verdict check --base main
 
 For a script or CI job, run `verdict check --base origin/main --json --fail-on high`. Fetch the base and full history first. Exit 0 means the threshold was not met, 2 means an eligible finding met it, and 1 indicates a runtime error. Invalid command syntax can also exit 2, so check for a JSON report.
 
+### Give your coding agent a second review
+
+The [Verdict Review skill](skills/verdict-review/SKILL.md) lets an agent review the final state of tracked edits before you commit. It calls the configured reviewer in a private checkout and leaves your index alone. To install it in Codex, run this from the Verdict source checkout after setting up the CLI.
+
+```sh
+skills_dir="${CODEX_HOME:-$HOME/.codex}/skills"
+mkdir -p "$skills_dir"
+ln -s "$PWD/skills/verdict-review" "$skills_dir/verdict-review"
+```
+
+Start a new session in the project you want to review. Try this prompt.
+
+> Use $verdict-review against main, including my working changes. Verify each finding against its callers and report the regressions. Leave my files alone.
+
+For a fix loop, explicitly authorize fixes and ask for a regression test. The helper accepts at most three attempts per session, rejects repeated trees and discards results if the reviewed snapshot changes. New untracked files require an explicit `--include` per file. Use Python 3.9+ and Git 2.31+ with the skill. Your configured model provider may receive repository content.
+
 ### Turn on automatic reviews
 
 Install and authenticate [GitHub CLI](https://cli.github.com/). Preview an open PR you trust first.
