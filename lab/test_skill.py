@@ -37,6 +37,8 @@ class ReviewTests(unittest.TestCase):
 import json, os, pathlib, sys
 sys.stdin.read()
 root = pathlib.Path(os.environ["FIXTURE"])
+with (root / 'calls').open("a") as f:
+    f.write("call" + chr(10))
 files = {f.name: f.read_text() for f in pathlib.Path.cwd().iterdir() if f.is_file()}
 (root / 'seen').write_text(json.dumps(files))
 if os.environ.get("MUTATE"):
@@ -92,6 +94,18 @@ print(json.dumps(dict(summary="Checked",verdict="approve",findings=[])))
         self.review(error="Already reviewed")
         self.review("--worktree", error="mode or base changed")
         self.review(base="HEAD", error="mode or base changed")
+
+    def test_review_budget_is_applied_and_pinned(self):
+        report = self.review("--worktree", "--mode", "verified")
+        self.assertEqual(report["mode"], "verified")
+        calls = self.root / "calls"
+        self.assertEqual(len(calls.read_text().splitlines()), 2)
+        self.file.write_text("another edit")
+        self.review("--worktree", "--mode", "fast", error="mode or base changed")
+        self.review("--worktree", error="mode or base changed")
+        self.assertEqual(len(calls.read_text().splitlines()), 2)
+        self.review("--worktree", "--mode", "verified")
+        self.assertEqual(len(calls.read_text().splitlines()), 4)
 
     def test_oscillation_and_budget(self):
         for i, name in enumerate(("one", "two", "three"), start=1):

@@ -97,6 +97,9 @@ def run(args):
 
             state = session / "passes.json"
             identity = [str(root), base, args.worktree, args.repo]
+            # Keep sessions created without an explicit mode compatible.
+            if args.mode:
+                identity.append(args.mode)
             history = json.loads(state.read_text()) if state.exists() else {"input": identity, "trees": []}
             require(history["input"] == identity, "Repository, mode or base changed. Stop and reassess.")
             trees = history["trees"]
@@ -112,6 +115,8 @@ def run(args):
             if args.config:
                 cmd += ["--config", str(args.config.resolve())]
             cmd += ["check", "--base", base, "--json"]
+            if args.mode:
+                cmd += ["--mode", args.mode]
             if args.repo:
                 cmd += ["--repo", args.repo]
             # Count a failed attempt too. A retry must never loop on an unchanged tree.
@@ -133,6 +138,8 @@ def run(args):
                         "Working changes moved. Discarding stale review.")
             result["snapshot"] = dict(source_head=head, tree=tree, worktree=args.worktree,
                                       included=args.include, pass_number=len(trees))
+            if args.mode:
+                result["snapshot"]["mode"] = args.mode
             print(json.dumps(result, indent=2, ensure_ascii=False))
     finally:
         lock.rmdir()
@@ -145,6 +152,8 @@ if __name__ == "__main__":
     parser.add_argument("--worktree", action="store_true", help="Include the final state of tracked edits")
     parser.add_argument("--include", action="append", default=[], help="One untracked file, relative to repo root")
     parser.add_argument("--repo", help="Owner/repo for local feedback")
+    parser.add_argument("--mode", choices=("fast", "verified", "deep"),
+                        help="Override the configured budget for every pass in this session")
     parser.add_argument("--config", type=Path)
     parser.add_argument("--verdict", default="verdict", help="Verdict on PATH or absolute executable path")
     try:

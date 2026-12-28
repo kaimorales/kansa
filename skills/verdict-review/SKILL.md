@@ -22,6 +22,8 @@ session="$(mktemp -d)"
 python3 /path/to/verdict-review/scripts/review.py --session "$session" --base main --worktree
 ```
 
+Leave the review mode unset to preserve the user's configuration. When the user selects a fixed budget, pass `--mode fast` (one call), `--mode verified` (one review plus verification) or `--mode deep` (two independent reviews plus verification). Use the same option throughout the session. The three-attempt limit counts review passes, each of which can involve multiple calls.
+
 Use `--verdict /absolute/path/to/verdict` or `--config /absolute/path/to/config.toml` when needed. Pass `--repo owner/name` to apply local repository feedback. The helper uses `verdict check` and private snapshot objects. It never posts, pushes, resolves threads or commits to the user's branch.
 
 ## Verify findings and stop deliberately
