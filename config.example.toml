@@ -40,7 +40,7 @@ max_reviews_per_poll = 3
 # so verdict only reviews NEW PRs and NEW pushes going forward.
 seed_existing_on_first_run = true
 
-# Skip massive generated diffs above this byte threshold (0 = unlimited).
+# Skip massive generated diffs above this byte threshold (0 disables this skip, 64 MiB process cap).
 max_diff_bytes = 250000
 
 # Binary paths (override if not on PATH).
@@ -74,7 +74,7 @@ min_confidence = 0.75
 # Cap inline comments per review to avoid wall-of-text spam.
 max_comments = 10
 
-# Maximum failed attempts per (repo, pr, head_sha) before skipping.
+# Maximum failed model attempts per (repo, pr, head_sha). Transport errors do not count.
 max_failures_per_sha = 2
 
 # Post a brief summary when the model reports no findings at all.

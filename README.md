@@ -69,7 +69,7 @@ Use `verdict init --owner your-org --backend claude` for every eligible reposito
 2. **Context.** Look for earlier changes to the same files, lines introduced by past commits that this patch removes, related paths and references in the current source. Include optional [repository conventions](.verdict.md) from the base revision. These are leads for the reviewer to check.
 3. **Review.** Ask for a concrete failure, affected caller and fix. Optionally route severe findings or selected paths to a second model. A failed second pass withholds the review by default.
 4. **Verification.** Compare source quotes with Git objects. Move a misplaced quote only when it has a unique match. Route verified findings outside the diff to the summary. Filter low-confidence, duplicate and repeated findings before applying the comment limit.
-5. **Publication.** Recheck both revisions and PR state. Submit eligible findings against the reviewed head and keep local state in SQLite. A clean review normally stays silent.
+5. **Publication.** Recheck both revisions and PR state. Save a delivery record in SQLite before submitting against the reviewed head. If the connection drops, [reconcile the receipt](docs/operations.md#recover-a-pending-review) before sending anything else for that commit. A clean review normally stays silent.
 
 ## Commands
 
@@ -83,7 +83,8 @@ Use `verdict init --owner your-org --backend claude` for every eligible reposito
 | `verdict review owner/repo#42 --dry-run` | Preview an open GitHub PR |
 | `verdict seed` | Mark current eligible heads as seen |
 | `verdict once` / `verdict daemon` | Run one poll or stay running |
-| `verdict status` | Inspect counts, recent decisions and failures |
+| `verdict status [--pending]` | Inspect counts, recent decisions and unresolved deliveries |
+| `verdict resolve owner/repo#42 --sha FULL_SHA` | Check GitHub for a pending review without sending another |
 
 All commands accept `--config PATH`. See the [operator guide](docs/operations.md) for custom commands, troubleshooting and unattended use.
 
@@ -94,3 +95,7 @@ All commands accept `--config PATH`. See the [operator guide](docs/operations.md
 - The [review lab](lab/README.md) includes four reproducible regressions and two clean controls, an optional local MLX example and a [recorded run](lab/gemma-12b.json). Use it to test a backend before trusting it with real PRs.
 
 [MIT license](LICENSE)
+
+## Test the worker
+
+Run `cargo test --locked` for unit and CLI tests. The [offline stress suite](lab/SOAK.md) kills a worker mid-submission, delays receipts, simulates rate limits and runs repeated polls against disposable repositories. The [review lab](lab/README.md) measures whether a configured model finds planted regressions and stays quiet on clean changes. These suites test different failure modes.
