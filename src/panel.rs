@@ -63,6 +63,7 @@ pub fn run(
         }
         primary.findings.extend(other.findings);
     }
+    primary.reconcile_examples();
     let label = if count > 0 {
         format!(" + {count} specialist(s)")
     } else {

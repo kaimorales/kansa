@@ -359,3 +359,38 @@ fn trace_settings_require_targeted_checks_and_do_not_change_legacy_schema() {
     fs::write(store.join("prompt.md.json"), response.to_string()).unwrap();
     assert!(!check(store, &[]).status.success());
 }
+
+#[test]
+fn a_specialist_can_leave_a_record_only_review_unresolved() {
+    let temp = fixture(Some("record"));
+    let dir = temp.path();
+    let path = dir.join("config.toml");
+    let cfg = fs::read_to_string(&path).unwrap();
+    fs::write(path, format!("{cfg}\nspecialists=1\n")).unwrap();
+    let mut primary = clean();
+    primary.as_object_mut().unwrap().remove("traces");
+    fs::write(dir.join("prompt.md.json"), primary.to_string()).unwrap();
+    let mut specialist = clean();
+    specialist["traces"][0]["outcome"] = json!("unknown");
+    fs::write(dir.join("specialist-0.md.json"), specialist.to_string()).unwrap();
+    let output = success(check(dir, &[]));
+    assert_eq!(output["verdict"], "comment");
+    assert_eq!(output["traces"][0]["outcome"], "unknown");
+    assert!(!dir.join("judge.md").exists());
+}
+
+#[test]
+fn significant_newlines_are_part_of_the_result() {
+    let tmp = fixture(Some("record"));
+    let store = tmp.path();
+    let mut reply = clean();
+    reply["traces"][0]["expected"] = json!("row\n");
+    reply["traces"][0]["observed"] = json!("row");
+    reply["traces"][0]["outcome"] = json!("fails");
+    reply["traces"][0]["finding"] = json!(1);
+    reply["findings"] = json!([{"title":"No terminator","body":"Record lacks its final newline.","severity":"medium","line":2,"path":"rates.py","confidence":0.9}]);
+    fs::write(store.join("prompt.md.json"), reply.to_string()).unwrap();
+    let output = success(check(store, &[]));
+    assert_eq!(output["traces"][0]["expected"], "row\n");
+    assert_eq!(output["traces"][0]["outcome"], "fails");
+}

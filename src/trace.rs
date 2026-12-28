@@ -77,6 +77,16 @@ pub struct Session<'a> {
     pub diff: &'a DiffMap,
 }
 
+impl ReviewOutput {
+    /// Reapply after merging specialists, whose examples can change an
+    /// otherwise empty primary decision without triggering a judge.
+    pub fn reconcile_examples(&mut self) {
+        if self.verdict == "approve" && self.traces.iter().any(|t| t.outcome != Outcome::Holds) {
+            self.verdict = "comment".into();
+        }
+    }
+}
+
 impl Session<'_> {
     pub fn review(
         &self,
@@ -108,9 +118,7 @@ impl Session<'_> {
                 example.outcome = Outcome::Unknown;
             }
         }
-        if out.verdict == "approve" && out.traces.iter().any(|t| t.outcome != Outcome::Holds) {
-            out.verdict = "comment".into();
-        }
+        out.reconcile_examples();
         Ok(out)
     }
 
@@ -180,8 +188,7 @@ fn validate(out: &ReviewOutput, names: &[&str], cited: impl Fn(&str) -> bool) ->
         );
         if t.outcome == Outcome::Fails {
             ensure!(
-                (1..=out.findings.len()).contains(&t.finding)
-                    && t.observed.trim() != t.expected.trim(),
+                (1..=out.findings.len()).contains(&t.finding) && t.observed != t.expected,
                 "Missing or inconsistent finding for {name}"
             );
         } else {
