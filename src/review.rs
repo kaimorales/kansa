@@ -631,7 +631,6 @@ impl ReviewEngine {
         };
         let (mut output, panel_label) =
             crate::panel::run(&primary_spec, &session, &prompt, &plan, cfg)
-                .context("primary reviewer failed")
                 .context(ModelFailure)?;
 
         let mut model_label =

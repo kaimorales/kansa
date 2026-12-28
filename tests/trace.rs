@@ -1033,6 +1033,15 @@ fn verified_mode_rechecks_clean_reviews_once_and_fails_without_a_judge() {
             "verification"
         }));
         assert!(errors.next().is_none());
+        assert!(
+            log.contains(if failed == "first" {
+                "Primary review failed"
+            } else {
+                "Verifying review evidence"
+            }),
+            "{log}"
+        );
+        assert!(!log.contains("primary reviewer failed"), "{log}");
         assert!(!log.contains("private summary"));
         assert!(dir.join("first.called").exists());
         assert!(!dir.join("second.called").exists());
@@ -1119,6 +1128,20 @@ fn deep_mode_checks_clean_results_and_never_publishes_a_partial_pass() {
         } else {
             assert!(!out.status.success() && out.stdout.is_empty());
             assert_eq!(dir.join("judge.called").exists(), failed == Some("judge"));
+            let log = String::from_utf8_lossy(&out.stderr);
+            assert!(!log.contains("primary reviewer failed"), "{log}");
+            // The two same-model calls acquire fixture slots in either order.
+            let stage = log.lines().find(|l| l.contains("parsed=false")).unwrap();
+            let cause = if failed == Some("judge") {
+                assert!(stage.contains("verification"));
+                "Verifying review evidence"
+            } else if stage.contains("peer") {
+                "Independent second review failed"
+            } else {
+                assert!(stage.contains("primary"));
+                "Primary review failed"
+            };
+            assert!(log.contains(cause), "{log}");
         }
     }
 }

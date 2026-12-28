@@ -199,6 +199,16 @@ echo '{"summary":"verified clean","verdict":"approve","findings":[]}'
         let failed = run(&["check", "--json"]);
         assert!(!failed.status.success());
         assert!(failed.stdout.is_empty());
+        let log = String::from_utf8_lossy(&failed.stderr);
+        assert!(!log.contains("primary reviewer failed"), "{log}");
+        assert!(
+            log.contains(if fault == "fail-specialist" {
+                "Specialist review failed (boundaries)"
+            } else {
+                "Verifying review evidence"
+            }),
+            "{log}"
+        );
         fs::remove_file(store.join(fault)).unwrap();
     }
     assert!(!root.join(".verdict").exists());

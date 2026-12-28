@@ -54,7 +54,9 @@ pub fn run(
             let question=format!("{prompt}\n\nSpecialist investigation: {}. Only review this question. {} Return no findings when the trigger is unreachable or the behavior already existed.",task.name,task.brief);
             let file = format!("specialist-{i}.md");
             workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
-                session.review(spec, &question, &file, std::slice::from_ref(task))
+                session
+                    .review(spec, &question, &file, std::slice::from_ref(task))
+                    .with_context(|| format!("Specialist review failed ({})", task.name))
             })?);
         }
         let primary = session.primary(spec, &format!("{prompt}{}", focus(remaining)), remaining);
