@@ -438,10 +438,17 @@ if [ -f .verdict/candidates.json ]; then
 elif [ "$model" = repeat ]; then
     # The CLI receives identical model IDs. Allocate separate fixture replies
     # without assuming which of the two subprocesses reached the script first.
-    if mkdir "$FIX/slot" 2>/dev/null; then model=first; else model=second; fi
+    # Use exclusive file creation for the race, independent of mkdir's
+    # implementation. Fail on a third caller instead of reusing a slot.
+    if (set -C; : > "$FIX/slot") 2>/dev/null; then
+        model=first
+    else
+        test -f "$FIX/slot"
+        model=second
+    fi
 fi
 # An extra call must fail even if it produces an identical answer.
-mkdir "$FIX/$model.called"
+(set -C; : > "$FIX/$model.called")
 cat > "$FIX/$model.in"
 test ! -e "$FIX/$model.fail"
 cat "$FIX/$model.json"
