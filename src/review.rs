@@ -785,9 +785,10 @@ fn build_review_prompt(
 
     if let Some(prev) = first_pass {
         if let Ok(prev_json) = serde_json::to_string_pretty(prev) {
-            prompt.push_str(
-                "\n\nA first-pass automated review produced the findings below. Independently verify each one against the actual codebase: drop false positives, keep confirmed bugs, and add any real critical/high issues it missed:\n",
-            );
+            let check = crate::panel::COUNTEREVIDENCE;
+            prompt.push_str(&format!(
+                "\n\nA first-pass automated review produced the findings below. Independently verify each one against the actual codebase. {check} Keep confirmed bugs and add any real critical/high issues it missed:\n",
+            ));
             prompt.push_str(&prev_json);
         }
     }

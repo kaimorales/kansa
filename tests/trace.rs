@@ -474,6 +474,9 @@ fn two_full_reviews_always_trigger_one_evidence_check() {
     assert_eq!(plan["judge"], "independent");
     assert!(!dir.join("first.in").exists());
     let out = success(check(dir, &[]));
+    let question = fs::read_to_string(dir.join("judge.in")).unwrap();
+    assert!(question.contains("For each rejected claim"));
+    assert!(question.contains("unresolved"));
     assert_eq!(out["summary"], "judge private summary");
     assert_eq!(
         out["model"],
