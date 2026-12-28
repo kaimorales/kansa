@@ -3,8 +3,7 @@ use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -101,6 +100,9 @@ struct PullRepo {
 
 #[derive(Deserialize)]
 struct ReviewRow {
+    id: Option<u64>,
+    commit_id: Option<String>,
+    state: Option<String>,
     body: Option<String>,
     user: Option<PrAuthor>,
 }
@@ -259,7 +261,7 @@ impl GithubClient {
                     continue;
                 }
                 candidates.push(OpenPrCandidate {
-                    repo,
+                    repo: repo.to_ascii_lowercase(),
                     number: pull.number,
                     updated_at: pull.updated_at,
                 });
@@ -313,20 +315,59 @@ impl GithubClient {
         self.run_gh(&["pr", "diff", &num, "-R", repo])
     }
 
-    pub fn has_remote_marker(&self, repo: &str, pr_number: u64, marker: &str) -> Result<bool> {
+    pub fn remote_review(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        sha: &str,
+        token: Option<&str>,
+    ) -> Result<Option<u64>> {
         let endpoint = format!("repos/{repo}/pulls/{pr_number}/reviews?per_page=100");
         let out = self.run_gh(&["api", "--paginate", "--slurp", &endpoint])?;
-        let authors = marker_authors(&out, marker)?;
-        if authors.is_empty() {
-            return Ok(false);
+        let pages: Vec<Vec<ReviewRow>> =
+            serde_json::from_str(&out).context("reading previous reviews")?;
+        ensure!(!pages.is_empty(), "missing previous review pages");
+        let marker = format!("<!-- verdict-review sha={sha} -->");
+        let mut login = None;
+        for row in pages.into_iter().flatten() {
+            let (Some(body), Some(user)) = (row.body, row.user) else {
+                continue;
+            };
+            let mut lines = body.trim_end().lines().rev();
+            if lines.next() != Some(&marker)
+                || token.is_some_and(|t| {
+                    lines.next() != Some(&format!("<!-- verdict-delivery {t} -->"))
+                })
+            {
+                continue;
+            }
+            if login.is_none() {
+                let me = self.run_gh(&["api", "user", "--jq", ".login"])?;
+                let me = me.trim();
+                ensure!(
+                    !me.is_empty() && me != "null" && !me.contains(char::is_whitespace),
+                    "Invalid authenticated GitHub login"
+                );
+                login = Some(me.to_owned());
+            }
+            if !user
+                .login
+                .eq_ignore_ascii_case(login.as_deref().unwrap_or_default())
+            {
+                continue;
+            }
+            if row.state.as_deref() == Some("PENDING")
+                || row.commit_id.as_deref().is_some_and(|v| v != sha)
+            {
+                continue;
+            }
+            let id = row
+                .id
+                .filter(|n| *n > 0 && *n <= i64::MAX as u64)
+                .context("Invalid remote review ID")?;
+            return Ok(Some(id));
         }
-        let me = self.run_gh(&["api", "user", "--jq", ".login"])?;
-        let login = me.trim();
-        ensure!(
-            !login.is_empty() && login != "null" && !login.contains(char::is_whitespace),
-            "gh did not return a valid authenticated login"
-        );
-        Ok(authors.contains(&login.to_ascii_lowercase()))
+        Ok(None)
     }
 
     pub fn post_review(
@@ -336,7 +377,7 @@ impl GithubClient {
         head_sha: &str,
         body: &str,
         comments: &[InlineComment],
-    ) -> Result<Option<u64>> {
+    ) -> Result<u64> {
         #[derive(Serialize)]
         struct Payload<'a> {
             commit_id: &'a str,
@@ -355,18 +396,14 @@ impl GithubClient {
         let json = serde_json::to_string(&payload)?;
         let endpoint = format!("repos/{repo}/pulls/{pr_number}/reviews");
 
-        let mut child = Command::new(&self.gh_bin)
-            .args(["api", "--method", "POST", &endpoint, "--input", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("failed to spawn `{}`", self.gh_bin))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(json.as_bytes())?;
-        }
-        let out = child.wait_with_output()?;
+        let out = crate::process::run(
+            Command::new(&self.gh_bin)
+                .env("GH_PROMPT_DISABLED", "1")
+                .args(["api", "--method", "POST", &endpoint, "--input", "-"]),
+            Some(json.as_bytes()),
+            Duration::from_secs(90),
+            4 * 1024 * 1024,
+        )?;
         if !out.status.success() {
             bail!(
                 "gh api POST {} failed: {}",
@@ -375,19 +412,18 @@ impl GithubClient {
             );
         }
 
-        #[derive(Deserialize)]
-        struct Resp {
-            id: Option<u64>,
-        }
-        let parsed: Resp = serde_json::from_slice(&out.stdout).unwrap_or(Resp { id: None });
-        Ok(parsed.id)
+        parse_receipt(&out.stdout, head_sha)
     }
 
     fn run_gh(&self, args: &[&str]) -> Result<String> {
-        let out = Command::new(&self.gh_bin)
-            .args(args)
-            .output()
-            .with_context(|| format!("failed to execute `{}` {:?}", self.gh_bin, args))?;
+        let out = crate::process::run(
+            Command::new(&self.gh_bin)
+                .args(args)
+                .env("GH_PROMPT_DISABLED", "1"),
+            None,
+            Duration::from_secs(120),
+            64 * 1024 * 1024,
+        )?;
         if !out.status.success() {
             bail!(
                 "`{} {}` failed ({}): {}",
@@ -397,7 +433,7 @@ impl GithubClient {
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        String::from_utf8(out.stdout).context("GitHub returned invalid UTF-8")
     }
 }
 
@@ -510,20 +546,22 @@ fn parse_pr_detail(out: &str, expected: u64) -> Result<PrDetail> {
     Ok(detail)
 }
 
-fn marker_authors(out: &str, marker: &str) -> Result<HashSet<String>> {
-    let pages: Vec<Vec<ReviewRow>> =
-        serde_json::from_str(out).context("reading previous reviews")?;
-    ensure!(!pages.is_empty(), "missing review pages");
-    Ok(pages
-        .into_iter()
-        .flatten()
-        .filter_map(|row| {
-            let body = row.body?;
-            let author = row.user?;
-            (!marker.is_empty() && body.trim_end().lines().next_back() == Some(marker))
-                .then(|| author.login.to_ascii_lowercase())
-        })
-        .collect())
+fn parse_receipt(raw: &[u8], sha: &str) -> Result<u64> {
+    #[derive(Deserialize)]
+    struct Receipt {
+        id: u64,
+        commit_id: Option<String>,
+        state: Option<String>,
+    }
+    let receipt: Receipt = serde_json::from_slice(raw).context("Invalid GitHub review receipt")?;
+    ensure!(
+        receipt.id > 0
+            && receipt.id <= i64::MAX as u64
+            && receipt.commit_id.as_deref().is_none_or(|c| c == sha)
+            && receipt.state.as_deref().is_none_or(|s| s == "COMMENTED"),
+        "Unexpected GitHub review receipt"
+    );
+    Ok(receipt.id)
 }
 
 fn extract_repo_from_api_url(url: &str) -> Option<String> {
@@ -631,27 +669,21 @@ mod tests {
     }
 
     #[test]
-    fn finds_only_authored_standalone_trailing_markers_across_review_pages() {
-        let marker = "<!-- marker -->";
-        let pages = serde_json::json!([
-            [
-                {"body": "review <!-- marker -->", "user": {"login": "inline"}},
-                {"body": "<!-- marker -->\nmore", "user": {"login": "earlier"}},
-                {"body": marker, "user": null},
-                {"body": null, "user": {"login": "empty"}}
-            ],
-            [
-                {"body": "review\r\n\r\n<!-- marker -->\r\n  ", "user": {"login": "My-Bot"}},
-                {"body": marker, "user": {"login": "Other-Bot"}}
-            ]
-        ]);
-        let authors = marker_authors(&pages.to_string(), marker).unwrap();
+    fn ambiguous_receipts_are_not_success() {
+        for raw in [
+            "",
+            "null",
+            "{}",
+            r#"{"id":0}"#,
+            r#"{"id":1,"state":"PENDING"}"#,
+            r#"{"id":1,"commit_id":"other"}"#,
+        ] {
+            assert!(parse_receipt(raw.as_bytes(), "abc").is_err());
+        }
         assert_eq!(
-            authors,
-            HashSet::from(["my-bot".into(), "other-bot".into()])
+            parse_receipt(br#"{"id":7,"state":"COMMENTED","commit_id":"abc"}"#, "abc").unwrap(),
+            7
         );
-        assert!(marker_authors("[[]]", marker).unwrap().is_empty());
-        assert!(marker_authors("[]", marker).is_err());
     }
     #[cfg(unix)]
     #[test]
@@ -665,11 +697,11 @@ mod tests {
             r#"#!/bin/sh
 case "$*" in
     "api --paginate --slurp repos/owner/repo/pulls/1/reviews?per_page=100")
-        echo '[[]]' ;;
+        printf '%s\n' '[[{"body":"ignore <!-- verdict-review sha=abc -->","user":{"login":"BOT"}},{"body":"<!-- verdict-review sha=abc -->\ntrailing","user":{"login":"BOT"}}]]' ;;
     "api --paginate --slurp repos/owner/repo/pulls/2/reviews?per_page=100")
-        echo '[[{"body":"<!-- marker -->","user":{"login":"other"}}]]' ;;
+        echo '[[{"id":42,"body":"<!-- verdict-review sha=abc -->","user":{"login":"other"}}]]' ;;
     "api --paginate --slurp repos/owner/repo/pulls/3/reviews?per_page=100")
-        echo '[[{"body":"<!-- marker -->","user":{"login":"BOT"}}]]' ;;
+        echo '[[{"id":42,"body":"<!-- verdict-review sha=abc -->","user":{"login":"BOT"}}]]' ;;
     "api user --jq .login")
         echo identity >> "$0.calls"
         echo bot ;;
@@ -681,12 +713,21 @@ esac
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         let client = GithubClient::new(gh.to_str().unwrap().to_owned());
-        let marker = "<!-- marker -->";
+        let marker = "abc";
         let calls = dir.path().join("gh.calls");
-        assert!(!client.has_remote_marker("owner/repo", 1, marker).unwrap());
+        assert!(client
+            .remote_review("owner/repo", 1, marker, None)
+            .unwrap()
+            .is_none());
         assert!(!calls.exists());
-        assert!(!client.has_remote_marker("owner/repo", 2, marker).unwrap());
-        assert!(client.has_remote_marker("owner/repo", 3, marker).unwrap());
+        assert!(client
+            .remote_review("owner/repo", 2, marker, None)
+            .unwrap()
+            .is_none());
+        assert!(client
+            .remote_review("owner/repo", 3, marker, None)
+            .unwrap()
+            .is_some());
         assert_eq!(
             std::fs::read_to_string(calls).unwrap(),
             "identity\nidentity\n"

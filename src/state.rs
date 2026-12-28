@@ -24,6 +24,7 @@ pub struct ReviewRecord {
 pub struct StatusSummary {
     pub total: u64,
     pub posted: u64,
+    pub pending: u64,
     pub clean: u64,
     pub quiet: u64,
     pub seeded: u64,
@@ -75,6 +76,15 @@ impl StateDb {
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS deliveries (
+                 repo TEXT COLLATE NOCASE NOT NULL,
+                 pr_number INTEGER NOT NULL,
+                 head_sha TEXT NOT NULL,
+                 token TEXT NOT NULL,
+                 fingerprints TEXT NOT NULL,
+                 PRIMARY KEY (repo, pr_number, head_sha)
+             );
+             CREATE INDEX IF NOT EXISTS idx_reviews_pr ON reviews(repo COLLATE NOCASE,pr_number,updated_at DESC);
              CREATE INDEX IF NOT EXISTS idx_reviews_updated ON reviews(updated_at DESC);",
         )?;
         Ok(Self { conn })
@@ -91,26 +101,94 @@ impl StateDb {
         Ok(serde_json::from_str(raw.as_deref().unwrap_or("[]"))?)
     }
 
-    pub fn finish(
+    // Both the decision and its fingerprint set must survive a kill between
+    // GitHub accepting the POST and the local acknowledgement.
+    pub fn begin_delivery(
         &self,
         d: &crate::decision::Decision,
-        keys: HashSet<u64>,
-        posted: bool,
-        id: Option<u64>,
+        keys: &HashSet<u64>,
+    ) -> Result<String> {
+        let tx = self.conn.unchecked_transaction()?;
+        let token: String = tx.query_row(
+            "INSERT INTO deliveries VALUES (?1,?2,?3,lower(hex(randomblob(16))),?4) RETURNING token",
+            params![d.repo,d.pr,d.head,serde_json::to_string(keys)?], |r| r.get(0))?;
+        self.record_success(
+            &d.repo,
+            d.pr,
+            &d.head,
+            "pending",
+            &d.verdict,
+            d.count(),
+            None,
+            d.escalated,
+        )?;
+        tx.commit()?;
+        Ok(token)
+    }
+
+    pub fn pending(&self, repo: &str, pr: u64) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT head_sha,token FROM deliveries WHERE repo=?1 AND pr_number=?2")?;
+        let rows = stmt.query_map(params![repo, pr], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // Explicit operator recovery only. A negative read alone never proves
+    // that a timed-out remote write was rejected.
+    pub fn release_delivery(&self, repo: &str, pr: u64, sha: &str, token: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        anyhow::ensure!(tx.execute(
+            "DELETE FROM deliveries WHERE repo=?1 AND pr_number=?2 AND head_sha=?3 AND token=?4",
+            params![repo,pr,sha,token])?==1,"Delivery changed");
+        anyhow::ensure!(tx.execute(
+            "DELETE FROM reviews WHERE repo=?1 COLLATE NOCASE AND pr_number=?2 AND head_sha=?3 AND status='pending'",
+            params![repo,pr,sha])?==1,"Missing pending decision");
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn confirm_delivery(
+        &self,
+        repo: &str,
+        pr: u64,
+        sha: &str,
+        token: &str,
+        id: u64,
     ) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        let key = format!("reported:{}#{}", d.repo.to_lowercase(), d.pr);
+        let keys: String = tx.query_row(
+            "DELETE FROM deliveries WHERE repo=?1 AND pr_number=?2 AND head_sha=?3 AND token=?4 RETURNING fingerprints",
+            params![repo,pr,sha,token], |row|row.get(0))?;
+        // Late acknowledgement of an older push must never overwrite the
+        // findings from a newer review. Keep the original attempt timestamp.
+        let latest: String = tx.query_row(
+            "SELECT head_sha FROM reviews WHERE repo=?1 COLLATE NOCASE AND pr_number=?2
+             AND status IN ('posted','clean','quiet','pending') ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+             params![repo,pr],|row|row.get(0))?;
+        if latest == sha {
+            self.remember(repo, pr, &keys)?;
+        }
+        anyhow::ensure!(tx.execute(
+            "UPDATE reviews SET status='posted',github_review_id=?4 WHERE repo=?1 COLLATE NOCASE AND pr_number=?2 AND head_sha=?3 AND status='pending'",
+            params![repo,pr,sha,id])? == 1,"Missing pending review");
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn remember(&self, repo: &str, pr: u64, keys: &str) -> Result<()> {
+        let key = format!("reported:{}#{pr}", repo.to_lowercase());
         self.conn.execute(
             "INSERT OR REPLACE INTO meta VALUES (?1,?2)",
-            params![key, serde_json::to_string(&keys)?],
+            params![key, keys],
         )?;
-        let status = if posted {
-            "posted"
-        } else if d.items.is_empty() {
-            "clean"
-        } else {
-            "quiet"
-        };
+        Ok(())
+    }
+
+    pub fn finish_quiet(&self, d: &crate::decision::Decision, keys: HashSet<u64>) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.remember(&d.repo, d.pr, &serde_json::to_string(&keys)?)?;
+        let status = if d.items.is_empty() { "clean" } else { "quiet" };
         self.record_success(
             &d.repo,
             d.pr,
@@ -118,7 +196,7 @@ impl StateDb {
             status,
             &d.verdict,
             d.count(),
-            id,
+            None,
             d.escalated,
         )?;
         tx.commit()?;
@@ -154,7 +232,7 @@ impl StateDb {
                 "SELECT repo, pr_number, head_sha, status, verdict, comment_count,
                         github_review_id, escalated, failures, error, updated_at
                  FROM reviews
-                 WHERE repo = ?1 AND pr_number = ?2 AND head_sha = ?3",
+                 WHERE repo = ?1 COLLATE NOCASE AND pr_number = ?2 AND head_sha = ?3 ORDER BY updated_at DESC LIMIT 1",
                 params![repo, pr_number as i64, head_sha],
                 |row| {
                     Ok(ReviewRecord {
@@ -247,6 +325,7 @@ impl StateDb {
                comment_count = excluded.comment_count,
                github_review_id = excluded.github_review_id,
                escalated = excluded.escalated,
+               failures = 0,
                error = NULL,
                updated_at = excluded.updated_at",
             params![
@@ -302,6 +381,7 @@ impl StateDb {
             s.total += count;
             match status.as_str() {
                 "posted" => s.posted += count,
+                "pending" => s.pending += count,
                 "quiet" => s.quiet += count,
                 "clean" => s.clean += count,
                 "seeded" => s.seeded += count,
@@ -313,15 +393,15 @@ impl StateDb {
         Ok(s)
     }
 
-    pub fn recent(&self, limit: usize) -> Result<Vec<ReviewRecord>> {
+    pub fn recent(&self, limit: usize, pending_only: bool) -> Result<Vec<ReviewRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT repo, pr_number, head_sha, status, verdict, comment_count,
                     github_review_id, escalated, failures, error, updated_at
-             FROM reviews
+             FROM reviews WHERE (?2 = 0 OR status='pending')
              ORDER BY updated_at DESC
              LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
+        let rows = stmt.query_map(params![i64::try_from(limit)?, pending_only], |row| {
             Ok(ReviewRecord {
                 repo: row.get(0)?,
                 pr_number: row.get::<_, i64>(1)? as u64,
@@ -347,6 +427,55 @@ impl StateDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivery_survives_restart_and_wrong_receipts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.db");
+        let d = crate::decision::demo();
+        let keys = HashSet::from([u64::MAX, 45]);
+        let db = StateDb::open(&path).unwrap();
+        let token = db.begin_delivery(&d, &keys).unwrap();
+        assert!(db.begin_delivery(&d, &HashSet::new()).is_err());
+        drop(db);
+        let db = StateDb::open(&path).unwrap();
+        assert_eq!(db.summary().unwrap().pending, 1);
+        assert!(db.previous(&d.repo, d.pr).unwrap().is_empty());
+        assert!(db
+            .release_delivery(&d.repo, d.pr, &d.head, "wrong")
+            .is_err());
+        assert!(db
+            .confirm_delivery(&d.repo, d.pr, &d.head, "wrong", 100)
+            .is_err());
+        assert!(db
+            .confirm_delivery(&d.repo, d.pr, &d.head, &token, u64::MAX)
+            .is_err());
+        assert_eq!(
+            db.pending(&d.repo, d.pr).unwrap(),
+            vec![(d.head.clone(), token.clone())]
+        );
+        db.confirm_delivery(&d.repo.to_uppercase(), d.pr, &d.head, &token, 101)
+            .unwrap();
+        assert_eq!(db.previous(&d.repo, d.pr).unwrap(), keys);
+        assert!(db.recent(10, true).unwrap().is_empty());
+        let rec = db.get(&d.repo, d.pr, &d.head).unwrap().unwrap();
+        assert_eq!(rec.github_review_id, Some(101));
+        assert_eq!(rec.comment_count, d.count());
+        assert_eq!(rec.status, "posted");
+    }
+
+    #[test]
+    fn releasing_an_unconfirmed_post_only_affects_that_attempt() {
+        let db = StateDb::open_in_memory().unwrap();
+        let d = crate::decision::demo();
+        let first = db.begin_delivery(&d, &HashSet::new()).unwrap();
+        db.release_delivery(&d.repo, d.pr, &d.head, &first).unwrap();
+        assert!(db.get(&d.repo, d.pr, &d.head).unwrap().is_none());
+        let next = db.begin_delivery(&d, &HashSet::new()).unwrap();
+        assert_ne!(first, next);
+        assert!(db.release_delivery(&d.repo, d.pr, &d.head, &first).is_err());
+        assert_eq!(db.summary().unwrap().pending, 1);
+    }
 
     #[test]
     fn circuit_breaker_and_seeding_work() {

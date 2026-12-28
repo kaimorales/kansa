@@ -12,6 +12,15 @@ use std::fs;
 use std::path::Path;
 use tracing::{error, info, warn};
 
+#[derive(Debug)]
+struct ModelFailure;
+impl std::fmt::Display for ModelFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Reviewer failed")
+    }
+}
+impl std::error::Error for ModelFailure {}
+
 pub struct ReviewEngine {
     pub cfg: Config,
     pub gh: GithubClient,
@@ -42,11 +51,16 @@ impl ReviewEngine {
             .open(self.cfg.data_dir().join("review.lock"))?;
         f.try_lock()
             .context("A Verdict worker is busy. Try again after the current cycle.")?;
+        self.git.clean_interrupted()?;
         Ok(f)
     }
 
     pub fn seed_open_prs(&self) -> Result<usize> {
         let _lock = self.lock()?;
+        self.seed_locked()
+    }
+
+    fn seed_locked(&self) -> Result<usize> {
         let prs = self.gh.list_open_prs(&self.cfg.github)?;
         let mut seeded = 0;
         let mut failed = 0;
@@ -76,20 +90,22 @@ impl ReviewEngine {
     }
 
     pub fn poll_once(&self) -> Result<usize> {
+        let _lock = self.lock()?;
         if self.cfg.github.seed_existing_on_first_run && !self.db.is_initialized()? {
             info!("fresh database detected with seed_existing_on_first_run=true; seeding existing open PRs");
-            self.seed_open_prs()?;
+            self.seed_locked()?;
             return Ok(0);
         }
 
-        let _lock = self.lock()?;
         let cutoff = Utc::now() - Duration::hours(self.cfg.github.max_pr_age_hours as i64);
         let candidates = self.gh.list_open_prs(&self.cfg.github)?;
         info!(count = candidates.len(), "fetched open PR candidates");
 
         let mut reviewed = 0;
+        let mut errors = 0;
+        let mut attempts = 0;
         for cand in candidates {
-            if reviewed >= self.cfg.github.max_reviews_per_poll {
+            if attempts >= self.cfg.github.max_reviews_per_poll {
                 info!(
                     limit = self.cfg.github.max_reviews_per_poll,
                     "reached max_reviews_per_poll for this cycle"
@@ -103,6 +119,7 @@ impl ReviewEngine {
             let detail = match self.gh.get_pr_detail(&cand.repo, cand.number) {
                 Ok(d) => d,
                 Err(e) => {
+                    errors += 1;
                     warn!(repo = %cand.repo, pr = cand.number, error = %e, "failed to load PR details");
                     continue;
                 }
@@ -113,6 +130,13 @@ impl ReviewEngine {
                 || (!self.cfg.github.include_drafts && detail.is_draft)
             {
                 continue;
+            }
+            if !self.cfg.reviewer.dry_run {
+                if let Err(e) = self.reconcile(&cand.repo, &detail, false) {
+                    errors += 1;
+                    error!(repo=%cand.repo,pr=detail.number,error=%format!("{e:#}"),"Cannot confirm delivery");
+                    continue;
+                }
             }
             if self.db.should_skip(
                 &cand.repo,
@@ -126,13 +150,20 @@ impl ReviewEngine {
             match self.review_pr_detail(&cand.repo, &detail, false, false) {
                 Ok(did_work) => {
                     if did_work {
+                        attempts += 1;
                         reviewed += 1;
                     }
                 }
                 Err(e) if e.is::<crate::git::RevisionChanged>() => {
                     info!(repo=%cand.repo,pr=detail.number,"Revision moved. Retry next poll without charging the failure budget");
                 }
+                Err(e) if !e.is::<ModelFailure>() => {
+                    errors += 1;
+                    error!(repo=%cand.repo, pr=detail.number, error=%format!("{e:#}"),"Operational failure. Review budget preserved");
+                }
                 Err(e) => {
+                    errors += 1;
+                    attempts += 1;
                     let failures = self.db.record_failure(
                         &cand.repo,
                         detail.number,
@@ -151,6 +182,7 @@ impl ReviewEngine {
             }
         }
 
+        anyhow::ensure!(errors==0,"Poll incomplete: {errors} PR(s) failed, {reviewed} reviewed. See logs and verdict status.");
         Ok(reviewed)
     }
 
@@ -163,7 +195,48 @@ impl ReviewEngine {
     ) -> Result<()> {
         let _lock = self.lock()?;
         let detail = self.gh.get_pr_detail(repo, pr_number)?;
+        if !(dry_run || self.cfg.reviewer.dry_run) {
+            self.reconcile(repo, &detail, force)?;
+        }
         self.review_pr_detail(repo, &detail, dry_run, force)?;
+        Ok(())
+    }
+
+    pub fn resolve(&self, repo: &str, pr: u64, sha: &str, confirm_not_sent: bool) -> Result<()> {
+        let _lock = self.lock()?;
+        let (_, token) = self
+            .db
+            .pending(repo, pr)?
+            .into_iter()
+            .find(|(head, _)| head == sha)
+            .context(
+                "No pending delivery for that PR and full SHA. Check verdict status --pending.",
+            )?;
+        if let Some(id) = self.gh.remote_review(repo, pr, sha, Some(&token))? {
+            self.db.confirm_delivery(repo, pr, sha, &token, id)?;
+            println!("Confirmed GitHub review {id} for {repo}#{pr}. No review sent.");
+        } else {
+            anyhow::ensure!(confirm_not_sent,"Review still unconfirmed. Verify the active account and GitHub review history before using --confirm-not-sent.");
+            self.db.release_delivery(repo, pr, sha, &token)?;
+            println!("Released {repo}#{pr} at {sha} for a future retry. No review sent.");
+        }
+        Ok(())
+    }
+
+    fn reconcile(&self, repo: &str, detail: &PrDetail, force: bool) -> Result<()> {
+        for (sha, token) in self.db.pending(repo, detail.number)? {
+            if let Some(id) = self
+                .gh
+                .remote_review(repo, detail.number, &sha, Some(&token))?
+            {
+                self.db
+                    .confirm_delivery(repo, detail.number, &sha, &token, id)?;
+                info!(repo,pr=detail.number,%sha,id,"Recovered GitHub delivery");
+            } else if sha == detail.head_ref_oid {
+                anyhow::ensure!(!force,"Cannot force an unresolved delivery. Verify GitHub first and use verdict resolve.");
+                anyhow::bail!("Delivery pending for {repo}#{} at {sha}. No automatic resend. Verify on GitHub before using verdict resolve.",detail.number);
+            }
+        }
         Ok(())
     }
 
@@ -180,21 +253,31 @@ impl ReviewEngine {
         );
         anyhow::ensure!(detail.state == "OPEN", "PR must be open");
         let dry_run = cli_dry_run || self.cfg.reviewer.dry_run;
-        let marker = format!("<!-- verdict-review sha={} -->", detail.head_ref_oid);
-
-        if !force && !dry_run && self.gh.has_remote_marker(repo, detail.number, &marker)? {
-            info!(repo, pr = detail.number, sha = %detail.head_ref_oid, "already reviewed on GitHub (remote marker found)");
-            self.db.record_success(
-                repo,
-                detail.number,
-                &detail.head_ref_oid,
-                "posted",
-                "existing",
-                0,
-                None,
-                false,
-            )?;
-            return Ok(false);
+        if !force && !dry_run {
+            if self
+                .db
+                .get(repo, detail.number, &detail.head_ref_oid)?
+                .is_some_and(|r| r.status == "posted")
+            {
+                info!(repo, pr = detail.number, "Already posted for this head");
+                return Ok(false);
+            }
+            if let Some(id) =
+                self.gh
+                    .remote_review(repo, detail.number, &detail.head_ref_oid, None)?
+            {
+                self.db.record_success(
+                    repo,
+                    detail.number,
+                    &detail.head_ref_oid,
+                    "posted",
+                    "existing",
+                    0,
+                    Some(id),
+                    false,
+                )?;
+                return Ok(false);
+            }
         }
 
         let diff = self.gh.get_pr_diff(repo, detail.number)?;
@@ -212,6 +295,15 @@ impl ReviewEngine {
             return Ok(false);
         }
 
+        let files = diff
+            .lines()
+            .filter(|l| l.starts_with("diff --git "))
+            .count() as u64;
+        anyhow::ensure!(
+            files > 0 && (detail.changed_files == 0 || files == detail.changed_files),
+            "Incomplete PR diff: received {files} file patches, expected {}",
+            detail.changed_files
+        );
         let worktree = self.git.checkout_pr(
             repo,
             detail.number,
@@ -220,6 +312,7 @@ impl ReviewEngine {
         )?;
 
         let mut decision = self.analyze(repo, detail, &diff, worktree.path())?;
+        drop(worktree);
         let previous = if !force && self.cfg.reviewer.suppress_repeats {
             self.db.previous(repo, detail.number)?
         } else {
@@ -231,30 +324,43 @@ impl ReviewEngine {
             d.print();
             return Ok(true);
         }
-        let (body, comments, count) = d.render();
+        let (mut body, comments, count) = d.render();
         if count == 0 && (!self.cfg.reviewer.post_when_clean || !d.items.is_empty()) {
-            d.check_current(&self.gh.get_pr_detail(repo, detail.number)?)?;
+            let current = self.gh.get_pr_detail(repo, detail.number)?;
+            d.check_current(&current)?;
+            anyhow::ensure!(
+                !current.is_draft || self.cfg.github.include_drafts,
+                "PR became a draft"
+            );
+            anyhow::ensure!(
+                !current.is_cross_repository || self.cfg.github.allow_fork_prs,
+                "Fork PR is no longer allowed"
+            );
             info!(
                 repo,
                 pr = d.pr,
                 withheld = d.items.len(),
                 "No new findings to post"
             );
-            self.db.finish(d, keys, false, None)?;
+            self.db.finish_quiet(d, keys)?;
             return Ok(true);
         }
-        let marker = format!("<!-- verdict-review sha={} -->", d.head);
         if !force {
-            let posted = self
-                .db
-                .get(&d.repo, d.pr, &d.head)?
-                .is_some_and(|r| r.status == "posted");
-            anyhow::ensure!(
-                !posted && !self.gh.has_remote_marker(&d.repo, d.pr, &marker)?,
-                "This revision has already been reviewed. No comment sent."
-            );
+            if let Some(id) = self.gh.remote_review(repo, d.pr, &d.head, None)? {
+                self.db.record_success(
+                    repo,
+                    d.pr,
+                    &d.head,
+                    "posted",
+                    "existing",
+                    0,
+                    Some(id),
+                    false,
+                )?;
+                return Ok(false);
+            }
         }
-        let pr = self.gh.get_pr_detail(&d.repo, d.pr)?;
+        let pr = self.gh.get_pr_detail(repo, d.pr)?;
         d.check_current(&pr)?;
         anyhow::ensure!(
             !pr.is_cross_repository || self.cfg.github.allow_fork_prs,
@@ -264,10 +370,20 @@ impl ReviewEngine {
             !pr.is_draft || self.cfg.github.include_drafts,
             "PR is a draft. Enable github.include_drafts to publish."
         );
+        anyhow::ensure!(
+            body.len() + 64 <= 65535 && comments.iter().all(|c| c.body.len() <= 65535),
+            "Review exceeds Verdict's 65535-byte comment limit"
+        );
+        let idx = body
+            .rfind("\n<!-- verdict-review ")
+            .context("Missing delivery marker")?;
+        let token = self.db.begin_delivery(d, &keys)?;
+        body.insert_str(idx, &format!("\n<!-- verdict-delivery {token} -->"));
         let id = self
             .gh
-            .post_review(&d.repo, d.pr, &d.head, &body, &comments)?;
-        self.db.finish(d, keys, true, id)?;
+            .post_review(repo, d.pr, &d.head, &body, &comments)
+            .context("GitHub delivery pending. Verify with verdict status before retrying.")?;
+        self.db.confirm_delivery(repo, d.pr, &d.head, &token, id)?;
         info!(
             repo,
             pr = d.pr,
@@ -340,7 +456,8 @@ impl ReviewEngine {
             "running primary review"
         );
         let mut output = run_reviewer(&primary_spec, path, &prompt, &schema_path, &prompt_file)
-            .context("primary reviewer failed")?;
+            .context("primary reviewer failed")
+            .context(ModelFailure)?;
 
         let mut model_label =
             format_model_label(&primary_spec.model, primary_spec.effort.as_deref());
@@ -386,7 +503,9 @@ impl ReviewEngine {
                     );
                 }
                 Err(e) if !self.cfg.escalation.fallback_to_primary => {
-                    return Err(e.context("Second opinion failed. Review withheld."))
+                    return Err(e
+                        .context("Second opinion failed. Review withheld.")
+                        .context(ModelFailure))
                 }
                 Err(e) => {
                     warn!(repo, pr = detail.number, error = %e, "escalation reviewer failed; falling back to primary review");

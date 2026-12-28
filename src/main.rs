@@ -92,10 +92,24 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
+    /// Reconcile one pending delivery with GitHub, without posting
+    Resolve {
+        /// Pull request in owner/repo#number format
+        target: String,
+        /// Full pending commit ID from verdict status --pending
+        #[arg(long)]
+        sha: String,
+        /// I verified the review was never posted. Allow a future retry.
+        #[arg(long)]
+        confirm_not_sent: bool,
+    },
     /// Show review totals and recent history from SQLite
     Status {
         #[arg(short, long, default_value_t = 15)]
         limit: usize,
+        /// Show only unresolved GitHub deliveries, with full commit IDs
+        #[arg(long)]
+        pending: bool,
     },
 }
 
@@ -209,18 +223,31 @@ fn main() -> Result<()> {
             let engine = ReviewEngine::new(cfg)?;
             engine.review_single(&repo, pr_number, dry_run, force)
         }
-        Commands::Status { limit } => {
+        Commands::Resolve {
+            target,
+            sha,
+            confirm_not_sent,
+        } => {
+            let (repo, number) = parse_pr_target(&target)?;
+            let (cfg, _) = Config::load(cli.config.as_deref())?;
+            ReviewEngine::new(cfg)?.resolve(&repo, number, &sha, confirm_not_sent)
+        }
+        Commands::Status { limit, pending } => {
             let (cfg, path) = Config::load(cli.config.as_deref())?;
             let engine = ReviewEngine::new(cfg)?;
             let sum = engine.db.summary()?;
             println!("Config: {}", path.display());
             println!("Data:   {}", engine.cfg.data_dir().display());
             println!(
-                "Totals: {} total | {} posted | {} clean | {} quiet | {} seeded | {} failed | {} skipped\n",
-                sum.total, sum.posted, sum.clean, sum.quiet, sum.seeded, sum.failed, sum.skipped
+                "Totals: {} total | {} posted | {} pending | {} clean | {} quiet | {} seeded | {} failed | {} skipped\n",
+                sum.total, sum.posted, sum.pending, sum.clean, sum.quiet, sum.seeded, sum.failed, sum.skipped
             );
-            for r in engine.db.recent(limit)? {
-                let short_sha = &r.head_sha[..r.head_sha.len().min(7)];
+            for r in engine.db.recent(limit, pending)? {
+                let short_sha = if r.status == "pending" {
+                    &r.head_sha
+                } else {
+                    r.head_sha.get(..7).unwrap_or(&r.head_sha)
+                };
                 let esc = if r.escalated { " [escalated]" } else { "" };
                 let rid = r
                     .github_review_id
@@ -271,22 +298,24 @@ fn parse_pr_target(target: &str) -> Result<(String, u64)> {
         .parse()
         .map_err(|_| anyhow::anyhow!("invalid PR number in `{target}`"))?;
     anyhow::ensure!(num > 0 && num <= i64::MAX as u64, "PR number out of range");
-    Ok((repo.to_string(), num))
+    Ok((repo.to_ascii_lowercase(), num))
 }
 
 fn doctor(cfg: &Config) -> Result<()> {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
     let mut ok = true;
     let mut check = |name: &str, pass: bool| {
         println!("{}  {name}", if pass { "ok  " } else { "FAIL" });
         ok &= pass;
     };
     let run = |bin: &str, args: &[&str]| {
-        Command::new(bin)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .is_ok_and(|r| r.status.success())
+        process::run(
+            Command::new(bin).args(args),
+            None,
+            Duration::from_secs(30),
+            1024 * 1024,
+        )
+        .is_ok_and(|r| r.status.success())
     };
     check("Git", run(&cfg.github.git_bin, &["--version"]));
     check(
