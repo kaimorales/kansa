@@ -378,6 +378,7 @@ fn unfence(raw: &str) -> &str {
 
 fn decode(raw: &str) -> Result<ReviewOutput> {
     let text = unfence(raw);
+    anyhow::ensure!(!text.is_empty(), "Reviewer returned no output");
     if let Ok(Object(direct)) = serde_json::from_str::<Object<ReviewOutput>>(text) {
         return Ok(direct);
     }
@@ -419,6 +420,9 @@ fn decode(raw: &str) -> Result<ReviewOutput> {
     };
     match payload {
         Payload::Review(Object(review)) => Ok(review),
+        Payload::Text(body) if unfence(&body).is_empty() => {
+            bail!("Reviewer returned an empty response without a structured review")
+        }
         Payload::Text(body) => Ok(serde_json::from_str::<Object<ReviewOutput>>(unfence(&body))
             .map_err(malformed)?
             .0),
@@ -546,6 +550,27 @@ mod envelopes {
         ] {
             assert!(parse_review_output(&raw).is_err(), "{raw}");
         }
+    }
+
+    #[test]
+    fn distinguishes_empty_cli_results_from_a_clean_review() {
+        assert!(parse_review_output("  \n")
+            .unwrap_err()
+            .to_string()
+            .contains("no output"));
+        for envelope in [
+            json!({"status":"SUCCESS","response":"","denied_actions":["private-repository-text"]}),
+            json!({"result":" \n "}),
+            json!({"structured_output":"","result":VALID}),
+        ] {
+            let err = parse_review_output(&envelope.to_string())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("empty response"));
+            assert!(!err.contains("private-repository-text"));
+        }
+        let complete = json!({"status":"SUCCESS","response":"","structured_output":VALID});
+        assert!(parse_review_output(&complete.to_string()).is_ok());
     }
 
     #[test]
