@@ -65,7 +65,7 @@ model = "gemini-helium"
 # Optional effort/thinking level ("low", "medium", "high", "xhigh").
 effort = "xhigh"
 
-# Hard timeout per review run in seconds.
+# Timeout for each individual model call, in seconds.
 timeout_secs = 300
 
 # Drop findings below this confidence score (0.0 - 1.0).
@@ -105,6 +105,11 @@ trace_mode = "off"
 # with the primary. Any proposals then require one more verification call.
 # Existing escalation settings apply after verification. Check quota first.
 specialists = 0
+# Optional second full review. Set two distinct, explicit model names on
+# the same CLI. Both run in parallel, then a verifier always checks the
+# combined evidence, including when both reviews were clean.
+# second_model = "another-model-on-this-cli"
+
 # Optional model for verification on the same CLI, defaults to reviewer.model.
 # judge_model = "gemini-helium"
 

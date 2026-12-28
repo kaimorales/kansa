@@ -98,7 +98,31 @@ Automatic reviews use the GitHub owner/repo. Local checks use feedback only with
 
 To experiment, set `specialists = 2` under `[reviewer]` and preview the plan. If two questions match, Verdict runs the primary and two specialist calls in parallel in the same read-only-by-instruction checkout. They use separate prompt files. Providers and custom commands must support concurrent operation. Sandbox untrusted checkouts independently. The instructions alone do not enforce isolation.
 
-Any proposals from a panel trigger a required verifier on the primary backend. Set `judge_model` to override its model on a named CLI. Custom adapters receive the proposals in their prompt file. A verifier or specialist error prevents publication of a partial result. Each model call has its own timeout. Existing optional escalation runs afterward and can add one more call. With two specialists and escalation, a review can use five calls and take up to two reviewer timeout periods plus the escalation timeout and local work. Keep specialists off and use trace mode `off` or `record` to preserve the original call budget.
+Any proposals from a panel trigger a required verifier on the primary backend. Set `judge_model` to override its model on a named CLI. Custom adapters receive the proposals in their prompt file. A verifier or specialist error prevents publication of a partial result. Each model call has its own timeout. Existing optional escalation runs afterward and can add one more call. With two specialists and escalation, a review can use five calls and take up to two reviewer timeout periods plus the escalation timeout and local work. Leave `second_model` unset, keep specialists off and use trace mode `off` or `record` to preserve the original call budget.
+
+## Two independent reviews
+
+Use this optional mode when you want a second model to inspect the entire change. Both models must be available through the same named CLI and support the same effort level. Set these fields in the existing `[reviewer]` section. Replace any conflicting `bin` override when switching backends.
+
+```toml
+[reviewer]
+backend = "codex"
+bin = "codex"
+model = "gpt-6.2-sol"
+second_model = "gpt-6.3-astra"
+judge_model = "gpt-6.3-astra"
+effort = "xhigh"
+timeout_secs = 900
+dry_run = true
+```
+
+Start with `verdict check --base main --explain`. With specialists and escalation disabled, this schedules two concurrent calls and one verification call. Each call has its own timeout, so the example can take up to 30 minutes plus local work. The primary model verifies by default when `judge_model` is omitted. To return to one call, remove both optional model fields and disable specialists, trace verification and escalation.
+
+The two reviewers work from the same checkout, without seeing each other's answers. They have separate prompt files and share the configured CLI, effort and timeout. Choose distinct model names explicitly. The CLI's `default` alias and custom adapters are unsupported in this mode. Reviewers need to be safe to run concurrently.
+
+The verifier receives the path, line, title and description of each proposed issue. Verdict omits model names, verdicts, confidence, severity and suggested patches from that evidence. With traces enabled it also sends the examples and preserves their finding references. The verifier checks the claims against callers and prior behavior and looks for a missed regression even when the list is empty. Only its final findings proceed through the usual checks. A failed model call stops the review.
+
+Specialists add parallel calls. Trace verification and specialists share this verifier. An enabled escalation can still run afterward. Use `--explain` to see the full budget before enabling automatic reviews.
 
 ## Polling safely
 
