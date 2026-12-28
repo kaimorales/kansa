@@ -82,7 +82,12 @@ pub fn run(
         String::new()
     };
     if let Some(model) = second_model {
-        label.push_str(&format!(" + {model}"));
+        if model == spec.model {
+            // Qualify the two full passes, not any additional specialists.
+            label.insert_str(0, " ×2");
+        } else {
+            label.push_str(&format!(" + {model}"));
+        }
         // With examples the finding order carries one-based trace references.
         // Otherwise remove first-pass ordering and collapse exact duplicate claims.
         if primary.traces.is_empty() {

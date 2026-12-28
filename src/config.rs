@@ -306,9 +306,8 @@ impl Config {
                 cfg.reviewer.backend != BackendKind::Custom
                     && [model, &cfg.reviewer.model].iter().all(|id| {
                         !id.is_empty() && id.trim() == id.as_str() && id.as_str() != "default"
-                    })
-                    && model != &cfg.reviewer.model,
-                "second_model requires two distinct, explicit models on a named CLI backend"
+                    }),
+                "second_model requires explicit model names on a named CLI backend"
             );
         }
         if let Some(model) = &cfg.reviewer.judge_model {
@@ -439,13 +438,12 @@ mod tests {
     }
 
     #[test]
-    fn paired_reviews_require_distinct_named_models() {
+    fn paired_reviews_require_explicit_named_models() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config.toml");
         for (backend, first, second) in [
             ("codex", "default", "other"),
             ("codex", "one", "default"),
-            ("codex", "one", "one"),
             ("codex", "one", ""),
             ("codex", "", "two"),
             ("codex", " one", "two"),

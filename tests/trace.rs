@@ -420,6 +420,10 @@ if [ -f .verdict/candidates.json ]; then
     cp .verdict/candidates.json "$FIX/evidence"
     echo "$model" > "$FIX/verifier"
     model=judge
+elif [ "$model" = repeat ]; then
+    # The CLI receives identical model IDs. Allocate separate fixture replies
+    # without assuming which of the two subprocesses reached the script first.
+    if mkdir "$FIX/slot" 2>/dev/null; then model=first; else model=second; fi
 fi
 # An extra call must fail even if it produces an identical answer.
 mkdir "$FIX/$model.called"
@@ -496,6 +500,72 @@ fn two_full_reviews_always_trigger_one_evidence_check() {
     assert!(fs::read_to_string(dir.join("judge.in"))
         .unwrap()
         .contains("even if no claims"));
+}
+
+fn repeated() -> tempfile::TempDir {
+    let tmp = paired("");
+    let cfg = tmp.path().join("config.toml");
+    let contents = fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("model='first'", "model='repeat'")
+        .replace("second_model='second'", "second_model='repeat'");
+    fs::write(cfg, contents).unwrap();
+    tmp
+}
+
+#[test]
+fn same_model_collects_two_independent_reviews_before_verifying() {
+    let tmp = repeated();
+    let dir = tmp.path();
+    let plan = success(check(dir, &["--explain"]));
+    assert_eq!(plan["plan"]["parallel_calls"], 2);
+    assert_eq!(plan["plan"]["max_calls"], 3);
+    assert_eq!(plan["plan"]["judge"], "repeat");
+    for (name, title) in [("first", "A"), ("second", "B")] {
+        let claim = json!({
+            "path":"rates.py","line":2,"title":title,"severity":"medium",
+            "body":"Fractional rate is lost","confidence":0.9
+        });
+        fs::write(
+            dir.join(format!("{name}.json")),
+            json!({
+                "summary":"Private first pass","verdict":"comment","findings":[claim]
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    let out = success(check(dir, &[]));
+    assert_eq!(out["model"], "repeat (xhigh) ×2 → repeat verification");
+    assert_eq!(out["summary"], "judge private summary");
+    assert_eq!(out["items"], json!([]));
+    assert_eq!(
+        fs::read(dir.join("first.in")).unwrap(),
+        fs::read(dir.join("second.in")).unwrap()
+    );
+    let evidence: Value = serde_json::from_slice(&fs::read(dir.join("evidence")).unwrap()).unwrap();
+    assert_eq!(evidence.as_array().unwrap().len(), 2);
+    assert_eq!(evidence[0]["title"], "A");
+    assert_eq!(evidence[1]["title"], "B");
+}
+
+#[test]
+fn repeated_review_keeps_clean_verification_and_never_returns_a_partial_review() {
+    for failed in [None, Some("first"), Some("second"), Some("judge")] {
+        let tmp = repeated();
+        let dir = tmp.path();
+        if let Some(model) = failed {
+            fs::write(dir.join(format!("{model}.fail")), "").unwrap();
+        }
+        let out = check(dir, &[]);
+        if failed.is_none() {
+            assert_eq!(success(out)["summary"], "judge private summary");
+            assert_eq!(fs::read_to_string(dir.join("evidence")).unwrap(), "[]");
+        } else {
+            assert!(!out.status.success() && out.stdout.is_empty());
+            assert_eq!(dir.join("judge.called").exists(), failed == Some("judge"));
+        }
+    }
 }
 
 #[test]
