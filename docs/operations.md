@@ -158,6 +158,8 @@ The first command previews the evidence, model and maximum number of calls. The 
 - **Verified** runs the primary and then checks its proposals against source. The verifier also checks for missed behavior when the proposal list is empty.
 - **Deep** starts two independent calls with the same configured model and prompt, then verifies the combined evidence. Use a named CLI backend. Codex and Claude also accept the starter `default` model. Two runs can make the same mistake.
 
+The verifier is asked to report one finding per focused fix. For example, if two screens lose drafts because the same event handler clears them, one comment should describe both triggers at that handler. Two independent defects on one line still deserve separate comments. This grouping relies on model judgment.
+
 Only the final response enters the normal finding filters. Required calls must succeed, so a verifier failure cannot publish an unverified draft. Each call gets its own `timeout_secs`. Allow up to two model timeouts plus checkout and indexing time for Verified and Deep.
 
 Fixed modes use a predictable call budget per reviewed PR. Leave `adaptive` off, `specialists` at zero, `trace_mode` off and escalation disabled. Omit `second_model` and `judge_model`. Verdict rejects combinations that would conflict with a fixed budget. To choose different models or use specialized reviews, leave `mode` unset and use the individual options below. The usual history, indexing, base comparison, and targeted check settings remain available.

@@ -1050,6 +1050,12 @@ fn verified_mode_sorts_deduplicates_and_blinds_proposals_for_the_judge() {
         ])
     );
     let judge_prompt = fs::read_to_string(dir.join("judge.in")).unwrap();
+    // Two proposals can share a source line without sharing a fix.
+    assert!(judge_prompt.contains("one focused fix"));
+    assert!(judge_prompt.contains("Keep independent fixes separate even on the same line"));
+    assert!(!fs::read_to_string(dir.join("first.in"))
+        .unwrap()
+        .contains("one focused fix"));
     for secret in ["first private summary", "private suggestion"] {
         assert!(!evidence_raw.contains(secret), "{secret}");
         assert!(!judge_prompt.contains(secret), "{secret}");
