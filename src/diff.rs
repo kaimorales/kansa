@@ -8,6 +8,7 @@ pub struct DiffMap {
     right_lines: HashMap<String, HashSet<u32>>,
     files: Vec<String>,
     snippets: HashMap<String, HashMap<u32, String>>,
+    additions: Vec<String>,
 }
 
 impl DiffMap {
@@ -17,6 +18,7 @@ impl DiffMap {
         let mut files: Vec<String> = Vec::new();
         let mut seen_files: HashSet<String> = HashSet::new();
 
+        let mut additions = Vec::new();
         let mut current_file: Option<String> = None;
         let mut new_line: u32 = 0;
         let mut in_hunk = false;
@@ -82,6 +84,13 @@ impl DiffMap {
             };
 
             if line.starts_with('+') || line.starts_with(' ') {
+                if let Some(added) = line.strip_prefix('+') {
+                    let text = added.trim();
+                    if additions.len() < 50 && (8..=180).contains(&text.len()) && path.len() <= 160
+                    {
+                        additions.push(format!("{path}:{new_line} | {text}"));
+                    }
+                }
                 right_lines
                     .entry(path.clone())
                     .or_default()
@@ -102,7 +111,20 @@ impl DiffMap {
             right_lines,
             files,
             snippets,
+            additions,
         }
+    }
+
+    pub fn citations(&self) -> String {
+        let mut result = String::new();
+        for row in &self.additions {
+            if result.len() + row.len() > 3200 {
+                break;
+            }
+            result.push_str(row);
+            result.push('\n');
+        }
+        result
     }
 
     pub fn code(&self, path: &str, line: u32) -> Option<String> {
@@ -197,6 +219,8 @@ new file mode 100644
             map.changed_files(),
             &["src/auth.rs", "src/deleted.rs", "src/new.rs"]
         );
+        assert!(map.citations().contains("src/auth.rs:11 | let b = 3;"));
+        assert!(!map.citations().contains("let b = 2;"));
         // Context line 10, added lines 11, 12, 13, context lines 14, 15
         for line in 10..=15 {
             assert!(
