@@ -27,6 +27,14 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
+  lab:
+    name: Verify benchmark cases and scoring
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 lab/bench.py --self-test
+
   test:
     name: Test (${{ matrix.os }})
     strategy:
@@ -53,6 +61,7 @@ jobs:
           fi
           "$bin" --version
           "$bin" --help >/dev/null
+          "$bin" demo --json >/dev/null
       - name: Upload Windows binary artifact
         if: matrix.os == 'windows-latest'
         uses: actions/upload-artifact@v4
