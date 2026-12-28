@@ -2,7 +2,7 @@ use crate::config::BackendKind;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -24,7 +24,7 @@ pub const REVIEW_JSON_SCHEMA: &str = r#"{
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["path", "line", "severity", "confidence", "title", "body"],
+        "required": ["path", "line", "severity", "confidence", "title", "body", "suggestion"],
         "properties": {
           "path": { "type": "string", "description": "Repo-relative POSIX path, e.g. src/auth.rs" },
           "line": { "type": "integer", "minimum": 1, "description": "1-based line number in the new version of the file" },
@@ -32,7 +32,7 @@ pub const REVIEW_JSON_SCHEMA: &str = r#"{
           "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
           "title": { "type": "string" },
           "body": { "type": "string" },
-          "suggestion": { "type": "string" }
+          "suggestion": { "type": ["string","null"] }
         }
       }
     }
@@ -43,7 +43,6 @@ pub const REVIEW_JSON_SCHEMA: &str = r#"{
 pub struct ReviewOutput {
     pub summary: String,
     pub verdict: String,
-    #[serde(default)]
     pub findings: Vec<Finding>,
 }
 
@@ -93,18 +92,54 @@ pub fn run_reviewer(
         BackendKind::Custom => run_custom(spec, worktree, prompt_file, schema_path)?,
     };
 
-    parse_review_output(&raw_stdout).with_context(|| {
-        let preview: String = raw_stdout.chars().take(600).collect();
-        format!("failed to parse structured review JSON from output: {preview}")
-    })
+    parse_review_output(&raw_stdout).context("invalid structured review from backend")
 }
 
-fn run_agy(
-    spec: &RunnerSpec,
-    worktree: &Path,
-    prompt: &str,
-    schema_path: &Path,
-) -> Result<String> {
+// Use files instead of blocking on pipes. A verbose CLI cannot deadlock the
+// parent or keep it waiting for EOF from an inherited pipe after a timeout.
+fn execute(cmd: &mut Command, seconds: u64, input: Option<&str>) -> Result<String> {
+    use std::time::{Duration, Instant};
+    let mut stdout = tempfile::tempfile()?;
+    cmd.stdout(stdout.try_clone()?).stderr(Stdio::null());
+    if let Some(input) = input {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(input.as_bytes())?;
+        file.rewind()?;
+        cmd.stdin(file);
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let started = Instant::now();
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Cannot start {:?}", cmd.get_program()))?;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            anyhow::ensure!(
+                status.success(),
+                "{:?} exited with {status}. Check authentication and model settings.",
+                cmd.get_program()
+            );
+            break;
+        }
+        if started.elapsed() >= Duration::from_secs(seconds) {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("Review timed out after {seconds}s");
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    anyhow::ensure!(
+        stdout.metadata()?.len() <= 4 * 1024 * 1024,
+        "Review exceeds 4 MiB"
+    );
+    stdout.rewind()?;
+    let mut raw = String::new();
+    stdout.take(4 * 1024 * 1024).read_to_string(&mut raw)?;
+    Ok(raw)
+}
+
+fn run_agy(spec: &RunnerSpec, worktree: &Path, prompt: &str, schema_path: &Path) -> Result<String> {
     let mut cmd = Command::new(&spec.bin);
     cmd.current_dir(worktree)
         .arg("-p")
@@ -126,20 +161,7 @@ fn run_agy(
         }
     }
 
-    let out = cmd
-        .output()
-        .with_context(|| format!("failed to spawn agy binary `{}`", spec.bin))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        bail!(
-            "agy exited with {}: stderr={} stdout={}",
-            out.status,
-            stderr.trim(),
-            stdout.chars().take(400).collect::<String>()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    execute(&mut cmd, spec.timeout_secs, None)
 }
 
 fn run_codex(
@@ -149,55 +171,36 @@ fn run_codex(
     schema_path: &Path,
 ) -> Result<String> {
     let mut cmd = Command::new(&spec.bin);
-    cmd.current_dir(worktree)
-        .args(["exec", "--model", &spec.model, "--output-schema"])
+    cmd.current_dir(worktree).arg("exec");
+    if spec.model != "default" {
+        cmd.args(["--model", &spec.model]);
+    }
+    if let Some(effort) = spec.effort.as_ref().filter(|s| !s.trim().is_empty()) {
+        cmd.arg("-c").arg(format!(
+            "model_reasoning_effort={}",
+            serde_json::to_string(effort)?
+        ));
+    }
+    cmd.arg("--output-schema")
         .arg(schema_path)
-        .args(["--sandbox", "read-only", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed to spawn codex binary `{}`", spec.bin))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(prompt.as_bytes())?;
-    }
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        bail!(
-            "codex exited with {}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        .args(["--sandbox", "read-only", "-"]);
+    execute(&mut cmd, spec.timeout_secs, Some(prompt))
 }
 
 fn run_claude(spec: &RunnerSpec, worktree: &Path, prompt: &str) -> Result<String> {
-    let out = Command::new(&spec.bin)
-        .current_dir(worktree)
-        .args([
-            "-p",
-            prompt,
-            "--model",
-            &spec.model,
-            "--output-format",
-            "json",
-            "--json-schema",
-            REVIEW_JSON_SCHEMA,
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("failed to spawn claude binary `{}`", spec.bin))?;
-    if !out.status.success() {
-        bail!(
-            "claude exited with {}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+    let mut cmd = Command::new(&spec.bin);
+    cmd.current_dir(worktree).args([
+        "-p",
+        prompt,
+        "--output-format",
+        "json",
+        "--json-schema",
+        REVIEW_JSON_SCHEMA,
+    ]);
+    if spec.model != "default" {
+        cmd.args(["--model", &spec.model]);
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    execute(&mut cmd, spec.timeout_secs, None)
 }
 
 fn run_custom(
@@ -215,24 +218,52 @@ fn run_custom(
             .replace("{worktree}", &worktree.to_string_lossy())
     };
     let program = replace(&spec.custom_command[0]);
-    let args: Vec<String> = spec.custom_command[1..].iter().map(|a| replace(a)).collect();
-    let out = Command::new(&program)
-        .current_dir(worktree)
-        .args(&args)
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("failed to spawn custom reviewer `{}`", program))?;
-    if !out.status.success() {
-        bail!(
-            "custom reviewer exited with {}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    let args: Vec<String> = spec.custom_command[1..]
+        .iter()
+        .map(|a| replace(a))
+        .collect();
+    execute(
+        Command::new(&program).current_dir(worktree).args(&args),
+        spec.timeout_secs,
+        None,
+    )
 }
 
 pub fn parse_review_output(raw: &str) -> Result<ReviewOutput> {
+    let out = decode(raw)?;
+    fn text(s: &str) -> bool {
+        !s.trim().is_empty()
+            && !s
+                .chars()
+                .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+    }
+    anyhow::ensure!(
+        text(&out.summary)
+            && matches!(
+                out.verdict.as_str(),
+                "approve" | "comment" | "request_changes"
+            ),
+        "Invalid summary or verdict"
+    );
+    for f in &out.findings {
+        anyhow::ensure!(
+            matches!(f.severity.as_str(), "critical" | "high" | "medium" | "low")
+                && (0.0..=1.0).contains(&f.confidence)
+                && f.line > 0
+                && text(&f.title)
+                && text(&f.body)
+                && text(&f.path)
+                && !f.path.starts_with(['/', char::from(92)])
+                && !f.path.split(['/', char::from(92)]).any(|part| part == "..")
+                && f.suggestion
+                    .as_deref()
+                    .is_none_or(|s| s.is_empty() || text(s)),
+            "Invalid finding in reviewer output"
+        );
+    }
+    Ok(out)
+}
+fn decode(raw: &str) -> Result<ReviewOutput> {
     let trimmed = raw.trim();
     if let Ok(direct) = serde_json::from_str::<ReviewOutput>(trimmed) {
         return Ok(direct);
@@ -318,5 +349,34 @@ mod tests {
         assert_eq!(out.findings.len(), 1);
         assert_eq!(out.findings[0].line, 42);
         assert_eq!(out.findings[0].severity, "high");
+    }
+}
+#[cfg(test)]
+mod validation {
+    use super::*;
+    #[test]
+    fn rejects_incomplete_or_invalid_structured_reviews() {
+        let mut sample: serde_json::Value =
+            serde_json::from_str(include_str!("../examples/review.json")).unwrap();
+        for (field, value) in [
+            ("line", serde_json::json!(0)),
+            ("confidence", serde_json::json!(1.1)),
+            ("severity", "urgent".into()),
+            ("path", "../outside".into()),
+        ] {
+            let mut other = sample.clone();
+            other["findings"][0][field] = value;
+            assert!(parse_review_output(&other.to_string()).is_err());
+        }
+        sample.as_object_mut().unwrap().remove("findings");
+        assert!(parse_review_output(&sample.to_string()).is_err());
+    }
+    #[test]
+    #[cfg(unix)]
+    fn times_out_a_blocked_backend() {
+        assert!(execute(Command::new("sleep").arg("10"), 0, None)
+            .unwrap_err()
+            .to_string()
+            .contains("timed out"));
     }
 }
