@@ -3,7 +3,13 @@ use crate::{github::PrDetail, review::ReviewEngine};
 use anyhow::{bail, ensure, Result};
 use std::process::Command;
 
-pub fn check(engine: &ReviewEngine, base: &str, json: bool, fail_on: Option<&str>) -> Result<bool> {
+pub fn check(
+    engine: &ReviewEngine,
+    repo: &str,
+    base: &str,
+    json: bool,
+    fail_on: Option<&str>,
+) -> Result<bool> {
     let git = |args: &[&str]| -> Result<String> {
         let output = crate::process::run(
             Command::new(&engine.cfg.github.git_bin)
@@ -91,7 +97,7 @@ pub fn check(engine: &ReviewEngine, base: &str, json: bool, fail_on: Option<&str
             .filter(|l| l.starts_with('-') && !l.starts_with("--- "))
             .count() as u64,
     };
-    let mut d = engine.analyze("local", &detail, &diff, &path)?;
+    let mut d = engine.analyze(repo, &detail, &diff, &path)?;
     d.filter(&Default::default(), engine.cfg.reviewer.max_comments);
     if json {
         println!("{}", serde_json::to_string_pretty(&d)?);

@@ -8,6 +8,9 @@ pub struct DiffMap {
     files: Vec<String>,
     snippets: HashMap<String, HashMap<u32, String>>,
     additions: Vec<String>,
+    // Both sides matter: the removed function may no longer have a definition in HEAD.
+    pub(crate) edited: HashMap<String, Vec<u32>>,
+    pub(crate) removed: HashMap<String, Vec<u32>>,
 }
 
 /// A successful transport exit can still return a partial diff. Verify
@@ -84,10 +87,12 @@ impl DiffMap {
             }
         };
         let mut file: Option<(String, &mut HashMap<u32, String>)> = None;
+        let mut old_file: Option<String> = None;
         let mut hunk: Option<Hunk> = None;
         for line in diff.lines() {
             if let Some(paths) = line.strip_prefix("diff --git ") {
                 file = None;
+                old_file = None;
                 hunk = None;
                 // A binary or mode-only patch may have no ---/+++ headers.
                 // If the two paths differ, wait for the rename/copy headers.
@@ -105,6 +110,15 @@ impl DiffMap {
                     continue;
                 }
                 if !active.done() {
+                    if line.starts_with('-') {
+                        if let Some(path) = &old_file {
+                            result
+                                .removed
+                                .entry(path.clone())
+                                .or_default()
+                                .push(active.next_old);
+                        }
+                    }
                     let Some(new_line) = active.consume(line) else {
                         continue;
                     };
@@ -112,6 +126,13 @@ impl DiffMap {
                         continue;
                     };
                     let text = &line[1..];
+                    if line.starts_with('+') {
+                        result
+                            .edited
+                            .entry(path.clone())
+                            .or_default()
+                            .push(new_line);
+                    }
                     if line.starts_with('+') && result.additions.len() < 50 {
                         let text = text.trim();
                         if (8..=180).contains(&text.len()) && path.len() <= 160 {
@@ -131,7 +152,8 @@ impl DiffMap {
                 });
             } else if let Some(raw) = line.strip_prefix("--- ") {
                 file = None;
-                if let Some(path) = clean_diff_path(raw, "a/") {
+                old_file = clean_diff_path(raw, "a/");
+                if let Some(path) = old_file.clone() {
                     remember(path);
                 }
             } else if let Some(path) = ["rename from ", "rename to ", "copy from ", "copy to "]
@@ -202,7 +224,7 @@ fn same_path(paths: &str) -> Option<String> {
     (a == b).then_some(a)
 }
 
-fn clean_diff_path(raw: &str, prefix: &str) -> Option<String> {
+pub(crate) fn clean_diff_path(raw: &str, prefix: &str) -> Option<String> {
     let raw = raw.split('\t').next()?;
     if raw == "/dev/null" {
         return None;
@@ -241,14 +263,15 @@ fn clean_diff_path(raw: &str, prefix: &str) -> Option<String> {
     (!path.is_empty() && !path.contains('\0')).then(|| path.to_owned())
 }
 
-struct Hunk {
+pub(crate) struct Hunk {
     old_remaining: u32,
     new_remaining: u32,
     next_new: u32,
+    pub(crate) next_old: u32,
 }
 
 impl Hunk {
-    fn parse(header: &str) -> Option<Self> {
+    pub(crate) fn parse(header: &str) -> Option<Self> {
         fn range(token: &str) -> Option<(u32, u32)> {
             let (start, count) = token.split_once(',').unwrap_or((token, "1"));
             let start: u32 = start.parse().ok()?;
@@ -262,26 +285,28 @@ impl Hunk {
             Some((start, count))
         }
         let mut words = header.strip_prefix("@@ ")?.split_whitespace();
-        let (_, old_remaining) = range(words.next()?.strip_prefix('-')?)?;
+        let (next_old, old_remaining) = range(words.next()?.strip_prefix('-')?)?;
         let (next_new, new_remaining) = range(words.next()?.strip_prefix('+')?)?;
         if words.next()? != "@@" {
             return None;
         }
         Some(Self {
             old_remaining,
+            next_old,
             new_remaining,
             next_new,
         })
     }
 
-    fn done(&self) -> bool {
+    pub(crate) fn done(&self) -> bool {
         self.old_remaining == 0 && self.new_remaining == 0
     }
 
-    fn consume(&mut self, line: &str) -> Option<u32> {
+    pub(crate) fn consume(&mut self, line: &str) -> Option<u32> {
         let prefix = *line.as_bytes().first()?;
         if matches!(prefix, b'-' | b' ') {
             self.old_remaining = self.old_remaining.checked_sub(1)?;
+            self.next_old = self.next_old.saturating_add(1);
         }
         if !matches!(prefix, b'+' | b' ') {
             return None;

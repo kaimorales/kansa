@@ -22,6 +22,7 @@ impl std::fmt::Display for ModelFailure {
 impl std::error::Error for ModelFailure {}
 
 pub struct ReviewEngine {
+    pub evidence_dir: std::path::PathBuf,
     pub cfg: Config,
     pub gh: GithubClient,
     pub git: GitWorkspace,
@@ -39,7 +40,13 @@ impl ReviewEngine {
             &data_dir,
         )?;
         let db = StateDb::open(&data_dir.join("verdict.db"))?;
-        Ok(Self { cfg, gh, git, db })
+        Ok(Self {
+            cfg,
+            gh,
+            git,
+            db,
+            evidence_dir: data_dir,
+        })
     }
 
     // Serialize commands that can submit reviews in this store.
@@ -427,25 +434,66 @@ impl ReviewEngine {
 
         let data_dir = std::path::absolute(self.cfg.data_dir())?;
         let schema_path = ensure_schema_file(&data_dir)?;
-        let prompt_file = verdict_dir.join("prompt.md");
 
-        let memory = if self.cfg.reviewer.history_context && !diff_map.changed_files().is_empty() {
-            crate::context::inspect(
-                &self.cfg.github.git_bin,
-                path,
-                &detail.base_ref_oid,
-                diff_map.changed_files(),
-                Some(diff),
-            )
-            .unwrap_or_else(|e| {
-                warn!(error=%e,"History unavailable. Reviewing checkout and diff.");
+        let mut memory =
+            if self.cfg.reviewer.history_context && !diff_map.changed_files().is_empty() {
+                crate::context::inspect(
+                    &self.cfg.github.git_bin,
+                    path,
+                    &detail.base_ref_oid,
+                    diff_map.changed_files(),
+                    Some(diff),
+                )
+                .unwrap_or_else(|e| {
+                    warn!(error=%e,"History unavailable. Reviewing checkout and diff.");
+                    String::new()
+                })
+            } else {
                 String::new()
-            })
+            };
+        let cfg = &self.cfg.reviewer;
+        if cfg.history_context {
+            if cfg.syntax_index {
+                match crate::index::inspect(
+                    &self.cfg.github.git_bin,
+                    path,
+                    &self.evidence_dir,
+                    diff_map.changed_files(),
+                    Some((&diff_map, &detail.base_ref_oid)),
+                ) {
+                    Ok(index) => {
+                        info!(
+                            parsed = index.parsed,
+                            reused = index.reused,
+                            skipped = index.skipped,
+                            "Syntax index"
+                        );
+                        if !index.text.is_empty() {
+                            memory.push('\n');
+                            memory.push_str(&index.text);
+                        }
+                    }
+                    Err(e) => warn!(error=%e,"Syntax index unavailable. Using history and patch."),
+                }
+            }
+            if repo != "local" {
+                match crate::feedback::recall(&self.evidence_dir, repo, diff_map.changed_files()) {
+                    Ok(notes) if !notes.is_empty() => {
+                        memory.push('\n');
+                        memory.push_str(&notes);
+                    }
+                    Err(e) => warn!(error=%e,"Feedback unavailable"),
+                    _ => {}
+                }
+            }
+        }
+        let plan = if cfg.targeted_checks {
+            crate::investigations::plan(diff)
         } else {
-            String::new()
+            vec![]
         };
-        if !memory.is_empty() {
-            info!("Found relevant repository history or reference lines");
+        for task in &plan {
+            info!(focus = task.name, "Selected investigation");
         }
         let prompt = build_review_prompt(
             repo,
@@ -472,12 +520,21 @@ impl ReviewEngine {
             model = %primary_spec.model,
             "running primary review"
         );
-        let mut output = run_reviewer(&primary_spec, path, &prompt, &schema_path, &prompt_file)
-            .context("primary reviewer failed")
-            .context(ModelFailure)?;
+        let (mut output, panel_label) = crate::panel::run(
+            &primary_spec,
+            path,
+            &schema_path,
+            &prompt,
+            &plan,
+            cfg.specialists,
+            cfg.judge_model.as_deref(),
+        )
+        .context("primary reviewer failed")
+        .context(ModelFailure)?;
 
         let mut model_label =
             format_model_label(&primary_spec.model, primary_spec.effort.as_deref());
+        model_label.push_str(&panel_label);
         let mut escalated = false;
 
         if self.should_escalate(&output, &diff_map)? {

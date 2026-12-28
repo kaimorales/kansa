@@ -89,6 +89,14 @@ pub struct ReviewerConfig {
     pub suppress_repeats: bool,
     #[serde(default = "default_true")]
     pub history_context: bool,
+    #[serde(default = "default_true")]
+    pub syntax_index: bool,
+    #[serde(default = "default_true")]
+    pub targeted_checks: bool,
+    #[serde(default)]
+    pub specialists: usize,
+    #[serde(default)]
+    pub judge_model: Option<String>,
     #[serde(default)]
     pub extra_instructions: String,
     #[serde(default)]
@@ -269,6 +277,22 @@ impl Config {
                 && (!cfg.escalation.enabled || cfg.escalation.timeout_secs > 0),
             "Reviewer timeouts must be positive"
         );
+        anyhow::ensure!(
+            cfg.reviewer.specialists <= 3,
+            "reviewer.specialists must be between 0 and 3"
+        );
+        anyhow::ensure!(
+            cfg.reviewer.specialists == 0 || cfg.reviewer.targeted_checks,
+            "specialists require targeted_checks"
+        );
+        if let Some(model) = &cfg.reviewer.judge_model {
+            anyhow::ensure!(
+                cfg.reviewer.specialists > 0
+                    && !model.trim().is_empty()
+                    && cfg.reviewer.backend != BackendKind::Custom,
+                "judge_model needs specialists and a named CLI backend"
+            );
+        }
         // A backend specified without a binary should use that backend's CLI.
         for (name, backend, bin) in [
             ("reviewer", cfg.reviewer.backend, &mut cfg.reviewer.bin),

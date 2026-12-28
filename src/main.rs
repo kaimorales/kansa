@@ -2,14 +2,19 @@ mod config;
 mod context;
 mod decision;
 mod diff;
+mod feedback;
 mod git;
 mod github;
+mod index;
+mod investigations;
 mod local;
+mod panel;
 mod process;
 
 mod review;
 mod runner;
 mod state;
+mod syntax;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
@@ -39,6 +44,9 @@ struct Cli {
 enum Commands {
     /// Review the committed branch locally, with no GitHub requests or posts
     Check {
+        /// Explicit owner/repo for matching local human feedback
+        #[arg(long)]
+        repo: Option<String>,
         /// Compare from the merge base of this ref and HEAD
         #[arg(long, default_value = "main")]
         base: String,
@@ -48,6 +56,8 @@ enum Commands {
         #[arg(long,value_parser=["critical","high","medium","low"])]
         fail_on: Option<String>,
     },
+    /// Add, list or remove human review feedback in the local data store
+    Feedback(feedback::FeedbackArgs),
     /// Trace earlier fixes and references for tracked files, from the repo root
     Context {
         #[arg(required = true)]
@@ -126,15 +136,32 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Feedback(args) => {
+            let (cfg, _) = Config::load(cli.config.as_deref())?;
+            feedback::run(&cfg.data_dir(), args)
+        }
         Commands::Check {
+            repo,
             base,
             json,
             fail_on,
         } => {
             let (mut cfg, _) = Config::load(cli.config.as_deref())?;
+            if let Some(name) = &repo {
+                parse_pr_target(&format!("{name}#1"))?;
+            }
+            let evidence_dir = std::path::absolute(cfg.data_dir())?;
             let tmp = tempfile::tempdir()?;
             cfg.storage.data_dir = tmp.path().display().to_string();
-            let fail = local::check(&ReviewEngine::new(cfg)?, &base, json, fail_on.as_deref())?;
+            let mut engine = ReviewEngine::new(cfg)?;
+            engine.evidence_dir = evidence_dir;
+            let fail = local::check(
+                &engine,
+                repo.as_deref().unwrap_or("local"),
+                &base,
+                json,
+                fail_on.as_deref(),
+            )?;
             drop(tmp);
             if fail {
                 std::process::exit(2)
@@ -143,7 +170,20 @@ fn main() -> Result<()> {
         }
         Commands::Context { files } => {
             let leads = context::inspect("git", std::path::Path::new("."), "HEAD", &files, None)?;
-            if leads.is_empty() {
+            let store = if let Some(path) = cli.config.as_deref() {
+                Config::load(Some(path))?.0.data_dir()
+            } else {
+                config::default_data_dir()
+            };
+            let index = index::inspect("git", std::path::Path::new("."), &store, &files, None)?;
+            println!(
+                "Syntax index: {} parsed, {} reused, {} skipped",
+                index.parsed, index.reused, index.skipped
+            );
+            if !index.text.is_empty() {
+                println!("{}", index.text);
+            }
+            if leads.is_empty() && index.text.is_empty() {
                 println!("No related history or references found.");
             } else {
                 println!("{leads}");

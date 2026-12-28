@@ -1,0 +1,477 @@
+//! Syntax-only leads. Names are intentionally unqualified and may refer to
+//! different symbols in different scopes.
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::ops::ControlFlow;
+use std::path::Path;
+use tree_sitter::{Language, Node, ParseOptions, Parser, TreeCursor};
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Facts {
+    pub definitions: Vec<Definition>,
+    pub references: Vec<Reference>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Definition {
+    pub name: String,
+    pub start: u32,
+    pub end: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Reference {
+    pub name: String,
+    pub line: u32,
+    pub caller: Option<String>,
+    pub call: bool,
+}
+
+fn grammar(path: &str) -> Option<(&'static str, Language)> {
+    let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "rs" => ("rust", tree_sitter_rust::LANGUAGE.into()),
+        "py" | "pyi" | "pyw" => ("python", tree_sitter_python::LANGUAGE.into()),
+        "go" => ("go", tree_sitter_go::LANGUAGE.into()),
+        "js" | "jsx" | "mjs" | "cjs" => ("javascript", tree_sitter_javascript::LANGUAGE.into()),
+        "ts" | "mts" | "cts" => (
+            "typescript",
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        ),
+        "tsx" => ("tsx", tree_sitter_typescript::LANGUAGE_TSX.into()),
+        _ => return None,
+    })
+}
+
+pub fn language(path: &str) -> Option<&'static str> {
+    grammar(path).map(|(name, _)| name)
+}
+
+const MAX_BYTES: usize = 512 * 1024;
+const MAX_DEFINITIONS: usize = 1024;
+const MAX_REFERENCES: usize = 4096;
+
+pub fn parse(path: &str, bytes: &[u8]) -> Option<Facts> {
+    let (_, lang) = grammar(path)?;
+    if bytes.len() > MAX_BYTES || bytes.contains(&0) {
+        return None;
+    }
+    let source = std::str::from_utf8(bytes).ok()?;
+    // Ambiguous or malformed syntax can take much more work than its size
+    // suggests. Limit parser operations independently of machine speed.
+    let mut checks = 0;
+    let mut budget = |_: &tree_sitter::ParseState| {
+        checks += 1;
+        if checks > 30_000 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    thread_local! {
+        static PARSER: RefCell<Parser> = RefCell::new(Parser::new());
+    }
+    let tree = PARSER.with_borrow_mut(|parser| {
+        // Don't resume a previous file that exhausted its budget.
+        parser.reset();
+        parser.set_language(&lang).ok()?;
+        parser.parse_with_options(
+            &mut |i, _| bytes.get(i..).unwrap_or_default(),
+            None,
+            Some(ParseOptions::new().progress_callback(&mut budget)),
+        )
+    })?;
+    let mut facts = Facts::default();
+    facts.visit(&mut tree.walk(), source, None, Role::Use, 0);
+    Some(facts)
+}
+
+fn identifier<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    if !matches!(
+        node.kind(),
+        "identifier"
+            | "type_identifier"
+            | "field_identifier"
+            | "property_identifier"
+            | "private_property_identifier"
+            | "shorthand_property_identifier"
+    ) || !(1..=128).contains(&node.byte_range().len())
+    {
+        return None;
+    }
+    source.get(node.byte_range()).filter(|name| *name != "_")
+}
+
+fn definition(node: Node<'_>, top_level: bool) -> Option<Node<'_>> {
+    let field = match node.kind() {
+        "function_item"
+        | "function_signature_item"
+        | "struct_item"
+        | "enum_item"
+        | "union_item"
+        | "trait_item"
+        | "type_item"
+        | "mod_item"
+        | "const_item"
+        | "static_item"
+        | "macro_definition"
+        | "class_definition"
+        | "function_definition"
+        | "function_declaration"
+        | "method_declaration"
+        | "method_elem"
+        | "type_spec"
+        | "type_alias"
+        | "class_declaration"
+        | "abstract_class_declaration"
+        | "interface_declaration"
+        | "enum_declaration"
+        | "type_alias_declaration"
+        | "generator_function_declaration"
+        | "method_definition"
+        | "method_signature"
+        | "abstract_method_signature"
+        | "function_signature" => "name",
+        "const_spec" | "var_spec" | "variable_declarator" if top_level => "name",
+        "assignment" if top_level => "left",
+        "variable_declarator"
+        | "pair"
+        | "field_definition"
+        | "public_field_definition"
+        | "assignment_expression"
+        | "assignment" => {
+            let (name, value) = match node.kind() {
+                "pair" => ("key", "value"),
+                "field_definition" => ("property", "value"),
+                "assignment_expression" | "assignment" => ("left", "right"),
+                _ => ("name", "value"),
+            };
+            if !matches!(
+                node.child_by_field_name(value)?.kind(),
+                "arrow_function" | "function_expression" | "generator_function" | "lambda"
+            ) {
+                return None;
+            }
+            name
+        }
+        _ => return None,
+    };
+    node.child_by_field_name(field)
+}
+
+fn declared_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    let name = match node.kind() {
+        "member_expression" => node.child_by_field_name("property")?,
+        _ => node,
+    };
+    identifier(name, source)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    Use,
+    Call,
+    Tag,
+    Binding,
+}
+
+// Follow only the terminal name of a callee through selectors, qualified
+// paths and generics. Arguments and receivers remain ordinary references.
+fn child_role(parent: &str, field: &str, role: Role) -> Role {
+    match (parent, field) {
+        ("call" | "call_expression", "function")
+        | ("new_expression", "constructor")
+        | ("macro_invocation", "macro") => Role::Call,
+        ("jsx_opening_element" | "jsx_self_closing_element", "name") => Role::Tag,
+        ("member_expression", "property") if role == Role::Tag => Role::Call,
+        ("field_expression" | "selector_expression", "field")
+        | ("attribute", "attribute")
+        | ("member_expression", "property")
+        | ("generic_function" | "instantiation_expression", "function")
+        | ("scoped_identifier", "name")
+        | ("parenthesized_expression" | "non_null_expression", "")
+        | (
+            "expression_list" | "tuple_pattern" | "array_pattern" | "list_pattern" | "pattern_list",
+            "",
+        ) => role,
+        ("parameters" | "formal_parameters" | "lambda_parameters" | "closure_parameters", "")
+        | (
+            "typed_parameter" | "rest_pattern" | "list_splat_pattern" | "dictionary_splat_pattern",
+            "",
+        )
+        | ("arrow_function" | "catch_clause", "parameter")
+        | (
+            "for_in_clause"
+            | "for_statement"
+            | "for_in_statement"
+            | "assignment"
+            | "assignment_pattern"
+            | "short_var_declaration"
+            | "range_clause",
+            "left",
+        )
+        | ("pair" | "pair_pattern", "key")
+        | ("pair_pattern", "value")
+        | ("jsx_attribute", "")
+        | ("field_definition", "property")
+        | ("field_initializer", "field")
+        | (_, "pattern" | "alias") => Role::Binding,
+        (
+            "generic_type"
+            | "nested_type_identifier"
+            | "scoped_type_identifier"
+            | "qualified_type"
+            | "struct_expression",
+            "name",
+        ) => Role::Use,
+        (_, "name") => Role::Binding,
+        _ => Role::Use,
+    }
+}
+
+impl Facts {
+    fn visit(
+        &mut self,
+        cursor: &mut TreeCursor<'_>,
+        source: &str,
+        caller: Option<&str>,
+        role: Role,
+        depth: usize,
+    ) {
+        let node = cursor.node();
+        let kind = node.kind();
+        if depth >= 128
+            || !node.is_named()
+            || matches!(
+                kind,
+                "import_statement"
+                    | "import_from_statement"
+                    | "import_declaration"
+                    | "use_declaration"
+                    | "jsx_closing_element"
+                    | "comment"
+                    | "line_comment"
+                    | "block_comment"
+                    | "attribute_item"
+            )
+        {
+            return;
+        }
+        if let Some(name) = identifier(node, source) {
+            let call = match role {
+                Role::Binding => return,
+                Role::Use => false,
+                // Lowercase JSX names refer to intrinsic tags like <div>.
+                Role::Tag if name.as_bytes()[0].is_ascii_lowercase() => return,
+                Role::Tag | Role::Call => true,
+            };
+            // Reserve the final quarter of a busy file's budget for calls.
+            let limit = if call {
+                MAX_REFERENCES
+            } else {
+                MAX_REFERENCES * 3 / 4
+            };
+            if self.references.len() < limit {
+                self.references.push(Reference {
+                    name: name.to_owned(),
+                    line: node.start_position().row as u32 + 1,
+                    caller: caller.map(str::to_owned),
+                    call,
+                });
+            }
+            return;
+        }
+        let declared = definition(node, caller.is_none());
+        let mut scope = caller;
+        if let Some(name) = declared.and_then(|n| declared_name(n, source)) {
+            scope = Some(name);
+            if self.definitions.len() < MAX_DEFINITIONS {
+                let end = node.end_position();
+                self.definitions.push(Definition {
+                    name: name.to_owned(),
+                    start: node.start_position().row as u32 + 1,
+                    end: end.row as u32 + u32::from(end.column != 0),
+                });
+            }
+        }
+        if cursor.goto_first_child() {
+            loop {
+                let field = cursor.field_name().unwrap_or_default();
+                if Some(cursor.node()) != declared {
+                    self.visit(
+                        cursor,
+                        source,
+                        scope,
+                        child_role(kind, field, role),
+                        depth + 1,
+                    );
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+            cursor.goto_parent();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn calls(facts: &Facts) -> Vec<(&str, u32, Option<&str>)> {
+        facts
+            .references
+            .iter()
+            .filter(|r| r.call)
+            .map(|r| (r.name.as_str(), r.line, r.caller.as_deref()))
+            .collect()
+    }
+
+    #[test]
+    fn rust_paths_generics_and_methods() {
+        let src = r#"struct Request {}
+impl Request {
+    fn run(&self, client: Client) {
+        // pretend();
+        let result = config::load::<Settings>("pretend()");
+        client.send(result);
+    }
+}"#;
+        let facts = parse("lib.rs", src.as_bytes()).unwrap();
+        assert_eq!(
+            facts
+                .definitions
+                .iter()
+                .map(|d| (d.name.as_str(), d.start, d.end))
+                .collect::<Vec<_>>(),
+            [("Request", 1, 1), ("run", 3, 7)]
+        );
+        assert_eq!(
+            calls(&facts),
+            [("load", 5, Some("run")), ("send", 6, Some("run"))]
+        );
+        assert!(facts
+            .references
+            .iter()
+            .any(|r| r.name == "Settings" && !r.call));
+        assert!(!facts
+            .references
+            .iter()
+            .any(|r| matches!(r.name.as_str(), "pretend" | "run")));
+    }
+
+    #[test]
+    fn python_nested_definitions_restore_enclosing_caller() {
+        let src = r#"class Server:
+    def start(self, client: Client):
+        def nested():
+            client.connect()
+        nested()
+        return f"pretend() {status()}"
+"#;
+        let facts = parse("api.py", src.as_bytes()).unwrap();
+        assert_eq!(
+            calls(&facts),
+            [
+                ("connect", 4, Some("nested")),
+                ("nested", 5, Some("start")),
+                ("status", 6, Some("start"))
+            ]
+        );
+        assert_eq!(
+            facts
+                .references
+                .iter()
+                .filter(|r| !r.call)
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Client", "client"]
+        );
+    }
+
+    #[test]
+    fn go_method_receiver_and_type_references() {
+        let src = b"package api\ntype Service struct{}\nfunc (s Service) Run(input *Message) {\n s.Send(input)\n}";
+        let facts = parse("api.go", src).unwrap();
+        assert_eq!(facts.definitions.len(), 2);
+        assert_eq!(calls(&facts), [("Send", 4, Some("Run"))]);
+        assert!(facts
+            .references
+            .iter()
+            .any(|r| r.name == "Message" && !r.call));
+    }
+
+    #[test]
+    fn js_arrows_and_typescript_methods() {
+        let js = parse("index.mjs", b"const handle = x => service.open(x);").unwrap();
+        assert_eq!(calls(&js), [("open", 1, Some("handle"))]);
+        assert_eq!(js.references.len(), 3);
+        let ts = parse("api.ts", b"class API { send(data: Data) { const body = build(data); return new Response(body); } }").unwrap();
+        assert_eq!(
+            calls(&ts),
+            [("build", 1, Some("send")), ("Response", 1, Some("send"))]
+        );
+        assert!(ts.references.iter().any(|r| r.name == "Data" && !r.call));
+    }
+
+    #[test]
+    fn assigned_methods_are_definitions_not_calls() {
+        let src = b"exports.render = data => build(data); const api = { refresh: () => update() };";
+        let facts = parse("index.cjs", src).unwrap();
+        assert_eq!(
+            calls(&facts),
+            [("build", 1, Some("render")), ("update", 1, Some("refresh"))]
+        );
+        assert_eq!(facts.references.len(), 3);
+    }
+
+    #[test]
+    fn jsx_counts_opening_tags_once() {
+        assert_ne!(language("app.ts"), language("app.tsx"));
+        for path in ["app.jsx", "app.tsx"] {
+            let facts = parse(
+                path,
+                b"export const App = () => <UI.Frame><div><Menu items={load()} /></div></UI.Frame>;",
+            )
+            .unwrap();
+            assert_eq!(
+                calls(&facts),
+                [
+                    ("Frame", 1, Some("App")),
+                    ("Menu", 1, Some("App")),
+                    ("load", 1, Some("App"))
+                ]
+            );
+            assert!(!facts
+                .references
+                .iter()
+                .any(|r| r.name == "items" || r.name == "div"));
+        }
+    }
+
+    #[test]
+    fn skips_invalid_input_and_bounds_work() {
+        assert!(parse("doc.md", b"hello").is_none());
+        assert!(parse("api.rs", b"\0").is_none());
+        assert!(parse("api.rs", b"\xff").is_none());
+        assert!(parse("api.rs", &vec![b' '; MAX_BYTES + 1]).is_none());
+        let nested = format!("{}target(){}", "(".repeat(500), ")".repeat(500));
+        assert!(parse("app.js", nested.as_bytes())
+            .unwrap()
+            .references
+            .is_empty());
+        let facts = parse(
+            "app.js",
+            "function f(){a();b();c();d();e();}\n"
+                .repeat(1200)
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(facts.definitions.len(), MAX_DEFINITIONS);
+        assert_eq!(facts.references.len(), MAX_REFERENCES);
+        let busy = format!("{}deliver()", "x;".repeat(MAX_REFERENCES));
+        let facts = parse("app.js", busy.as_bytes()).unwrap();
+        assert_eq!(calls(&facts), [("deliver", 1, None)]);
+    }
+}
