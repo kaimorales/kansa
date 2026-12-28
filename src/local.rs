@@ -5,10 +5,14 @@ use std::process::Command;
 
 pub fn check(engine: &ReviewEngine, base: &str, json: bool, fail_on: Option<&str>) -> Result<bool> {
     let git = |args: &[&str]| -> Result<String> {
-        let output = Command::new(&engine.cfg.github.git_bin)
-            .args(args)
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .output()?;
+        let output = crate::process::run(
+            Command::new(&engine.cfg.github.git_bin)
+                .args(args)
+                .env("GIT_NO_LAZY_FETCH", "1"),
+            None,
+            std::time::Duration::from_secs(300),
+            64 * 1024 * 1024,
+        )?;
         if !output.status.success() {
             bail!(
                 "git {} failed: {}",

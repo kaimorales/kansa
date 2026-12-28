@@ -2,7 +2,6 @@ use crate::config::BackendKind;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{Read, Seek, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -41,13 +40,16 @@ pub const REVIEW_JSON_SCHEMA: &str = r#"{
 }"#;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReviewOutput {
     pub summary: String,
     pub verdict: String,
+    #[serde(deserialize_with = "findings")]
     pub findings: Vec<Finding>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Finding {
     pub path: String,
     #[serde(deserialize_with = "number")]
@@ -61,6 +63,34 @@ pub struct Finding {
     pub suggestion: Option<String>,
     #[serde(default)]
     pub source_line: Option<String>,
+}
+
+// Serde also accepts positional arrays for structs by default. Reject those
+// even in nested CLI envelopes, so field names cannot silently go missing.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Fields<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Fields<T> {
+            type Value = Object<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        de.deserialize_map(Fields(std::marker::PhantomData))
+    }
+}
+
+fn findings<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<Finding>, D::Error> {
+    let rows = Vec::<Object<Finding>>::deserialize(de)?;
+    Ok(rows.into_iter().map(|Object(row)| row).collect())
 }
 
 // Some local CLIs quote JSON numbers even under a schema. Accept exact
@@ -115,48 +145,22 @@ pub fn run_reviewer(
     parse_review_output(&raw_stdout).context("invalid structured review from backend")
 }
 
-// Use files instead of blocking on pipes. A verbose CLI cannot deadlock the
-// parent or keep it waiting for EOF from an inherited pipe after a timeout.
+const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
+
 fn execute(cmd: &mut Command, seconds: u64, input: Option<&str>) -> Result<String> {
-    use std::time::{Duration, Instant};
-    let mut stdout = tempfile::tempfile()?;
-    cmd.stdout(stdout.try_clone()?).stderr(Stdio::null());
-    if let Some(input) = input {
-        let mut file = tempfile::tempfile()?;
-        file.write_all(input.as_bytes())?;
-        file.rewind()?;
-        cmd.stdin(file);
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    let started = Instant::now();
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("Cannot start {:?}", cmd.get_program()))?;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            anyhow::ensure!(
-                status.success(),
-                "{:?} exited with {status}. Check authentication and model settings.",
-                cmd.get_program()
-            );
-            break;
-        }
-        if started.elapsed() >= Duration::from_secs(seconds) {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("Review timed out after {seconds}s");
-        }
-        std::thread::sleep(Duration::from_millis(40));
-    }
+    let out = crate::process::run(
+        cmd,
+        input.map(str::as_bytes),
+        std::time::Duration::from_secs(seconds),
+        MAX_OUTPUT,
+    )?;
     anyhow::ensure!(
-        stdout.metadata()?.len() <= 4 * 1024 * 1024,
-        "Review exceeds 4 MiB"
+        out.status.success(),
+        "{:?} exited with {}. Check authentication and model settings.",
+        cmd.get_program(),
+        out.status
     );
-    stdout.rewind()?;
-    let mut raw = String::new();
-    stdout.take(4 * 1024 * 1024).read_to_string(&mut raw)?;
-    Ok(raw)
+    String::from_utf8(out.stdout).context("Reviewer output was not UTF-8")
 }
 
 fn run_agy(spec: &RunnerSpec, worktree: &Path, prompt: &str, schema_path: &Path) -> Result<String> {
@@ -265,6 +269,9 @@ pub fn parse_review_output(raw: &str) -> Result<ReviewOutput> {
             ),
         "Invalid summary or verdict"
     );
+    // Verification scans committed source for each citation. Bound the work
+    // independently of the byte limit, even for very terse findings.
+    anyhow::ensure!(out.findings.len() <= 256, "Review exceeds 256 findings");
     for f in &out.findings {
         anyhow::ensure!(
             matches!(f.severity.as_str(), "critical" | "high" | "medium" | "low")
@@ -273,8 +280,17 @@ pub fn parse_review_output(raw: &str) -> Result<ReviewOutput> {
                 && text(&f.title)
                 && text(&f.body)
                 && text(&f.path)
-                && !f.path.starts_with(['/', char::from(92)])
-                && !f.path.split(['/', char::from(92)]).any(|part| part == "..")
+                && f.path.trim() == f.path
+                && !f.path.chars().any(char::is_control)
+                && !f.path.contains('\\')
+                && !f
+                    .path
+                    .split('/')
+                    .any(|part| part.is_empty() || part == "..")
+                && !matches!(f.path.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..])
+                && f.source_line
+                    .as_deref()
+                    .is_none_or(|s| !s.chars().any(|c| c.is_control() && c != '\t'))
                 && f.suggestion
                     .as_deref()
                     .is_none_or(|s| s.is_empty() || text(s)),
@@ -283,64 +299,94 @@ pub fn parse_review_output(raw: &str) -> Result<ReviewOutput> {
     }
     Ok(out)
 }
-fn decode(raw: &str) -> Result<ReviewOutput> {
-    let trimmed = raw.trim();
-    if let Ok(direct) = serde_json::from_str::<ReviewOutput>(trimmed) {
-        return Ok(direct);
-    }
 
-    // Handle CLI JSON envelopes (agy: {"response": "..."}, claude: {"structured_output": ..., "result": "..."}).
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        if let Some(so) = val.get("structured_output") {
-            if let Ok(parsed) = serde_json::from_value::<ReviewOutput>(so.clone()) {
-                return Ok(parsed);
-            }
-        }
-        for key in ["response", "result", "output", "text"] {
-            if let Some(inner) = val.get(key) {
-                if inner.is_object() {
-                    if let Ok(parsed) = serde_json::from_value::<ReviewOutput>(inner.clone()) {
-                        return Ok(parsed);
-                    }
-                } else if let Some(s) = inner.as_str() {
-                    if let Ok(parsed) = extract_json_object(s) {
-                        return Ok(parsed);
-                    }
-                }
-            }
-        }
-    }
-
-    extract_json_object(trimmed)
+// Decode the actual object, never an arbitrary JSON substring of a log,
+// array, incomplete response or error message. Typed fields preserve serde's
+// duplicate-key checks even when the result is nested in a CLI envelope.
+#[derive(Default, Deserialize)]
+#[serde(untagged)]
+enum Payload {
+    Review(Object<ReviewOutput>),
+    Text(String),
+    #[default]
+    #[serde(skip)]
+    Missing,
 }
 
-fn extract_json_object(text: &str) -> Result<ReviewOutput> {
-    let trimmed = text.trim();
-    if let Ok(direct) = serde_json::from_str::<ReviewOutput>(trimmed) {
+#[derive(Deserialize)]
+struct Envelope {
+    #[serde(default)]
+    is_error: bool,
+    error: Option<serde_json::Value>,
+    status: Option<String>,
+    subtype: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    structured_output: Payload,
+    #[serde(default, alias = "output", alias = "text", alias = "response")]
+    result: Payload,
+    #[serde(flatten)]
+    extra: std::collections::HashMap<String, serde::de::IgnoredAny>,
+}
+
+fn unfence(raw: &str) -> &str {
+    let text = raw.trim();
+    if let Some(inner) = text.strip_prefix("```").and_then(|s| s.strip_suffix("```")) {
+        inner.strip_prefix("json").unwrap_or(inner).trim()
+    } else {
+        text
+    }
+}
+
+fn decode(raw: &str) -> Result<ReviewOutput> {
+    let text = unfence(raw);
+    if let Ok(Object(direct)) = serde_json::from_str::<Object<ReviewOutput>>(text) {
         return Ok(direct);
     }
-    // Strip markdown code fences if present.
-    if let Some(start) = trimmed.find("```") {
-        let rest = &trimmed[start + 3..];
-        let body = rest
-            .strip_prefix("json")
-            .unwrap_or(rest)
-            .trim_start_matches(['\r', '\n']);
-        if let Some(end) = body.rfind("```") {
-            if let Ok(parsed) = serde_json::from_str::<ReviewOutput>(body[..end].trim()) {
-                return Ok(parsed);
-            }
-        }
+
+    // A serde diagnostic can quote an entire malformed model answer. Keep
+    // only its location in daemon logs and persisted retry diagnostics.
+    let malformed = |err: serde_json::Error| {
+        anyhow::anyhow!(
+            "Expected one complete review object (line {}, column {})",
+            err.line(),
+            err.column()
+        )
+    };
+    let env: Envelope = serde_json::from_str(text).map_err(malformed)?;
+    anyhow::ensure!(
+        !env.is_error
+            && env.error.is_none()
+            && !env
+                .kind
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+            && [env.status, env.subtype]
+                .into_iter()
+                .flatten()
+                .all(|s| matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "success" | "ok" | "completed"
+                ))
+            && !["summary", "verdict", "findings"]
+                .iter()
+                .any(|k| env.extra.contains_key(*k)),
+        "Reviewer returned an unsuccessful or ambiguous result"
+    );
+    // Claude may also include a prose result alongside structured_output.
+    // Never fall back to that text if structured_output is malformed.
+    let payload = match env.structured_output {
+        Payload::Missing => env.result,
+        structured => structured,
+    };
+    match payload {
+        Payload::Review(Object(review)) => Ok(review),
+        Payload::Text(body) => Ok(serde_json::from_str::<Object<ReviewOutput>>(unfence(&body))
+            .map_err(malformed)?
+            .0),
+        Payload::Missing => bail!("Missing structured review"),
     }
-    // Last-resort balanced brace extraction.
-    if let (Some(first), Some(last)) = (trimmed.find('{'), trimmed.rfind('}')) {
-        if first < last {
-            if let Ok(parsed) = serde_json::from_str::<ReviewOutput>(&trimmed[first..=last]) {
-                return Ok(parsed);
-            }
-        }
-    }
-    bail!("could not locate valid ReviewOutput JSON")
 }
 
 #[cfg(test)]
@@ -383,6 +429,11 @@ mod validation {
             ("confidence", serde_json::json!(1.1)),
             ("severity", "urgent".into()),
             ("path", "../outside".into()),
+            ("path", " /outside".into()),
+            ("path", "src/\ninvalid".into()),
+            ("path", "C:/outside".into()),
+            ("source_line", "first\nsecond".into()),
+            ("extra", "unexpected".into()),
         ] {
             let mut other = sample.clone();
             other["findings"][0][field] = value;
@@ -398,5 +449,101 @@ mod validation {
             .unwrap_err()
             .to_string()
             .contains("timed out"));
+    }
+}
+
+#[cfg(test)]
+mod envelopes {
+    use super::*;
+    use serde_json::json;
+
+    const VALID: &str = r#"{"summary":"OK","verdict":"approve","findings":[]}"#;
+
+    #[test]
+    fn accepts_whole_responses_and_prefers_claude_structured_output() {
+        let review: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        for raw in [
+            VALID.to_owned(),
+            format!("```json\r\n{VALID}\r\n```"),
+            json!({"type":"result", "subtype":"success", "is_error": false, "structured_output":review,"result":"plain text"}).to_string(),
+            json!({"output":review}).to_string(),
+            json!({"text":VALID}).to_string(),
+        ] {
+            assert_eq!(parse_review_output(&raw).unwrap().summary, "OK");
+        }
+    }
+
+    #[test]
+    fn rejects_failed_or_ambiguous_envelopes_even_if_they_contain_valid_json() {
+        for raw in [
+            json!({"type":"error", "result":VALID}),
+            json!({"error":"quota", "result":VALID}),
+            json!({"status":"FAILED", "response":VALID}),
+            json!({"is_error": true,"structured_output":VALID}),
+            json!({"subtype":"error_max_turns","structured_output":VALID}),
+            json!({"status":"pending", "output":VALID}),
+            json!({"response":VALID,"result":VALID}),
+            json!({"structured_output":{"broken":true},"result":VALID}),
+            json!({"structured_output":null,"result":VALID}),
+            json!({"summary":"partial answer","response":VALID}),
+            json!({"result":format!("Partial result: {VALID}")}),
+            json!({"response":["OK","approve",[]]}),
+            json!({"response":r#"["OK","approve",[]]"#}),
+            json!({"summary":"check", "verdict":"comment", "findings":[["f",1,"high",1,"title","body"]]}),
+        ] {
+            assert!(parse_review_output(&raw.to_string()).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn rejects_stray_or_duplicate_objects_and_fields() {
+        let duplicate = VALID.replace("\"findings\":[]", "\"findings\":[{}],\"findings\":[]");
+        for raw in [
+            format!("backend failed: {VALID}"),
+            format!("```json\n{VALID}\n```\ntrailing error"),
+            format!("{VALID}{VALID}"),
+            format!("[{VALID}]"),
+            r#"["good", "approve", []]"#.to_string(),
+            format!("{{\"response\":{duplicate}}}"),
+            duplicate,
+        ] {
+            assert!(parse_review_output(&raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn malformed_answers_stay_out_of_daemon_diagnostics() {
+        let envelope = json!({"result":r#"{"summary": "answer", "verdict": "approve", "findings": "private-repository-text"}"#});
+        let error = parse_review_output(&envelope.to_string()).unwrap_err();
+        assert!(!format!("{error:#}").contains("private-repository-text"));
+    }
+
+    #[test]
+    fn caps_verification_work_independently_of_review_bytes() {
+        let mut sample: serde_json::Value =
+            serde_json::from_str(include_str!("../examples/review.json")).unwrap();
+        let item = sample["findings"][0].clone();
+        sample["findings"] = serde_json::Value::Array(vec![item; 257]);
+        assert!(parse_review_output(&sample.to_string()).is_err());
+        sample["findings"].as_array_mut().unwrap().pop();
+        assert_eq!(
+            parse_review_output(&sample.to_string())
+                .unwrap()
+                .findings
+                .len(),
+            256
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn never_treats_failed_or_oversized_cli_output_as_a_review() {
+        for body in [
+            format!("printf '%s' '{VALID}'; exit 1"),
+            format!("printf '%s' '{VALID}'; head -c 4194304 /dev/zero"),
+            "printf '\\377'".to_owned(),
+        ] {
+            assert!(execute(Command::new("sh").args(["-c", &body]), 5, None).is_err());
+        }
     }
 }

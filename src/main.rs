@@ -5,6 +5,7 @@ mod diff;
 mod git;
 mod github;
 mod local;
+mod process;
 
 mod review;
 mod runner;
