@@ -140,7 +140,13 @@ impl GithubClient {
                     continue;
                 }
                 let repo = row.name_with_owner.to_ascii_lowercase();
-                if !excluded.contains(&repo) {
+                if !excluded.contains(&repo)
+                    && (cfg.only_repos.is_empty()
+                        || cfg
+                            .only_repos
+                            .iter()
+                            .any(|r| r.trim().eq_ignore_ascii_case(&repo)))
+                {
                     allowed.insert(repo);
                 }
             }

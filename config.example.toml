@@ -8,6 +8,9 @@
 # GitHub users and/or organizations whose repositories you want reviewed.
 owners = ["your-username"]
 
+# Limit automatic review to these owner/repository names. Empty watches all eligible repos.
+only_repos = []
+
 # Repos to always skip ("owner/repo").
 exclude_repos = []
 
@@ -74,7 +77,7 @@ max_comments = 10
 # Maximum failed attempts per (repo, pr, head_sha) before skipping.
 max_failures_per_sha = 2
 
-# Post a brief summary comment even when no findings meet min_confidence.
+# Post a brief summary when the model reports no findings at all.
 post_when_clean = false
 
 # Suppress matching findings on consecutive pushes to the same PR.

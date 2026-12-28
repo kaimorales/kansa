@@ -65,6 +65,9 @@ enum Commands {
         /// GitHub login or organization to watch
         #[arg(long)]
         owner: Option<String>,
+        /// Restrict automatic polling to one owner/repository
+        #[arg(long, conflicts_with = "owner")]
+        repo: Option<String>,
         /// Use your installed Codex or Claude CLI with its configured model
         #[arg(long,value_parser=["codex","claude","agy"])]
         backend: Option<String>,
@@ -145,12 +148,17 @@ fn main() -> Result<()> {
         Commands::Init {
             force,
             owner,
+            repo,
             backend,
         } => {
+            if let Some(repo) = repo.as_deref() {
+                parse_pr_target(&format!("{repo}#1"))?;
+            }
             let path = Config::write_example(
                 cli.config.as_deref(),
                 force,
                 owner.as_deref(),
+                repo.as_deref(),
                 backend.as_deref(),
             )?;
             println!("Wrote starter config to {}", path.display());

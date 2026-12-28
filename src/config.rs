@@ -21,6 +21,8 @@ pub struct GithubConfig {
     #[serde(default)]
     pub exclude_repos: Vec<String>,
     #[serde(default)]
+    pub only_repos: Vec<String>,
+    #[serde(default)]
     pub include_forks: bool,
     #[serde(default)]
     pub allow_fork_prs: bool,
@@ -255,6 +257,7 @@ impl Config {
         path: Option<&Path>,
         force: bool,
         owner: Option<&str>,
+        repo: Option<&str>,
         backend: Option<&str>,
     ) -> Result<PathBuf> {
         let cfg_path = path.map(PathBuf::from).unwrap_or_else(default_config_path);
@@ -269,7 +272,13 @@ impl Config {
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
         let mut example = EXAMPLE_CONFIG.to_string();
-        if let Some(owner) = owner {
+        if let Some(repo) = repo {
+            example = example.replace(
+                "only_repos = []",
+                &format!("only_repos = [{}]", toml::Value::String(repo.to_string())),
+            );
+        }
+        if let Some(owner) = owner.or_else(|| repo.and_then(|r| r.split_once('/').map(|s| s.0))) {
             anyhow::ensure!(
                 !owner.is_empty()
                     && !owner.starts_with('-')

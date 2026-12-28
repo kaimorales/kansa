@@ -295,3 +295,27 @@ echo '{"summary":"Broken caller","verdict":"comment","findings":[{"path":"worker
     );
     assert!(!root.join(".verdict").exists());
 }
+
+#[test]
+fn scopes_automatic_review_to_one_repository() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("local.toml");
+    let run = |repo: &str| {
+        cli()
+            .arg("--config")
+            .arg(&path)
+            .args(["init", "--repo", repo, "--backend", "codex"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(!run("org/../other"));
+    assert!(run("acme/payments"));
+    let cfg: toml::Value = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(cfg["github"]["owners"][0].as_str(), Some("acme"));
+    assert_eq!(
+        cfg["github"]["only_repos"][0].as_str(),
+        Some("acme/payments")
+    );
+}
