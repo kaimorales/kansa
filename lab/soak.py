@@ -442,6 +442,33 @@ def bad_model(f):
     check(f.state() == ("posted",) and f.count("posts") == 1, "New head still blocked")
 
 
+def unresolved_trace(f):
+    config = f.path / "config.toml"
+    with config.open("a") as settings:
+        settings.write('trace_mode="verify"\npost_when_clean=true\n')
+    # Preserve the guarded queue operation and add one numeric conversion.
+    (f.repo / "queue.py").write_text(f"def take(jobs):\n{SOURCE} if jobs else None\n\ndef capacity(text):\n    return int(text)\n")
+    f.push("Parse capacity")
+    trace = {"check": "boundaries", "input": "capacity('1')", "intermediate": "int('1')",
+             "expected": "1", "observed": "unclear", "evidence": "queue.py:5",
+             "outcome": "holds", "finding": 0}
+    reply = {"summary": "No findings", "verdict": "approve", "findings": [], "traces": [trace]}
+    f.write("model", reply)
+    f.once()
+    f.once()
+    check(f.count("models") == 2 and not f.count("posts") and f.state() == ("quiet",),
+          "An inconsistent trace was posted, marked clean or reviewed twice")
+    f.push("Confirm the conversion")
+    trace["observed"] = "1"
+    f.write("model", reply)
+    f.once()
+    check(f.count("models") == 4 and f.count("posts") == 1 and f.state() == ("posted",),
+          "An agreeing example did not respect post_when_clean")
+    body = json.loads((f.path / "body").read_text())
+    check(not body.get("comments") and "capacity(" not in body["body"],
+          "Local example leaked into a review")
+
+
 def repeat(f, cycles):
     for i in range(cycles):
         if i:
@@ -490,6 +517,7 @@ def main():
         "oversize + recovery": size,
         "incomplete diff + recovery": incomplete,
         "invalid model output + retry budget": bad_model,
+        "conflicting traces + clean-review settings": unresolved_trace,
         f"{args.cycles} revisions / {args.cycles*2} polls": lambda f: repeat(f, args.cycles),
     }
     if args.daemon_cycles:

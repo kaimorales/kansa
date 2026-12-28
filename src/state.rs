@@ -188,7 +188,11 @@ impl StateDb {
     pub fn finish_quiet(&self, d: &crate::decision::Decision, keys: HashSet<u64>) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         self.remember(&d.repo, d.pr, &serde_json::to_string(&keys)?)?;
-        let status = if d.items.is_empty() { "clean" } else { "quiet" };
+        let status = if d.items.is_empty() && !d.inconclusive() {
+            "clean"
+        } else {
+            "quiet"
+        };
         self.record_success(
             &d.repo,
             d.pr,

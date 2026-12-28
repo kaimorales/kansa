@@ -20,6 +20,7 @@ Each scenario creates a disposable Git repository, an isolated home and a fresh 
 | Oversized diff | A patch larger than the configured limit bypasses the model. A smaller follow-up is eligible. |
 | Missing patches | An empty response, missing file patch or truncated hunk blocks inference. A complete response can retry on the same revision. |
 | Truncated model output | Two failures stop further inference on that head. The next push gets a fresh budget. |
+| Conflicting traces | A claimed success with conflicting values stays quiet with clean posts enabled. A consistent follow-up can post without including local examples. |
 | Repeated polls | Each revision runs the model once. Duplicate polls and unchanged findings across pushes produce no extra submissions. |
 
 For a longer run, increase the number of revisions or include a real, continuously running daemon.
