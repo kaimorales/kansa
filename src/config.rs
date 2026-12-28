@@ -64,9 +64,19 @@ pub enum BackendKind {
     Custom,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum ReviewMode {
+    Fast,
+    Verified,
+    Deep,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewerConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ReviewMode>,
     pub backend: BackendKind,
     #[serde(default = "default_agy_bin")]
     pub bin: String,
@@ -230,8 +240,29 @@ pub fn default_data_dir() -> PathBuf {
         .join("verdict")
 }
 
+impl ReviewerConfig {
+    pub fn peer(&self) -> Option<&str> {
+        if self.mode == Some(ReviewMode::Deep) {
+            Some(&self.model)
+        } else {
+            self.second_model.as_deref()
+        }
+    }
+
+    pub fn verify_all(&self) -> bool {
+        self.mode == Some(ReviewMode::Verified) || self.peer().is_some()
+    }
+}
+
 impl Config {
     pub fn load(path: Option<&Path>) -> Result<(Self, PathBuf)> {
+        Self::load_with_mode(path, None)
+    }
+
+    pub fn load_with_mode(
+        path: Option<&Path>,
+        mode: Option<ReviewMode>,
+    ) -> Result<(Self, PathBuf)> {
         let cfg_path = path.map(PathBuf::from).unwrap_or_else(default_config_path);
         let raw = fs::read_to_string(&cfg_path).with_context(|| {
             format!(
@@ -301,6 +332,23 @@ impl Config {
             !cfg.reviewer.adaptive || cfg.reviewer.history_context,
             "adaptive investigations require history_context"
         );
+        cfg.reviewer.mode = mode.or(cfg.reviewer.mode);
+        if cfg.reviewer.mode.is_some() {
+            let r = &cfg.reviewer;
+            anyhow::ensure!(
+                !r.adaptive && r.specialists == 0 && r.trace_mode == crate::trace::Mode::Off
+                    && r.second_model.is_none() && r.judge_model.is_none() && !cfg.escalation.enabled,
+                "Fixed review modes require adaptive, specialists, trace_mode and escalation off. Remove second_model and judge_model, or omit mode to keep custom routing."
+            );
+        }
+        if cfg.reviewer.mode == Some(ReviewMode::Deep) {
+            let r = &cfg.reviewer;
+            anyhow::ensure!(
+                r.backend != BackendKind::Custom && !r.model.trim().is_empty() && r.model == r.model.trim()
+                    && (r.model != "default" || matches!(r.backend, BackendKind::Codex | BackendKind::Claude)),
+                "deep mode needs a named CLI backend and a model (Codex and Claude also accept default)"
+            );
+        }
         if let Some(model) = &cfg.reviewer.second_model {
             anyhow::ensure!(
                 cfg.reviewer.backend != BackendKind::Custom
@@ -458,6 +506,45 @@ mod tests {
                 err.contains("second_model"),
                 "{backend} {first} {second}: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn starter_configs_accept_each_budget_without_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        for backend in ["codex", "claude", "agy"] {
+            let path = tmp.path().join(backend);
+            Config::write_example(Some(&path), false, None, None, Some(backend)).unwrap();
+            for mode in [ReviewMode::Fast, ReviewMode::Verified, ReviewMode::Deep] {
+                let (cfg, _) = Config::load_with_mode(Some(&path), Some(mode)).unwrap();
+                assert_eq!(cfg.reviewer.mode, Some(mode));
+                assert_eq!(cfg.reviewer.verify_all(), mode != ReviewMode::Fast);
+                assert_eq!(cfg.reviewer.peer().is_some(), mode == ReviewMode::Deep);
+            }
+            assert_eq!(Config::load(Some(&path)).unwrap().0.reviewer.mode, None);
+        }
+    }
+
+    #[test]
+    fn fixed_budgets_reject_custom_routing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        for setting in [
+            "adaptive=true",
+            "specialists=1",
+            "trace_mode='verify'",
+            "second_model='two'",
+            "judge_model='three'",
+            "[escalation]\nenabled=true",
+        ] {
+            fs::write(&path, format!("[github]\nowners=['test']\n[reviewer]\nbackend='codex'\nmodel='one'\n{setting}")).unwrap();
+            for mode in [ReviewMode::Fast, ReviewMode::Verified, ReviewMode::Deep] {
+                let err = Config::load_with_mode(Some(&path), Some(mode)).unwrap_err();
+                assert!(
+                    err.to_string().contains("Fixed review modes"),
+                    "{setting}: {err}"
+                );
+            }
         }
     }
 

@@ -262,6 +262,8 @@ pub fn check(
             if let Some(judge) = plan.judge {
                 if plan.second_model.is_some() {
                     println!("\nVerify both reviews including clean results · {judge}");
+                } else if plan.mode == Some(crate::config::ReviewMode::Verified) {
+                    println!("\nVerify the review including clean results · {judge}");
                 } else if plan.trace_mode == crate::trace::Mode::Verify {
                     println!("\nVerify examples including clean results · {judge}");
                 } else if plan.adaptive_questions > 0 {

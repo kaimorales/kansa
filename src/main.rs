@@ -46,6 +46,9 @@ struct Cli {
 enum Commands {
     /// Review the committed branch locally, with no GitHub requests or posts
     Check {
+        /// Choose a fixed review budget (one, two or three model calls)
+        #[arg(long, value_enum)]
+        mode: Option<config::ReviewMode>,
         /// Inspect evidence and the call budget without running any model
         #[arg(long, conflicts_with = "fail_on")]
         explain: bool,
@@ -96,11 +99,22 @@ enum Commands {
     /// Record all currently-open PR head SHAs so first run does not review old PRs
     Seed,
     /// Run a single poll cycle and exit
-    Once,
+    Once {
+        /// Choose a fixed review budget (one, two or three model calls)
+        #[arg(long, value_enum)]
+        mode: Option<config::ReviewMode>,
+    },
     /// Poll continuously on github.poll_interval_secs
-    Daemon,
+    Daemon {
+        /// Choose a fixed review budget (one, two or three model calls)
+        #[arg(long, value_enum)]
+        mode: Option<config::ReviewMode>,
+    },
     /// Review one specific PR on demand (e.g. `verdict review owner/repo#42`)
     Review {
+        /// Choose a fixed review budget (one, two or three model calls)
+        #[arg(long, value_enum)]
+        mode: Option<config::ReviewMode>,
         /// Target PR formatted as owner/repo#number
         target: String,
         /// Print the review locally without posting to GitHub
@@ -149,6 +163,7 @@ fn main() -> Result<()> {
             feedback::run(&cfg.data_dir(), args)
         }
         Commands::Check {
+            mode,
             explain,
             repo,
             pr_context,
@@ -156,7 +171,7 @@ fn main() -> Result<()> {
             json,
             fail_on,
         } => {
-            let (mut cfg, _) = Config::load(cli.config.as_deref())?;
+            let (mut cfg, _) = Config::load_with_mode(cli.config.as_deref(), mode)?;
             if let Some(name) = &repo {
                 parse_pr_target(&format!("{name}#1"))?;
             }
@@ -253,16 +268,16 @@ fn main() -> Result<()> {
             println!("Seeded {count} open PR(s).");
             Ok(())
         }
-        Commands::Once => {
-            let (cfg, path) = Config::load(cli.config.as_deref())?;
+        Commands::Once { mode } => {
+            let (cfg, path) = Config::load_with_mode(cli.config.as_deref(), mode)?;
             info!(config = %path.display(), "loaded config");
             let engine = ReviewEngine::new(cfg)?;
             let count = engine.poll_once()?;
             info!(reviewed = count, "poll cycle complete");
             Ok(())
         }
-        Commands::Daemon => {
-            let (cfg, path) = Config::load(cli.config.as_deref())?;
+        Commands::Daemon { mode } => {
+            let (cfg, path) = Config::load_with_mode(cli.config.as_deref(), mode)?;
             let interval = Duration::from_secs(cfg.github.poll_interval_secs.max(15));
             info!(
                 config = %path.display(),
@@ -286,12 +301,13 @@ fn main() -> Result<()> {
             }
         }
         Commands::Review {
+            mode,
             target,
             dry_run,
             force,
         } => {
             let (repo, pr_number) = parse_pr_target(&target)?;
-            let (cfg, _) = Config::load(cli.config.as_deref())?;
+            let (cfg, _) = Config::load_with_mode(cli.config.as_deref(), mode)?;
             let engine = ReviewEngine::new(cfg)?;
             engine.review_single(&repo, pr_number, dry_run, force)
         }

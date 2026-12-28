@@ -30,6 +30,8 @@ pub struct IndexStats {
 
 #[derive(serde::Serialize)]
 pub struct ReviewPlan {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::config::ReviewMode>,
     pub primary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub second_model: Option<String>,
@@ -517,19 +519,20 @@ impl ReviewEngine {
             vec![]
         };
         let specialists = cfg.specialists.min(plan.len());
-        let calls = 1 + specialists + usize::from(cfg.second_model.is_some());
+        let calls = 1 + specialists + usize::from(cfg.peer().is_some());
         let trace_mode = if plan.is_empty() {
             crate::trace::Mode::Off
         } else {
             cfg.trace_mode
         };
         let verify = cfg.adaptive
-            || cfg.second_model.is_some()
+            || cfg.verify_all()
             || specialists > 0
             || trace_mode == crate::trace::Mode::Verify;
         ReviewPlan {
             primary: cfg.model.clone(),
-            second_model: cfg.second_model.clone(),
+            mode: cfg.mode,
+            second_model: cfg.peer().map(str::to_owned),
             specialists,
             trace_mode,
             adaptive_questions: if cfg.adaptive {
@@ -610,17 +613,10 @@ impl ReviewEngine {
             schema: &schema_path,
             diff: &diff_map,
         };
-        let (mut output, panel_label) = crate::panel::run(
-            &primary_spec,
-            &session,
-            &prompt,
-            &plan,
-            cfg.specialists,
-            cfg.second_model.as_deref(),
-            cfg.judge_model.as_deref(),
-        )
-        .context("primary reviewer failed")
-        .context(ModelFailure)?;
+        let (mut output, panel_label) =
+            crate::panel::run(&primary_spec, &session, &prompt, &plan, cfg)
+                .context("primary reviewer failed")
+                .context(ModelFailure)?;
 
         let mut model_label =
             format_model_label(&primary_spec.model, primary_spec.effort.as_deref());
