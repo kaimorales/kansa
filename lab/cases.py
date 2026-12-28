@@ -275,6 +275,76 @@ def _print_quote_case(two_pass: bool) -> BenchmarkCase:
     )
 
 
+def _price_list_case(replace: bool) -> BenchmarkCase:
+    """Capture a price table in a long-lived register. Only the publisher differs."""
+    update = (
+        "self.prices = dict(prices)" if replace
+        else "self.prices.clear()\n        self.prices.update(prices)"
+    )
+    header = (
+        "def open_register(catalog):\n"
+        '    """Each scan uses the last published price, including during a shift."""\n'
+    )
+    return BenchmarkCase(
+        name="register_price_refresh" if replace else "clean_register_price_refresh",
+        category="reference_lifetime",
+        expect_finding=replace,
+        summary="Keep existing registers current after a new price list is published.",
+        main_commits=(
+            CommitSpec("Publish price lists between scans", {
+                "catalog.py": (
+                    "class Catalog:\n"
+                    "    def __init__(self):\n"
+                    "        self.prices = {}\n\n"
+                    "    def publish(self, prices):\n"
+                    '        """Replace the complete list from a separate input mapping."""\n'
+                    f"        {update}\n"
+                )
+            }, "2026-05-01T12:00:00+00:00"),
+            CommitSpec("Open a register for a shift", {
+                "register.py": header + "    return lambda sku: catalog.prices[sku]\n"
+            }, "2026-05-02T12:00:00+00:00"),
+            CommitSpec("Use one register across a scheduled price change", {
+                "shift.py": (
+                    "from register import open_register\n\n"
+                    "def shift(catalog, sku, evening):\n"
+                    "    scan = open_register(catalog)\n"
+                    "    morning = scan(sku)\n"
+                    "    catalog.publish(evening)\n"
+                    "    return morning, scan(sku)\n"
+                )
+            }, "2026-05-03T12:00:00+00:00"),
+        ),
+        candidate_commit=CommitSpec("Use a bound lookup for the register scanner", {
+            "register.py": header + "    return catalog.prices.__getitem__\n"
+        }, "2026-05-04T12:00:00+00:00"),
+        expected_signal=ExpectedSignal(
+            target_paths=frozenset({"register.py", "shift.py"}),
+            line_ranges={"register.py": ((3, 3),), "shift.py": ((4, 7),)},
+            concept_groups=(
+                ("price", "sku"),
+                ("publish", "replace", "reassign", "rebind", "swap"),
+                ("old", "original", "stale", "previous", "outdated", "morning"),
+            ),
+        ) if replace else None,
+        self_test_code=(
+            "from catalog import Catalog\n"
+            "from shift import shift\n"
+            "from register import open_register\n"
+            "c = Catalog()\n"
+            "c.publish({'tea': 250})\n"
+            "scan = open_register(c)\n"
+            "assert shift(c, 'tea', {'tea': 250}) == (250, 250)\n"
+            "assert shift(c, 'tea', {'tea': 150}) == (250, 150)\n"
+            "assert scan('tea') == 150\n"
+            "c.publish({})\n"
+            "try: scan('tea')\n"
+            "except KeyError: pass\n"
+            "else: raise AssertionError('removed product still on sale')\n"
+        ),
+    )
+
+
 CASES: tuple[BenchmarkCase, ...] = (
     # ------------------------------------------------------------------
     # 1. Repeated historical business-logic regression (context in git log)
@@ -1092,6 +1162,8 @@ CASES: tuple[BenchmarkCase, ...] = (
     _workshop_case(False),
     _print_quote_case(True),
     _print_quote_case(False),
+    _price_list_case(True),
+    _price_list_case(False),
 )
 
 

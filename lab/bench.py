@@ -31,6 +31,7 @@ CONTROL_PAIRS = (
     ("preview_record_boundary", "clean_preview_boundary"),
     ("workshop_waitlist", "clean_workshop_waitlist"),
     ("print_quote_bindings", "clean_print_quote"),
+    ("register_price_refresh", "clean_register_price_refresh"),
 )
 FORBIDDEN_LEAK_TOKENS = (
     "answer_key",
@@ -637,6 +638,7 @@ def _verify_harness_units() -> list[str]:
     for broken, clean, dependency in (
         ("workshop_waitlist", "clean_workshop_waitlist", "booking.py"),
         ("print_quote_bindings", "clean_print_quote", "pricing.py"),
+        ("register_price_refresh", "clean_register_price_refresh", "catalog.py"),
     ):
         a, b = by_name[broken], by_name[clean]
         assert a.expect_finding and not b.expect_finding
