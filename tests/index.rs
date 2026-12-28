@@ -860,3 +860,86 @@ fn related_method_needs_real_matching_field_access_and_must_fit_whole() {
         assert!(!plan.contains("Possible related method"));
     }
 }
+
+#[test]
+fn caller_search_reaches_code_past_large_changelogs_and_literal_matches() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let cache = tempfile::tempdir().unwrap();
+    setup(root);
+    fs::write(
+        root.join("CHANGELOG.md"),
+        "Updated amount(total)\n".repeat(9000),
+    )
+    .unwrap();
+    fs::write(root.join("comments.py"), "# amount(value)\n").unwrap();
+    fs::write(
+        root.join("alternate.py"),
+        "def amount(value):\n    return value\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test_rates.py"),
+        "def test_receipt():\n    assert amount(3) == 6\n",
+    )
+    .unwrap();
+    git(root, &["add", "."]);
+    git(
+        root,
+        &["commit", "-m", "Add release notes and test coverage"],
+    );
+    let review = context(root, cache.path());
+    let refs = review
+        .split_once("Possible callers and tests at the reviewed commit\n")
+        .unwrap()
+        .1;
+    assert!(
+        refs.contains("invoices.py:2:") && refs.contains("test_rates.py:2:"),
+        "{refs}"
+    );
+    for unrelated in ["CHANGELOG.md", "comments.py", "strings.py", "alternate.py"] {
+        assert!(!refs.contains(unrelated), "{refs}");
+    }
+}
+
+#[test]
+fn references_cross_js_extensions_and_keep_the_committed_call_over_imports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let cache = tempfile::tempdir().unwrap();
+    git(root, &["init", "-b", "main"]);
+    for path in ["src", "src/vendor", "node_modules"] {
+        fs::create_dir_all(root.join(path)).unwrap();
+    }
+    fs::write(
+        root.join("src/cart.ts"),
+        "export function calculateCart() { return 1; }\n",
+    )
+    .unwrap();
+    let calls = "import { calculateCart } from './cart';\nconst one = calculateCart();\nconst two = calculateCart();\n";
+    for path in [
+        "src/checkout view.jsx",
+        "src/vendor/vendor.js",
+        "node_modules/bundle.js",
+        "output.min.js",
+        "other.py",
+    ] {
+        fs::write(root.join(path), calls).unwrap();
+    }
+    git(root, &["add", "-f", "."]);
+    git(root, &["commit", "-m", "Add checkout"]);
+    git(root, &["switch", "-c", "topic"]);
+    fs::write(
+        root.join("src/cart.ts"),
+        "export function calculateCart() { return 2; }\n",
+    )
+    .unwrap();
+    git(root, &["commit", "-am", "Adjust cart"]);
+    fs::write(root.join("src/checkout view.jsx"), "const one = 0;\n").unwrap();
+    let evidence = explain(root, cache.path(), "syntax_index=false");
+    let refs = evidence
+        .split_once("Possible callers and tests at the reviewed commit\n")
+        .unwrap()
+        .1;
+    assert_eq!(refs.trim(), "src/checkout view.jsx:2:const one = calculateCart();\nsrc/checkout view.jsx:3:const two = calculateCart();");
+}

@@ -64,6 +64,8 @@ When a new line starts with a constructor call, Verdict can show one ownership q
 
 This is a line-based hint for Python, Dart, Java, JavaScript, TypeScript, Kotlin and Swift. Aliases, multiline expressions and reused names can obscure ownership. The check considers up to 12 candidate lines per file, reads at most four complete HEAD blobs of up to 128 KiB each under a shared two-second Git budget, and adds no model calls. It never creates a finding on its own. Inspect the evidence with `verdict check --base main --explain`.
 
+The “Possible callers and tests” section searches committed source files in related languages. For example, a change in TypeScript can surface a JSX caller. Verdict looks up at most ten names, preferring declarations in patch hunk headers. It ranks nearby files and calls first, with up to two lines per file and twelve overall. This text search can miss dynamic dispatch, string-based registrations and languages outside its extension list. Same-name matches still need verification. The syntax index runs separately.
+
 Set `history_context = false` to turn off automatic history, notes, feedback and syntax evidence. The model still has a checkout.
 
 ### Callers and definitions

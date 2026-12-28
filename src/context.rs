@@ -1,7 +1,9 @@
 //! Small, inspectable leads from history. No hosted index or embeddings.
 //! Prefer the base branch for intent, and the actual PR head for references.
 mod ownership;
+mod references;
 use anyhow::{ensure, Context, Result};
+use references::symbols;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
@@ -25,7 +27,8 @@ impl Repo<'_> {
         let (output, truncated) = crate::process::prefix(
             Command::new(self.bin)
                 .current_dir(self.dir)
-                .arg("--literal-pathspecs")
+                // Only the reference search uses fixed glob patterns.
+                .args((args[0] != "grep").then_some("--literal-pathspecs"))
                 .args(args)
                 .env("GIT_NO_LAZY_FETCH", "1")
                 .env("GIT_OPTIONAL_LOCKS", "0"),
@@ -52,38 +55,6 @@ pub fn ownership_hint(bin: &str, dir: &Path, patch: &crate::diff::DiffMap) -> Op
 
 pub fn source(bin: &str, dir: &Path, path: &str) -> Result<(String, bool)> {
     Repo { bin, dir }.read_prefix(&["cat-file", "blob", &format!("HEAD:{path}")])
-}
-
-fn symbols(text: &str) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    for line in text.lines() {
-        let mut parts = line
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .filter(|s| !s.is_empty());
-        if parts.any(|s| {
-            matches!(
-                s,
-                "def"
-                    | "fn"
-                    | "function"
-                    | "class"
-                    | "func"
-                    | "interface"
-                    | "struct"
-                    | "enum"
-                    | "type"
-                    | "const"
-            )
-        }) {
-            if let Some(name) = parts.next().filter(|s| (4..=64).contains(&s.len())) {
-                names.insert(name.to_string());
-            }
-        }
-        if names.len() == 10 {
-            break;
-        }
-    }
-    names
 }
 
 fn clipped(line: &str, n: usize) -> String {
@@ -373,47 +344,10 @@ pub fn inspect(
             names.extend(symbols(&file));
         }
     }
-    if !names.is_empty() {
-        let mut args = vec![
-            "grep",
-            "-n",
-            "-I",
-            "-F",
-            "-w",
-            "--no-color",
-            "--no-textconv",
-        ];
-        for name in names.iter().take(10) {
-            args.extend(["-e", name]);
-        }
-        args.extend(["HEAD", "--"]);
-        let hits = git.read(&args)?;
-        let mut counts = BTreeMap::new();
-        let refs: Vec<_> = hits
-            .lines()
-            .filter_map(|line| line.strip_prefix("HEAD:"))
-            .filter(|line| {
-                let Some((file, _)) = line.split_once(':') else {
-                    return false;
-                };
-                if targets.contains(&file)
-                    || file.contains("vendor/")
-                    || file.contains("node_modules/")
-                    || file.ends_with(".lock")
-                {
-                    return false;
-                }
-                let n = counts.entry(file.to_string()).or_insert(0);
-                *n += 1;
-                *n <= 2
-            })
-            .take(12)
-            .map(|line| clipped(line, 170))
-            .collect();
-        if !refs.is_empty() {
-            lines.push("\nPossible callers and tests at the reviewed commit".into());
-            lines.extend(refs);
-        }
+    let refs = references::find(&git, &targets, &names)?;
+    if !refs.is_empty() {
+        lines.push("\nPossible callers and tests at the reviewed commit".into());
+        lines.extend(refs);
     }
     Ok(lines.join("\n"))
 }
