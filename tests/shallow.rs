@@ -159,3 +159,72 @@ custom_command = ["sh", {reviewer:?}]
     );
     assert!(!repo.join(".verdict").exists());
 }
+
+#[test]
+fn shallow_boundary_is_not_line_history_but_a_real_root_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let seed = dir.join("seed");
+    git(dir, &["init", "-b", "main", "seed"]);
+    for (message, body) in [
+        ("Original price calculation", "    return qty * rate"),
+        (
+            "Explain the inputs",
+            "    # Units sold\n    return qty * rate",
+        ),
+        (
+            "Validate quantity",
+            "    assert qty >= 0\n    return qty * rate",
+        ),
+        ("Use flat pricing", "    assert qty >= 0\n    return rate"),
+    ] {
+        fs::write(
+            seed.join("price.py"),
+            format!("def cost(qty, rate):\n{body}\n"),
+        )
+        .unwrap();
+        git(&seed, &["add", "price.py"]);
+        git(&seed, &["commit", "-m", message]);
+    }
+    git(
+        dir,
+        &["clone", "--no-local", "--depth=3", "seed", "partial"],
+    );
+    let cfg = dir.join("config.toml");
+    fs::write(
+        &cfg,
+        "[github]\nowners=['example']\n[reviewer]\nbackend='agy'\nmodel='fixture'\n",
+    )
+    .unwrap();
+    let evidence = |repo: &Path| {
+        let output = Command::new(env!("CARGO_BIN_EXE_verdict"))
+            .current_dir(repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .arg("--config")
+            .arg(&cfg)
+            .args(["check", "--base", "HEAD^", "--explain", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let decision: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        decision["plan"]["evidence"].as_str().unwrap().to_owned()
+    };
+    let complete = evidence(&seed);
+    assert!(
+        complete.contains("Lines introduced previously")
+            && complete.contains("Original price calculation"),
+        "{complete}"
+    );
+    let partial = evidence(&dir.join("partial"));
+    assert!(partial.contains("Validate quantity"), "{partial}");
+    assert!(!partial.contains("Explain the inputs"), "{partial}");
+    assert!(
+        !partial.contains("Lines introduced previously"),
+        "{partial}"
+    );
+}

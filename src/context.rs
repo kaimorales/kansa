@@ -249,7 +249,7 @@ pub fn inspect(
         "--no-merges",
         "-n",
         "32",
-        "--format=%H%x09%s",
+        "--format=%H%x09%P%x09%s",
         base,
         "--",
     ];
@@ -257,8 +257,23 @@ pub fn inspect(
     let commits = git.read(&args).context("Reading base branch history")?;
     let mut commits: Vec<_> = commits
         .lines()
-        .filter_map(|s| s.split_once('\t'))
-        .filter(|(sha, _)| sha.len() >= 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .filter_map(|row| {
+            let mut fields = row.splitn(3, '\t');
+            let (sha, parents, subject) = (fields.next()?, fields.next()?, fields.next()?);
+            if sha.len() < 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            // Git presents a shallow boundary as a root, so `show` would
+            // attribute the whole snapshot to it. Only trust a parentless
+            // log entry when the stored commit itself has no parent.
+            if parents.is_empty() {
+                let raw = git.read(&["cat-file", "commit", sha]).ok()?;
+                if !raw.lines().nth(1)?.starts_with("author ") {
+                    return None;
+                }
+            }
+            Some((sha, subject))
+        })
         .collect();
     commits.sort_by_key(|(_, msg)| {
         !msg.to_lowercase()
