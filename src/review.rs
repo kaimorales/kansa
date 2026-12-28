@@ -287,30 +287,23 @@ impl ReviewEngine {
             }
         }
 
-        let diff = self.gh.get_pr_diff(repo, detail.number)?;
-        if self.cfg.github.max_diff_bytes > 0 && diff.len() > self.cfg.github.max_diff_bytes {
-            let reason = format!(
-                "diff size {} bytes exceeds max_diff_bytes {}",
-                diff.len(),
-                self.cfg.github.max_diff_bytes
-            );
+        let limit = self.cfg.github.max_diff_bytes;
+        let Some(diff) = self.gh.get_pr_diff(repo, detail.number, limit)? else {
+            let reason = format!("diff exceeds max_diff_bytes {limit}");
             warn!(repo, pr = detail.number, %reason, "skipping oversized PR");
             if !dry_run {
+                let current = self.gh.get_pr_detail(repo, detail.number)?;
+                anyhow::ensure!(
+                    current.head_ref_oid == detail.head_ref_oid
+                        && current.base_ref_oid == detail.base_ref_oid,
+                    crate::git::RevisionChanged
+                );
                 self.db
                     .mark_skipped(repo, detail.number, &detail.head_ref_oid, &reason)?;
             }
             return Ok(false);
-        }
-
-        let files = diff
-            .lines()
-            .filter(|l| l.starts_with("diff --git "))
-            .count() as u64;
-        anyhow::ensure!(
-            files > 0 && (detail.changed_files == 0 || files == detail.changed_files),
-            "Incomplete PR diff: received {files} file patches, expected {}",
-            detail.changed_files
-        );
+        };
+        crate::diff::verify_patch(&diff, detail.changed_files)?;
         let worktree = self.git.checkout_pr(
             repo,
             detail.number,

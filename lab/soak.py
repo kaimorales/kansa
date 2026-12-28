@@ -348,7 +348,7 @@ def incomplete(f):
     details = json.loads((f.path / "details").read_text())
     diff = (f.path / "diff").read_text()
     # The transport exits successfully but silently drops one or all patches.
-    for files, patch in [(2, diff), (1, "")]:
+    for files, patch in [(2, diff), (1, ""), (1, diff.rsplit("\n", 2)[0] + "\n")]:
         f.write("details", dict(details, changedFiles=files))
         (f.path / "diff").write_text(patch)
         check(f.once(allow_failure=True).returncode == 1, "Incomplete diff reported as success")

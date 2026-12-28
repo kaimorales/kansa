@@ -310,9 +310,34 @@ impl GithubClient {
             .with_context(|| format!("invalid `gh pr view` response for {repo}#{pr_number}"))
     }
 
-    pub fn get_pr_diff(&self, repo: &str, pr_number: u64) -> Result<String> {
-        let num = pr_number.to_string();
-        self.run_gh(&["pr", "diff", &num, "-R", repo])
+    // None is a policy skip. Never pass a truncated prefix to the reviewer.
+    pub fn get_pr_diff(&self, repo: &str, pr_number: u64, limit: usize) -> Result<Option<String>> {
+        let mut cmd = Command::new(&self.gh_bin);
+        cmd.args(["pr", "diff", &pr_number.to_string(), "-R", repo])
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("NO_COLOR", "1");
+        const HARD_LIMIT: u64 = 64 * 1024 * 1024;
+        let cap = if limit == 0 {
+            HARD_LIMIT
+        } else {
+            (limit as u64).min(HARD_LIMIT)
+        };
+        let (out, truncated) = crate::process::prefix(&mut cmd, Duration::from_secs(120), cap)?;
+        if truncated {
+            ensure!(
+                limit > 0 && limit as u64 <= HARD_LIMIT,
+                "PR diff exceeds the 64 MiB process limit"
+            );
+            return Ok(None);
+        }
+        ensure!(
+            out.status.success(),
+            "gh pr diff failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        Ok(Some(
+            String::from_utf8(out.stdout).context("Invalid diff encoding")?,
+        ))
     }
 
     pub fn remote_review(

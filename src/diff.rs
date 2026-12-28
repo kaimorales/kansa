@@ -10,6 +10,70 @@ pub struct DiffMap {
     additions: Vec<String>,
 }
 
+/// A successful transport exit can still return a partial diff. Verify
+/// advertised file coverage and both ranges of every text hunk before inference.
+pub fn verify_patch(diff: &str, expected_files: u64) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    let mut files = 0;
+    let mut active: Option<Hunk> = None;
+    let mut has_patch = false;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") || line.starts_with("@@ ") {
+            ensure!(
+                active.as_ref().is_none_or(Hunk::done),
+                "Truncated diff hunk"
+            );
+            if line.starts_with("diff --git ") {
+                ensure!(files == 0 || has_patch, "Missing file patch");
+                active = None;
+                files += 1;
+                has_patch = false;
+            } else {
+                active =
+                    Some(Hunk::parse(line).ok_or_else(|| anyhow::anyhow!("Invalid diff hunk"))?);
+                has_patch = true;
+            }
+            continue;
+        }
+        if let Some(hunk) = active.as_mut() {
+            if line.starts_with(r"\ No newline") {
+                continue;
+            }
+            let valid = match line.as_bytes().first() {
+                Some(b'+') => hunk.new_remaining > 0,
+                Some(b'-') => hunk.old_remaining > 0,
+                Some(b' ') => hunk.old_remaining > 0 && hunk.new_remaining > 0,
+                _ => false,
+            };
+            ensure!(valid, "Invalid diff hunk content");
+            hunk.consume(line);
+        } else if [
+            "new file mode ",
+            "deleted file mode ",
+            "new mode ",
+            "rename to ",
+            "copy to ",
+            "Binary files ",
+            "GIT binary patch",
+        ]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
+        {
+            // Empty files, metadata-only changes and binary patches need no text hunks.
+            has_patch = true;
+        }
+    }
+    ensure!(
+        active.as_ref().is_none_or(Hunk::done),
+        "Truncated diff hunk"
+    );
+    ensure!(
+        has_patch && files > 0 && (expected_files == 0 || files == expected_files),
+        "Incomplete PR diff: received {files} file patches, expected {expected_files}"
+    );
+    Ok(())
+}
+
 impl DiffMap {
     pub fn parse(diff: &str) -> Self {
         let mut result = Self::default();
@@ -357,5 +421,28 @@ diff --git "a/\377" "b/\377"
         assert_eq!(map.code("data", 100000).as_deref(), Some("final line"));
         assert!(map.citations().len() <= 3200);
         assert!(map.citations().lines().count() <= 50);
+    }
+}
+
+#[cfg(test)]
+mod completeness {
+    use super::*;
+
+    #[test]
+    fn rejects_a_missing_tail_even_with_the_right_number_of_files() {
+        let patch = include_str!("../examples/payment.diff");
+        assert!(verify_patch(patch, 1).is_ok());
+        assert!(verify_patch(patch, 2).is_err());
+        let cutoff = patch.rfind("   });").unwrap();
+        assert!(verify_patch(&patch[..cutoff], 1).is_err());
+        assert!(verify_patch(&format!("{}{patch}", &patch[..cutoff]), 2).is_err());
+        assert!(verify_patch(&format!("{patch}+extra\n"), 1).is_err());
+        assert!(verify_patch("diff --git a/a b/a\n--- a/a\n+++ b/a\n", 1).is_err());
+    }
+
+    #[test]
+    fn accepts_metadata_and_no_newline_changes() {
+        let patch="diff --git a/a b/a\nnew file mode 100644\nindex 0000000..e69de29\ndiff --git a/b b/c\nsimilarity index 100%\nrename from b\nrename to c\ndiff --git a/img b/img\nBinary files a/img and b/img differ\ndiff --git a/d b/d\n--- a/d\n+++ b/d\n@@ -1 +1 @@\n-abc\n\\ No newline at end of file\n+def\n\\ No newline at end of file";
+        verify_patch(patch, 4).unwrap();
     }
 }
