@@ -223,7 +223,7 @@ Read the schema file for each invocation. Parallel workers receive different che
 
 ## How quiet reviews work
 
-A review with no findings and no unresolved examples is clean. A review with all findings filtered out or only unresolved checks is quiet, even when `post_when_clean` is enabled. Low confidence, duplicate findings, unavailable sources, unmatched quotes and the comment limit can all withhold findings. An unchanged caller can receive a summary note. A nonexistent line without an exact quote loses its line reference.
+Only an explicit `approve` with no findings and no unresolved examples is clean. If the final reviewer returns `comment` or `request_changes` without a finding, Verdict records a quiet review and skips the GitHub post. A review with all findings filtered out or only unresolved checks is quiet, even when `post_when_clean` is enabled. Low confidence, duplicate findings, unavailable sources, unmatched quotes and the comment limit can all withhold findings. An unchanged caller can receive a summary note. A nonexistent line without an exact quote loses its line reference.
 
 Verdict remembers a fingerprint of the previous review's eligible findings. Matching uses the file, source line, nearby context, title and severity. A uniquely identified repeated line can move. An intervening clean review clears the fingerprints. Ambiguous or short lines are intentionally excluded from this suppression, and reworded findings can still repeat. Set `suppress_repeats = false` to disable it.
 

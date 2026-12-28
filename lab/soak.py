@@ -442,6 +442,20 @@ def bad_model(f):
     check(f.state() == ("posted",) and f.count("posts") == 1, "New head still blocked")
 
 
+def empty_decisions(f):
+    with (f.path / "config.toml").open("a") as settings:
+        settings.write('post_when_clean=true\nmode="verified"\n')
+    for n, verdict in enumerate(("comment", "request_changes", "approve"), 1):
+        f.push(f"Empty decision {n}")
+        f.write("model", {"summary": "Assessment", "verdict": verdict, "findings": []})
+        f.once()
+        f.once()
+        approved = verdict == "approve"
+        check(f.state() == ("posted" if approved else "quiet",)
+              and f.count("posts") == int(approved) and f.count("models") == n * 2,
+              f"Empty {verdict} decision misclassified or reviewed twice")
+
+
 def unresolved_trace(f):
     config = f.path / "config.toml"
     with config.open("a") as settings:
@@ -517,6 +531,7 @@ def main():
         "oversize + recovery": size,
         "incomplete diff + recovery": incomplete,
         "invalid model output + retry budget": bad_model,
+        "explicit approval required for clean reviews": empty_decisions,
         "conflicting traces + clean-review settings": unresolved_trace,
         f"{args.cycles} revisions / {args.cycles*2} polls": lambda f: repeat(f, args.cycles),
     }

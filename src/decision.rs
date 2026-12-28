@@ -255,7 +255,13 @@ impl Decision {
         next
     }
 
-    pub fn inconclusive(&self) -> bool {
+    // A verifier can have no publishable claim and still withhold approval.
+    // Use the same rule for delivery and the local review history.
+    pub fn is_clean(&self) -> bool {
+        self.verdict == "approve" && self.items.is_empty() && !self.inconclusive()
+    }
+
+    fn inconclusive(&self) -> bool {
         self.traces
             .iter()
             .any(|t| t.outcome == crate::trace::Outcome::Unknown)
@@ -477,6 +483,23 @@ pub fn demo() -> Decision {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clean_requires_explicit_approval_without_even_withheld_findings() {
+        let mut d = demo();
+        d.verdict = "approve".into();
+        assert!(!d.is_clean());
+        for item in &mut d.items {
+            item.withheld = Some("Below threshold".into());
+        }
+        assert!(!d.is_clean());
+        d.items.clear();
+        assert!(d.is_clean());
+        for decision in ["request_changes", "comment"] {
+            d.verdict = decision.into();
+            assert!(!d.is_clean());
+        }
+    }
+
     #[test]
     fn suggestions_require_an_eligible_inline_location() {
         let mut item = demo().items.remove(0);

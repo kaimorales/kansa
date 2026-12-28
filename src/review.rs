@@ -377,9 +377,7 @@ impl ReviewEngine {
             return Ok(true);
         }
         let (mut body, comments, count) = d.render();
-        if count == 0
-            && (!self.cfg.reviewer.post_when_clean || !d.items.is_empty() || d.inconclusive())
-        {
+        if count == 0 && (!self.cfg.reviewer.post_when_clean || !d.is_clean()) {
             let current = self.gh.get_pr_detail(repo, detail.number)?;
             d.check_current(&current)?;
             anyhow::ensure!(
