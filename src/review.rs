@@ -473,6 +473,12 @@ impl ReviewEngine {
             };
         let cfg = &self.cfg.reviewer;
         if cfg.history_context {
+            if let Some(hint) =
+                crate::context::ownership_hint(&self.cfg.github.git_bin, path, diff_map)
+            {
+                memory.push('\n');
+                memory.push_str(&hint);
+            }
             if cfg.syntax_index {
                 match crate::index::inspect(
                     &self.cfg.github.git_bin,

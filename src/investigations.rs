@@ -98,7 +98,7 @@ fn production(path: &str) -> bool {
 
 // Mask literal contents and comments before matching. No patch text except a
 // bounded, plain relative location goes into the specialist's instructions.
-fn code_only(text: &str, python: bool) -> (&str, String) {
+pub(crate) fn code_only(text: &str, python: bool) -> (&str, String) {
     if ["* ", "-- ", "/*", "<!--"]
         .iter()
         .any(|s| text.starts_with(s))

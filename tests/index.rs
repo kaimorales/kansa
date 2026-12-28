@@ -730,3 +730,41 @@ fn branch_removing_an_old_guard_recovers_its_origin_at_the_merge_base() {
     );
     assert!(!explain(dir, store.path(), "history_context=false").contains(origin));
 }
+
+#[test]
+fn ownership_hint_requires_unchanged_precedent_and_uses_committed_head() {
+    let repo = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let dir = repo.path();
+    git(dir, &["init", "-b", "main"]);
+    let previous = ["a", "b", "c"]
+        .map(|name| format!("final {name} = Channel();\nregister({name}.close);\n"))
+        .join("");
+    let file = dir.join("example_test.dart");
+    fs::write(&file, &previous).unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "Keep channels until cleanup"]);
+    git(dir, &["switch", "-c", "branch"]);
+    let changed = format!("{previous}readAll(\n  Channel(),\n);\n");
+    fs::write(&file, &changed).unwrap();
+    git(dir, &["commit", "-am", "Read a temporary channel"]);
+    fs::write(&file, "working tree only").unwrap();
+    let read = |opts| explain(dir, store.path(), opts);
+    let plan = read("");
+    assert!(
+        plan.contains("Ownership check at HEAD example_test.dart:8"),
+        "{plan}"
+    );
+    assert!(plan.contains("L1 / L2, L3 / L4"));
+    assert!(!read("history_context=false").contains("Ownership check"));
+    fs::write(&file, changed.replace("b.close", "b.start")).unwrap();
+    git(dir, &["commit", "-am", "Change another caller"]);
+    assert!(!read("").contains("Ownership check"));
+    fs::write(
+        &file,
+        format!("{changed}{}", "// unrelated\n".repeat(11000)),
+    )
+    .unwrap();
+    git(dir, &["commit", "-am", "Grow beyond the context budget"]);
+    assert!(!read("").contains("Ownership check"));
+}

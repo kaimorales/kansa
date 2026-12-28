@@ -58,6 +58,10 @@ Keep short, durable conventions in `.verdict.md` on the base branch. Describe su
 
 History lookup considers up to 20 paths, 32 recent non-merge commits and eight prioritized changes. It favors bug fixes, flags previously added lines removed from the same file after trimming whitespace and samples current symbol references. When the history contains more than eight commits and the recent changes do not explain a deletion, Verdict looks up one removed line at the merge base. It prefers conditions and exception handlers. The lookup has a two-second budget and skips history boundaries, missing source and line mismatches. The evidence includes the commit ID, subject and old file location. The reviewer still needs to verify whether the original behavior matters.
 
+When a new line starts with a constructor call, Verdict can show one ownership question. It looks for at least three unchanged assignments of that type with distinct nearby cleanup references, including calls registered before construction. It skips mixed examples where another unchanged line starts with the same constructor. The prompt points to two examples and asks who owns the new object. If the receiver closes it, the change can be correct.
+
+This is a line-based hint for Python, Dart, Java, JavaScript, TypeScript, Kotlin and Swift. Aliases, multiline expressions and reused names can obscure ownership. The check considers up to 12 candidate lines per file, reads at most four complete HEAD blobs of up to 128 KiB each under a shared two-second Git budget, and adds no model calls. It never creates a finding on its own. Inspect the evidence with `verdict check --base main --explain`.
+
 Set `history_context = false` to turn off automatic history, notes, feedback and syntax evidence. The model still has a checkout.
 
 ### Callers and definitions

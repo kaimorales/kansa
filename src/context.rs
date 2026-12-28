@@ -1,5 +1,6 @@
 //! Small, inspectable leads from history. No hosted index or embeddings.
 //! Prefer the base branch for intent, and the actual PR head for references.
+mod ownership;
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -43,6 +44,10 @@ impl Repo<'_> {
         }
         Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
     }
+}
+
+pub fn ownership_hint(bin: &str, dir: &Path, patch: &crate::diff::DiffMap) -> Option<String> {
+    ownership::inspect(&Repo { bin, dir }, patch)
 }
 
 pub fn source(bin: &str, dir: &Path, path: &str) -> Result<(String, bool)> {
