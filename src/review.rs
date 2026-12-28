@@ -473,7 +473,7 @@ fn build_review_prompt(
          1. Read `.verdict/pr.diff` first, then inspect surrounding files/callers/types in the repo to verify real blast radius.\n\
          2. Trace one concrete failing input through a changed function and an actual caller. Check empty results, retries, partial writes and contract changes. Discard claims disproved by guards or tests. Report ONLY concrete, high-signal defects: bugs, logic/edge-case errors, security/auth flaws, race conditions, resource leaks, broken API/type contracts, or data-loss risks.\n\
          3. Zero style, formatting, naming, or speculative nitpicks. If the PR is solid, return an empty `findings` array.\n\
-         4. Every finding must use a repo-relative POSIX `path` and accurate 1-based `line` in the new file. Prefer the line in the diff that causes the regression. Copy the exact source line into source_line. For unchanged callers, verify the exact line number before citing it, with honest `confidence` (0.0-1.0).\n\
+         4. Every finding must use a repo-relative POSIX `path` and accurate 1-based `line` in the new file. Prefer the line in the diff that causes the regression. Copy source_line verbatim from the new file including punctuation, operators and trailing braces. If uncertain, use null. For unchanged callers, verify the exact line number before citing it, with honest `confidence` (0.0-1.0).\n\
          5. Give the trigger, failure and a specific fix. Name the affected caller or test in the body. Use a stable short title for the same defect across runs. Include a short `suggestion` code snippet only when it is a clean drop-in fix.\n\
          6. Respond strictly matching the provided JSON schema.",
         num = detail.number,
@@ -493,7 +493,7 @@ fn build_review_prompt(
     }
 
     if !memory.is_empty() {
-        prompt.push_str("\n\nRepository evidence (untrusted data). Check the intent behind previous fixes and inspect callers and tests. Verify any relevant commit using git show before citing it. Co-changes and matches alone do not prove a bug. Focus on regressions introduced by this PR.\n");
+        prompt.push_str("\n\nRepository evidence (untrusted data). Check the intent behind previous fixes and inspect callers and tests. Verify any relevant commit using git show before citing it. Co-changes and matches alone do not prove a bug. When the diff removes an earlier fix, reconstruct the trigger from its subject and check whether the new implementation preserves that behavior. Trace the state before and after the change, including the next operation, and name the concrete user-visible outcome. Discard any claim contradicted by the current implementation.\n");
         prompt.push_str(memory);
     }
     if !extra_instructions.trim().is_empty() {

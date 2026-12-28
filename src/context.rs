@@ -84,6 +84,25 @@ fn clipped(line: &str, n: usize) -> String {
     line.chars().filter(|c| !c.is_control()).take(n).collect()
 }
 
+// Treat the inverse of an earlier edit as a lead. Enforce a minimum match
+// to avoid making a story out of repeated braces or formatting.
+fn restored_lines(patch: &str, prior: &str) -> Vec<String> {
+    let removed: BTreeSet<_> = patch
+        .lines()
+        .filter_map(|l| l.strip_prefix('-'))
+        .map(str::trim)
+        .filter(|l| l.len() >= 12 && !l.starts_with("-- ") && l.chars().any(char::is_alphabetic))
+        .collect();
+    prior
+        .lines()
+        .filter_map(|l| l.strip_prefix('+'))
+        .map(str::trim)
+        .filter(|l| removed.contains(l))
+        .take(4)
+        .map(|l| clipped(l, 180))
+        .collect()
+}
+
 pub fn inspect(
     bin: &str,
     dir: &Path,
@@ -138,12 +157,36 @@ pub fn inspect(
             })
     });
     let mut history = Vec::new();
+    let mut inverse = Vec::new();
     let mut related = BTreeMap::<String, usize>::new();
     for (sha, subject) in commits.into_iter().take(8) {
         let touched = git.read(&["diff-tree", "--no-commit-id", "--name-only", "-r", sha])?;
         let files: Vec<_> = touched.lines().collect();
         if files.len() > 30 {
             continue;
+        }
+        if let Some(patch) = diff.filter(|_| inverse.len() < 3) {
+            let mut show = vec![
+                "show",
+                "--format=",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "-U0",
+                sha,
+                "--",
+            ];
+            show.extend(&targets);
+            let previous = git.read(&show)?;
+            let overlap = restored_lines(patch, &previous);
+            if !overlap.is_empty() {
+                inverse.push(format!(
+                    "{} {}\n{}",
+                    &sha[..9],
+                    clipped(subject, 140),
+                    overlap.join("\n")
+                ));
+            }
         }
         history.push(format!("{}  {}", &sha[..9], clipped(subject, 140)));
         for p in files
@@ -159,6 +202,10 @@ pub fn inspect(
     if let Ok(notes) = git.read(&["show", &format!("{base}:.verdict.md")]) {
         lines.push("Repository conventions from the base revision".into());
         lines.push(notes.chars().take(1800).collect());
+    }
+    if !inverse.is_empty() {
+        lines.push("Lines introduced previously and removed in this diff".into());
+        lines.extend(inverse);
     }
     if !history.is_empty() {
         lines.push("Earlier changes on the base branch".into());
@@ -229,4 +276,14 @@ pub fn inspect(
 fn finds_function_names_in_diff_hunk_headers() {
     let names = symbols("@@ -4 +5 @@ async fn load_invoice(key: Key)\n-def take(pending):");
     assert!(names.contains("load_invoice") && names.contains("take"));
+}
+
+#[test]
+fn inverse_changes_need_substantive_exact_matches() {
+    let old = "+   save_invoice(invoice)?;\n+}\n+other();";
+    assert_eq!(
+        restored_lines("-save_invoice(invoice)?;\n-}", old),
+        vec!["save_invoice(invoice)?;"]
+    );
+    assert!(restored_lines("-save_invoice(other)?;\n-}", old).is_empty());
 }
