@@ -56,7 +56,8 @@ case "$1 $2" in
           echo 'connection closed while reading response' >&2
           exit 1
         fi
-        echo '{"id":117}' ;;
+        if test -f "$FIX/malformed"; then echo '{"id":117}'; exit 0; fi
+        printf '{"id":117,"state":"COMMENTED","commit_id":"%s"}\n' "$(git -C "$FIX/repo" rev-parse refs/pull/7/head)" ;;
       *) exit 71 ;;
     esac ;;
   "api --paginate")
@@ -283,6 +284,39 @@ def superseded(f):
     f.accepted()
 
 
+def recovery(f):
+    def run(*args, expected=0):
+        proc = subprocess.run([*f.cmd, *args], cwd=f.path, env=f.env,
+                              capture_output=True, text=True, timeout=15)
+        check(proc.returncode == expected, f"{args} {proc.returncode} {proc.stderr}")
+        return proc.stdout
+
+    (f.path / "malformed").touch()
+    check(f.once(allow_failure=True).returncode == 1, "Accepted an incomplete POST receipt")
+    target = REPO.upper() + "#7"
+    args = ("resolve", target, "--sha", f.head)
+    check(f.head in run("status", "--pending"), "Missing pending SHA")
+    run("review", target, "--force", expected=1)
+    run(*args, expected=1)
+    run("resolve", target, "--sha", f.base, "--confirm-not-sent", expected=1)
+    (f.path / "outage").touch()
+    run(*args, "--confirm-not-sent", expected=1)
+    (f.path / "outage").unlink()
+    check(f.count("posts") == 1 and f.state() == ("pending",), "Lost pending review")
+    # A real receipt wins over a mistaken release request.
+    f.write("reviews", f.accepted())
+    run(*args, "--confirm-not-sent")
+    check(f.count("posts") == 1 and f.state() == ("posted",), "Did not honor remote review")
+    f.push("Rejected before acceptance")
+    f.write("model", dict(FINDING, findings=[dict(FINDING["findings"][0], title="Distinct problem")]))
+    check(f.once(allow_failure=True).returncode == 1, "Expected another malformed receipt")
+    run("resolve", target, "--sha", f.head, "--confirm-not-sent")
+    check(f.count("posts") == 2 and f.state() is None, "Release should never submit")
+    (f.path / "malformed").unlink()
+    f.once()
+    check(f.state() == ("posted",) and f.count("posts") == 3, "Missing explicit retry")
+
+
 def outage(f):
     (f.path / "outage").touch()
     codes = [f.once(allow_failure=True).returncode for _ in range(3)]
@@ -379,6 +413,7 @@ def main():
     cases = {
         "crash + contention + delayed marker": crash,
         "lost response + superseding revisions": superseded,
+        "malformed receipts + operator recovery": recovery,
         "marker rate limits": outage,
         "oversize + recovery": size,
         "incomplete diff + recovery": incomplete,

@@ -356,8 +356,8 @@ impl GithubClient {
             {
                 continue;
             }
-            if row.state.as_deref() == Some("PENDING")
-                || row.commit_id.as_deref().is_some_and(|v| v != sha)
+            if !matches!(row.state.as_deref(), Some("COMMENTED" | "DISMISSED"))
+                || row.commit_id.as_deref() != Some(sha)
             {
                 continue;
             }
@@ -557,8 +557,8 @@ fn parse_receipt(raw: &[u8], sha: &str) -> Result<u64> {
     ensure!(
         receipt.id > 0
             && receipt.id <= i64::MAX as u64
-            && receipt.commit_id.as_deref().is_none_or(|c| c == sha)
-            && receipt.state.as_deref().is_none_or(|s| s == "COMMENTED"),
+            && receipt.commit_id.as_deref() == Some(sha)
+            && receipt.state.as_deref() == Some("COMMENTED"),
         "Unexpected GitHub review receipt"
     );
     Ok(receipt.id)
@@ -675,6 +675,7 @@ mod tests {
             "null",
             "{}",
             r#"{"id":0}"#,
+            r#"{"id":17}"#,
             r#"{"id":1,"state":"PENDING"}"#,
             r#"{"id":1,"commit_id":"other"}"#,
         ] {
@@ -699,9 +700,9 @@ case "$*" in
     "api --paginate --slurp repos/owner/repo/pulls/1/reviews?per_page=100")
         printf '%s\n' '[[{"body":"ignore <!-- verdict-review sha=abc -->","user":{"login":"BOT"}},{"body":"<!-- verdict-review sha=abc -->\ntrailing","user":{"login":"BOT"}}]]' ;;
     "api --paginate --slurp repos/owner/repo/pulls/2/reviews?per_page=100")
-        echo '[[{"id":42,"body":"<!-- verdict-review sha=abc -->","user":{"login":"other"}}]]' ;;
+        echo '[[{"id":42,"commit_id":"abc","state":"COMMENTED","body":"<!-- verdict-review sha=abc -->","user":{"login":"other"}}]]' ;;
     "api --paginate --slurp repos/owner/repo/pulls/3/reviews?per_page=100")
-        echo '[[{"id":42,"body":"<!-- verdict-review sha=abc -->","user":{"login":"BOT"}}]]' ;;
+        echo '[[{"id":42,"commit_id":"abc","state":"COMMENTED","body":"<!-- verdict-review sha=abc -->","user":{"login":"BOT"}}]]' ;;
     "api user --jq .login")
         echo identity >> "$0.calls"
         echo bot ;;

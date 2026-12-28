@@ -144,13 +144,20 @@ impl ReviewEngine {
                 &detail.head_ref_oid,
                 self.cfg.reviewer.max_failures_per_sha,
             )? {
+                if self
+                    .db
+                    .get(&cand.repo, detail.number, &detail.head_ref_oid)?
+                    .is_some_and(|r| r.status == "failed")
+                {
+                    errors += 1;
+                    error!(repo=%cand.repo,pr=detail.number,"Model retry budget exhausted. Check verdict status.");
+                }
                 continue;
             }
 
-            match self.review_pr_detail(&cand.repo, &detail, false, false) {
+            match self.review_pr_detail(&cand.repo, &detail, false, false, &mut attempts) {
                 Ok(did_work) => {
                     if did_work {
-                        attempts += 1;
                         reviewed += 1;
                     }
                 }
@@ -163,7 +170,6 @@ impl ReviewEngine {
                 }
                 Err(e) => {
                     errors += 1;
-                    attempts += 1;
                     let failures = self.db.record_failure(
                         &cand.repo,
                         detail.number,
@@ -198,7 +204,7 @@ impl ReviewEngine {
         if !(dry_run || self.cfg.reviewer.dry_run) {
             self.reconcile(repo, &detail, force)?;
         }
-        self.review_pr_detail(repo, &detail, dry_run, force)?;
+        self.review_pr_detail(repo, &detail, dry_run, force, &mut 0)?;
         Ok(())
     }
 
@@ -246,6 +252,7 @@ impl ReviewEngine {
         detail: &PrDetail,
         cli_dry_run: bool,
         force: bool,
+        attempts: &mut usize,
     ) -> Result<bool> {
         anyhow::ensure!(
             !detail.is_cross_repository || self.cfg.github.allow_fork_prs,
@@ -311,6 +318,7 @@ impl ReviewEngine {
             &detail.head_ref_oid,
         )?;
 
+        *attempts += 1;
         let mut decision = self.analyze(repo, detail, &diff, worktree.path())?;
         drop(worktree);
         let previous = if !force && self.cfg.reviewer.suppress_repeats {

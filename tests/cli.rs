@@ -92,7 +92,7 @@ case "$1 $2" in
  "pr diff") cat "$FIX/diff";;
  "repo clone") git clone --bare "$FIX" "$4";;
  "api --paginate") echo '[[]]';;
- "api --method") test "$3" = POST; cat >"$FIX/sent"; echo '{"id":17}';;
+ "api --method") test "$3" = POST; cat >"$FIX/sent"; printf '{"id":17,"commit_id":"%s","state":"COMMENTED"}\n' "$(git -C "$FIX" rev-parse refs/pull/42/head)";;
  "review agent")
   test "$(cat sample)" = after
   test -f .verdict/pr.diff
