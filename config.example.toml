@@ -94,6 +94,12 @@ syntax_index = true
 # At the default of zero specialists, these use the primary call.
 targeted_checks = true
 
+# Optional static examples for each targeted check. "record" uses the
+# existing calls. "verify" rechecks even clean examples in a separate call,
+# sharing the specialist verifier. Both require targeted_checks = true.
+# Use check --explain to inspect the budget and check --json to see examples.
+trace_mode = "off"
+
 # Optional, 0 to 3. Runs at most this many additional CLI calls in parallel
 # with the primary. Any proposals then require one more verification call.
 # Existing escalation settings apply after verification. Check quota first.

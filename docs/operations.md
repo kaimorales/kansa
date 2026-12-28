@@ -68,7 +68,7 @@ Automatic reviews use the GitHub owner/repo. Local checks use feedback only with
 
 To experiment, set `specialists = 2` under `[reviewer]` and preview the plan. If two questions match, Verdict runs the primary and two specialist calls in parallel in the same read-only-by-instruction checkout. They use separate prompt files. Providers and custom commands must support concurrent operation. Sandbox untrusted checkouts independently. The instructions alone do not enforce isolation.
 
-Any proposals from a panel trigger a required verifier on the primary backend. Set `judge_model` to override its model on a named CLI. Custom adapters receive the proposals in their prompt file. A verifier or specialist error prevents publication of a partial result. Each model call has its own timeout. Existing optional escalation runs afterward and can add one more call. With two specialists and escalation, a review can use five calls and take up to two reviewer timeout periods plus the escalation timeout and local work. Keep specialists off to preserve the original call budget.
+Any proposals from a panel trigger a required verifier on the primary backend. Set `judge_model` to override its model on a named CLI. Custom adapters receive the proposals in their prompt file. A verifier or specialist error prevents publication of a partial result. Each model call has its own timeout. Existing optional escalation runs afterward and can add one more call. With two specialists and escalation, a review can use five calls and take up to two reviewer timeout periods plus the escalation timeout and local work. Keep specialists off and use trace mode `off` or `record` to preserve the original call budget.
 
 ## Polling safely
 
@@ -80,9 +80,32 @@ Any proposals from a panel trigger a required verifier on the primary backend. S
 - If GitHub or the selected CLI is unavailable, look at stderr and `verdict status`. By default, two failed model runs on one head stop automatic inference for that head. GitHub read failures, Git transport failures and stale revisions leave this budget intact. A partial poll or an exhausted budget on an eligible PR makes `once` exit 1. A detected GitHub rate limit stops the scan. The daemon doubles its delay with a minimum of one minute and a maximum of 15 minutes, always respecting longer configured intervals. The first scan without throttling resets the delay. After fixing authentication or configuration, manually preview that PR before retrying it. `review --force` can post again and bypasses repeat filtering.
 - `escalation.enabled` opts into a second reviewer. Set the second CLI, model, severities and path globs explicitly. Its result replaces the first pass. Use `fallback_to_primary = true` only if you want the primary findings to survive a verifier outage.
 
+## Checking concrete examples
+
+Set `trace_mode` under `[reviewer]` to require examples for the questions selected by `targeted_checks`. Start locally with `verdict check --base main --explain` to see the maximum calls, then run `verdict check --base main --json` to inspect the final examples in `traces`. A patch without selected questions keeps the ordinary review schema and call budget.
+
+| Mode | What happens when questions match |
+| --- | --- |
+| `"off"` (default) | Keep the original schema and review behavior. |
+| `"record"` | Require one static example per question in the existing calls. |
+| `"verify"` | Also run a separate verifier, even if the first review returned no findings. It sees earlier examples and findings, checks them against source and tries a neighboring input. |
+
+The verifier uses the same backend and defaults to the primary model. You can select a different `judge_model` on a named CLI. The verifier sees the proposals, so this is a second inspection, not a blind vote. A panel shares this verifier. For two specialists and no escalation, the maximum is four calls. An enabled escalation adds at most one call and must return examples when the primary was traced.
+
+For a sorting change, an example might supply input labels `["10","2"]`, intermediate keys `["10","2"]`, expected order `["2","10"]` and observed order `["10","2"]`. Use the same caller-visible value on both sides. These are model predictions from source inspection. Verdict never runs these inputs against the project. Check the cited code or reproduce the case in your own test suite before relying on it.
+
+### Reading examples and supporting custom commands
+
+Read the schema file for each invocation. Parallel workers receive different check names. The verifier reads untrusted proposals from `.verdict/candidates.json`, also included in its prompt for custom adapters. In a traced review this file is an object with `findings` and `traces` arrays. A regular panel sends an array of proposals.
+
+- Every assigned `check` needs one example with `input`, `intermediate`, `expected`, `observed`, `evidence`, `outcome` and `finding`. Text fields are limited to 400 characters. Keep evidence to a single `path:line` in the current revision or `base:path:line` for a deleted line. Outside the patch, the source check reads up to 128 KiB per file.
+- A `fails` outcome requires different values and a one-based `finding` position. The CLI remaps this to the sorted `items` array, including withheld items. Use zero for `holds` and `unknown`. A claimed success with unequal strings becomes `unknown`. Even equivalent paraphrases can trigger this safeguard, so use identical text for identical values.
+- Missing examples, invalid references and malformed responses fail the review. A failed required verifier cannot publish a partial result. An unresolved check alone cannot create a finding or trigger a clean post. With `--fail-on`, only eligible findings of the selected severity block the check.
+- The structured examples are local output and inputs to configured providers. Verdict does not append them to GitHub comments. The model may describe a relevant input in the finding itself. Treat exported JSON as private.
+
 ## How quiet reviews work
 
-A review with no model findings is clean. A review with all findings filtered out is quiet. Low confidence, duplicate findings, unavailable sources, unmatched quotes and the comment limit can all withhold findings. An unchanged caller can receive a summary note. A nonexistent line without an exact quote loses its line reference.
+A review with no findings and no unresolved examples is clean. A review with all findings filtered out or only unresolved checks is quiet, even when `post_when_clean` is enabled. Low confidence, duplicate findings, unavailable sources, unmatched quotes and the comment limit can all withhold findings. An unchanged caller can receive a summary note. A nonexistent line without an exact quote loses its line reference.
 
 Verdict remembers a fingerprint of the previous review's eligible findings. Matching uses the file, source line, nearby context, title and severity. A uniquely identified repeated line can move. An intervening clean review clears the fingerprints. Ambiguous or short lines are intentionally excluded from this suppression, and reworded findings can still repeat. Set `suppress_repeats = false` to disable it.
 
