@@ -698,6 +698,7 @@ impl ReviewEngine {
             self.cfg.reviewer.min_confidence,
         );
 
+        decision.mode = self.cfg.reviewer.mode;
         decision.validate_sources(&self.cfg.github.git_bin, path, &diff_map);
         Ok(decision)
     }

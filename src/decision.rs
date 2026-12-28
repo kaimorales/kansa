@@ -14,6 +14,8 @@ pub struct Decision {
     pub head: String,
     pub base: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::config::ReviewMode>,
     pub escalated: bool,
     pub summary: String,
     pub verdict: String,
@@ -89,6 +91,7 @@ impl Decision {
             head: pr.head_ref_oid.clone(),
             base: pr.base_ref_oid.clone(),
             model,
+            mode: None,
             escalated,
             summary: output.summary,
             verdict: output.verdict,

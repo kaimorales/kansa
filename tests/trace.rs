@@ -942,6 +942,7 @@ fn review_modes_plan_saved_settings_and_cli_overrides_without_persisting() {
             assert!(!dir.join(marker).exists());
         }
         let out = success(check(dir, &["--mode", mode]));
+        assert_eq!(out["mode"], *mode);
         assert!(dir.join("first.called").exists());
         assert_eq!(dir.join("second.called").exists(), *mode == "deep");
         assert_eq!(dir.join("judge.called").exists(), *mode != "fast");
@@ -991,6 +992,7 @@ fn verified_mode_rechecks_clean_reviews_once_and_fails_without_a_judge() {
     assert!(judge_prompt.contains("even if no claims"));
     assert!(!judge_prompt.contains("first private summary"));
     assert_eq!(out["summary"], verified["summary"]);
+    assert_eq!(out["mode"], "verified");
     assert_eq!(out["model"], "repeat (xhigh) → repeat verification");
     assert_eq!(out["items"].as_array().unwrap().len(), 1);
     assert_eq!(out["items"][0]["finding"]["title"], "Dropped fraction");

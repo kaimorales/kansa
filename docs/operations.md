@@ -153,7 +153,7 @@ Any proposals from a panel trigger a required verifier on the primary backend. V
 
 ## Review budgets
 
-Choose `--mode fast`, `--mode verified`, or `--mode deep` on `check`, `review`, `once`, or `daemon`. A flag overrides `[reviewer].mode` for this invocation. It never edits your TOML. With no mode set, existing review routing is unchanged.
+Choose `--mode fast`, `--mode verified`, or `--mode deep` on `check`, `review`, `once`, or `daemon`. A flag overrides `[reviewer].mode` for this invocation. It never edits your TOML. When you select a mode, the completed decision from `check --json` records it in `mode`. With no mode set, the field is absent and existing review routing is unchanged.
 
 ```sh
 verdict check --base main --mode deep --explain --json
