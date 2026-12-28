@@ -314,3 +314,21 @@ fn contracts_find_a_multiline_argument_and_exclude_ambiguous_names() {
     git(dir, &["commit", "-m", "Duplicate name"]);
     assert!(!read().contains("Cross-file contracts"));
 }
+
+#[test]
+fn a_receiver_method_is_not_paired_with_a_namesake_in_another_package() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    let store = tempfile::tempdir().unwrap();
+    git(dir, &["init", "-b", "main"]);
+    fs::create_dir(dir.join("warehouse")).unwrap();
+    fs::write(dir.join("warehouse/shelf.go"), "package warehouse\ntype Shelf struct{}\nfunc (s *Shelf) Lock(location string) error { return nil }\n").unwrap();
+    fs::write(dir.join("counter.go"), "package orders\nimport \"sync\"\nvar mu sync.Mutex\nvar orders int\nfunc Count() int { return orders }\n").unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "Count orders"]);
+    git(dir, &["switch", "-c", "feature"]);
+    fs::write(dir.join("counter.go"), "package orders\nimport \"sync\"\nvar mu sync.Mutex\nvar orders int\nfunc Count() int {\n    mu.Lock()\n    defer mu.Unlock()\n    return orders\n}\n").unwrap();
+    git(dir, &["commit", "-am", "Read count under mutex"]);
+    let plan = explain(dir, store.path(), "");
+    assert!(!plan.contains("Cross-file contracts"), "{plan}");
+}
