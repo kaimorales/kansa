@@ -2,7 +2,7 @@
 
 A tiny, stdlib-only Python benchmark harness for calibrating real-model PR reviews run through `verdict check --base main --json`.
 
-It creates 22 small invented Python repositories (<120 lines of code each) at runtime in temporary directories using `git init` (no `git worktree`, no git hooks, explicit local fixture author, no network). Every repository has a multi-commit `main` history and a `candidate` branch checked out at `HEAD`.
+It creates 24 small invented Python repositories (<120 lines of code each) at runtime in temporary directories using `git init` (no `git worktree`, no git hooks, explicit local fixture author, no network). Every repository has a multi-commit `main` history and a `candidate` branch checked out at `HEAD`.
 
 ## Cases
 
@@ -22,12 +22,15 @@ It creates 22 small invented Python repositories (<120 lines of code each) at ru
 | `photo_revision`, `clean_photo_revision` | paired | `async_snapshot` | A slow preview finishes after a newer crop. The same ID comparison is safe only if the editor issues a new ID for each crop. |
 | `gallery_preview`, `clean_gallery_preview` | paired | `resource_ownership` | Three transforms close their tiles. A fourth passes one directly to the display. Only a display that assumes ownership can safely accept that change. |
 | `kiosk_availability`, `clean_kiosk_availability` | paired | `mocked_contract` | A mock gives two reads the same value. The real venue determines whether switching to the property overstates availability when seats are on hold. |
+| `slideshow_pause`, `clean_slideshow_pause` | paired | `event_order` | Closing a panel sends a hidden event. Can another panel still be open when playback resumes? |
 
 The paired score requires exactly one active finding matching the regression and zero active findings on its clean control. A timeout or error on either side counts as a failed pair. Selecting just one side leaves that pair out of the denominator. The JSON summary exposes `pairs_passed` and `pairs_total`. During model runs, each temporary checkout has the neutral name `project` so the path cannot give away which side is clean.
 
-Each development pair shares inputs and assertions. The serial and preview pairs vary the patch. The workshop, print quote, register, photo, gallery and kiosk pairs use identical patches within each pair. Only an untouched file differs, so the reviewer needs to inspect the consumer in `booking.py` or the provider in `pricing.py`, `catalog.py`, `editor.py`, `surfaces.py` or `venue.py` to tell the cases apart.
+Each development pair shares inputs and assertions. The serial and preview pairs vary the patch. The workshop, print quote, register, photo, gallery, kiosk and slideshow pairs use identical patches within each pair. Only an untouched file differs, so the reviewer needs to inspect the consumer in `booking.py` or the provider in `pricing.py`, `catalog.py`, `editor.py`, `surfaces.py`, `venue.py` or `panels.py` to tell the cases apart.
 
-None of the cases contain security issues or vulnerabilities; all are pure business-logic scenarios. Answer keys and author-written verification assertions live strictly in `lab/cases.py` and are never written into the generated temporary repositories.
+The slideshow oracle tries all 256 four-command sequences, checking playback after each command. It tracks the panels the public controls actually opened or closed. One provider allows Help and Details to overlap. The other rejects a second panel, so the same visibility callback works there. This bounded check covers those sequences only.
+
+All cases exercise ordinary application behavior. Answer keys and author-written verification assertions live strictly in `lab/cases.py` and are never written into the generated temporary repositories.
 
 ## Usage
 

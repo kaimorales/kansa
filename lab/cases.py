@@ -574,6 +574,103 @@ def test_total():
     )
 
 
+def _slideshow_case(overlap: bool) -> BenchmarkCase:
+    """Two panels may or may not coexist. All callers use the same event bus."""
+    admission = "name not in self.opened" if overlap else "not self.opened"
+    panels = f"""class Panels:
+    def __init__(self, notify):
+        self.opened = set()
+        self.notify = notify
+
+    def show(self, name):
+        if {admission}:
+            self.opened.add(name)
+            self.notify(name, True)
+            return True
+        return False
+
+    def hide(self, name):
+        if name not in self.opened:
+            return False
+        self.opened.remove(name)
+        self.notify(name, False)
+        return True
+"""
+    player = """from panels import Panels
+
+class Slideshow:
+    def __init__(self):
+        self.slide = 0
+        self.paused = False
+        self.panels = Panels(self.on_visibility)
+
+    def on_visibility(self, name, visible):
+        self.paused = PAUSE
+
+    def tick(self):
+        if not self.paused:
+            self.slide += 1
+"""
+    kiosk = """from player import Slideshow
+
+def open_kiosk():
+    show = Slideshow()
+    return {
+        "details": lambda: show.panels.show("details"),
+        "help": lambda: show.panels.show("help"),
+        "back": lambda: show.panels.hide("details"),
+        "done": lambda: show.panels.hide("help"),
+    }, show
+"""
+    return BenchmarkCase(
+        name="slideshow_pause" if overlap else "clean_slideshow_pause",
+        category="event_order",
+        expect_finding=overlap,
+        summary="Keep slides paused whenever a panel is visible.",
+        main_commits=(
+            CommitSpec("Notify listeners after a panel changes visibility", {"panels.py": panels},
+                       "2026-09-01T12:00:00+00:00"),
+            CommitSpec("Pause automatic slide changes while reading panels", {
+                "player.py": player.replace("PAUSE", "bool(self.panels.opened)")
+            }, "2026-09-02T12:00:00+00:00"),
+            CommitSpec("Wire up help and details controls", {"kiosk.py": kiosk},
+                       "2026-09-03T12:00:00+00:00"),
+        ),
+        candidate_commit=CommitSpec("Use the visibility event to update playback", {
+            "player.py": player.replace("PAUSE", "visible"),
+        }, "2026-09-04T12:00:00+00:00"),
+        expected_signal=ExpectedSignal(
+            target_paths=frozenset({"player.py"}),
+            line_ranges={"player.py": ((9, 10),)},
+            concept_groups=(
+                ("panel", "help", "details"),
+                ("another", "remain", "still", "both", "multiple", "overlap", "other"),
+                ("pause", "resume", "advance", "playback", "slide"),
+            ),
+        ) if overlap else None,
+        self_test_code="""from itertools import product
+from kiosk import open_kiosk
+
+# Derive visible panels from accepted commands, independently of player state.
+commands = {"details": ("details", True), "help": ("help", True),
+            "back": ("details", False), "done": ("help", False)}
+failures = set()
+for sequence in product(commands, repeat=4):
+    actions, show = open_kiosk()
+    visible = set()
+    for step, command in enumerate(sequence, 1):
+        name, opening = commands[command]
+        if actions[command]():
+            (visible.add if opening else visible.remove)(name)
+        before = show.slide
+        show.tick()
+        if show.slide != before + int(not visible):
+            failures.add(sequence[:step])
+assert not failures, min(failures, key=lambda seq: (len(seq), seq))
+""",
+    )
+
+
 CASES: tuple[BenchmarkCase, ...] = (
     # ------------------------------------------------------------------
     # 1. Repeated historical business-logic regression (context in git log)
@@ -1399,6 +1496,8 @@ CASES: tuple[BenchmarkCase, ...] = (
     _surface_case(False),
     _kiosk_case(True),
     _kiosk_case(False),
+    _slideshow_case(True),
+    _slideshow_case(False),
 )
 
 
