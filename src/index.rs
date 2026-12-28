@@ -131,7 +131,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v1:{}:{}", self.grammar, self.oid)
+        format!("v2:{}:{}", self.grammar, self.oid)
     }
 }
 #[derive(Default, Debug)]
@@ -195,7 +195,10 @@ fn load(
                     .query_row([f.key()], |r| r.get(0))
                     .optional()
                     .ok()??;
-                serde_json::from_slice::<Facts>(&raw).ok()
+                let json =
+                    miniz_oxide::inflate::decompress_to_vec_with_limit(&raw, 2 * 1024 * 1024)
+                        .ok()?;
+                serde_json::from_slice::<Facts>(&json).ok()
             });
             if let Some(facts) = &cached {
                 read_ahead += facts.references.len();
@@ -237,11 +240,24 @@ fn load(
         if !updates.is_empty() {
             if let Some(conn) = db {
                 let write = || -> Result<()> {
-                    let tx = conn.unchecked_transaction()?;
+                    // Do not hold a write lock while serializing/parsing source.
+                    let mut compressed = Vec::new();
                     for (key, i) in updates {
+                        let json = serde_json::to_vec(&result[i])?;
+                        if json.len() <= 2 * 1024 * 1024 {
+                            compressed.push((key, miniz_oxide::deflate::compress_to_vec(&json, 1)));
+                        }
+                    }
+                    let tx = conn.unchecked_transaction()?;
+                    // Leave room for the next batch, reclaiming the oldest entries first.
+                    let active:i64=tx.query_row("SELECT page_count-freelist_count FROM pragma_page_count,pragma_freelist_count",[],|row|row.get(0))?;
+                    if active > 100_000 {
+                        tx.execute("DELETE FROM blobs WHERE rowid IN (SELECT rowid FROM blobs ORDER BY rowid LIMIT (SELECT 1+count(*)/8 FROM blobs))",[])?;
+                    }
+                    for (key, bytes) in compressed {
                         tx.execute(
-                            "INSERT OR IGNORE INTO blobs(key,facts) VALUES(?,?)",
-                            rusqlite::params![key, serde_json::to_vec(&result[i])?],
+                            "INSERT OR REPLACE INTO blobs(key,facts) VALUES(?,?)",
+                            rusqlite::params![key, bytes],
                         )?;
                     }
                     tx.commit()?;
@@ -268,6 +284,94 @@ fn intersects(lines: &[u32], start: u32, end: u32) -> bool {
         .is_some_and(|n| *n <= end)
 }
 
+fn family(name: &str) -> &str {
+    match name {
+        "javascript" | "typescript" | "tsx" => "web",
+        _ => name,
+    }
+}
+
+fn limit_files(files: &mut Vec<File>, bytes: &mut usize, limit: usize, stats: &mut Evidence) {
+    let mut count = 0;
+    files.retain(|f| {
+        if count >= limit || *bytes + f.size > MAX_BYTES {
+            stats.skipped += 1;
+            false
+        } else {
+            count += 1;
+            *bytes += f.size;
+            true
+        }
+    });
+}
+
+// The cheap prefilter operates across the whole committed tree. A matching
+// string can promote a file for parsing, but cannot create an edge by itself.
+fn matching_paths(
+    git: &Git,
+    files: &[File],
+    facts: &[Option<Facts>],
+    heads: usize,
+    diff: Option<&DiffMap>,
+) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    for (i, (f, parsed)) in files.iter().zip(facts).enumerate() {
+        let Some(parsed) = parsed else { continue };
+        let lines = diff.and_then(|d| {
+            if i < heads {
+                d.edited.get(&f.path)
+            } else {
+                d.removed.get(&f.path)
+            }
+        });
+        for d in &parsed.definitions {
+            if d.name.len() >= 4
+                && (diff.is_none() || lines.is_some_and(|l| intersects(l, d.start, d.end)))
+            {
+                names.insert(d.name.as_str());
+            }
+        }
+        for r in &parsed.references {
+            if r.call
+                && r.name.len() >= 5
+                && lines.is_some_and(|l| l.binary_search(&r.line).is_ok())
+            {
+                names.insert(r.name.as_str());
+            }
+        }
+    }
+    if names.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut list: Vec<_> = names.into_iter().collect();
+    list.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let mut args = vec![
+        "grep",
+        "--threads=2",
+        "-z",
+        "-l",
+        "-I",
+        "-w",
+        "-F",
+        "--no-textconv",
+        "--no-color",
+    ];
+    for name in list.into_iter().take(20) {
+        args.extend(["-e", name]);
+    }
+    args.extend(["HEAD", "--"]);
+    let out = git.read(&args, None, 4 * 1024 * 1024)?;
+    Ok(out
+        .split(|b| *b == 0)
+        .filter_map(|line| {
+            std::str::from_utf8(line)
+                .ok()?
+                .strip_prefix("HEAD:")
+                .map(str::to_owned)
+        })
+        .collect())
+}
+
 pub fn inspect(
     bin: &str,
     dir: &Path,
@@ -285,31 +389,12 @@ pub fn inspect(
         start: Instant::now(),
     };
     let changed: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
-    let mut files = git.files("HEAD", &[])?;
-    let prefixes: BTreeSet<_> = paths
-        .iter()
-        .filter_map(|s| s.split_once('/').map(|x| x.0))
-        .collect();
-    let languages: BTreeSet<_> = paths.iter().filter_map(|s| syntax::language(s)).collect();
-    files.sort_by_key(|f| {
-        (
-            !changed.contains(f.path.as_str()),
-            !languages.contains(f.grammar),
-            !prefixes.contains(f.path.split('/').next().unwrap_or("")),
-        )
-    });
+    let (mut files, mut rest): (Vec<_>, Vec<_>) = git
+        .files("HEAD", &[])?
+        .into_iter()
+        .partition(|f| changed.contains(f.path.as_str()));
     let mut bytes = 0;
-    let mut count = 0;
-    files.retain(|f| {
-        if count >= MAX_TREE || bytes + f.size > MAX_BYTES {
-            stats.skipped += 1;
-            false
-        } else {
-            count += 1;
-            bytes += f.size;
-            true
-        }
-    });
+    limit_files(&mut files, &mut bytes, MAX_TREE, &mut stats);
     let heads = files.len();
     if let Some((diff, base)) = patch {
         let removed: Vec<_> = paths
@@ -330,21 +415,73 @@ pub fn inspect(
             }
         }
     }
-    // Parse changed files on both sides before unrelated files under a tight budget.
-    let mut order: Vec<_> = files.into_iter().enumerate().collect();
-    order.sort_by_key(|(_, f)| !changed.contains(f.path.as_str()));
-    let (positions, files): (Vec<_>, Vec<_>) = order.into_iter().unzip();
+    // Always visit the changed files first, including their removed definitions.
     let mut db = cache(store)
         .map_err(|e| tracing::warn!(error=%e,"Index cache unavailable"))
         .ok();
-    let facts = load(&git, &files, &mut db, &mut stats, MAX_REFS)?;
+    let mut facts = load(&git, &files, &mut db, &mut stats, MAX_REFS)?;
+    let priority = if rest.len() > 800 && facts.len() == files.len() {
+        matching_paths(&git, &files, &facts, heads, patch.map(|p| p.0)).unwrap_or_default()
+    } else {
+        BTreeSet::new()
+    };
+    let languages: BTreeSet<_> = paths
+        .iter()
+        .filter_map(|s| syntax::language(s))
+        .map(family)
+        .collect();
+    let dirs: BTreeSet<_> = paths
+        .iter()
+        .filter_map(|s| s.rsplit_once('/').map(|x| x.0))
+        .collect();
+    let prefixes: BTreeSet<_> = paths
+        .iter()
+        .filter_map(|s| s.split_once('/').map(|x| x.0))
+        .collect();
+    rest.sort_by_key(|f| {
+        (
+            !priority.contains(&f.path),
+            !languages.contains(family(f.grammar)),
+            !dirs.contains(f.path.rsplit_once('/').map_or("", |x| x.0)),
+            !prefixes.contains(f.path.split('/').next().unwrap_or("")),
+        )
+    });
+    let base_end = files.len();
+    limit_files(
+        &mut rest,
+        &mut bytes,
+        MAX_TREE.saturating_sub(base_end),
+        &mut stats,
+    );
+    if facts.len() == files.len() {
+        let used: usize = facts.iter().flatten().map(|f| f.references.len()).sum();
+        let others = load(
+            &git,
+            &rest,
+            &mut db,
+            &mut stats,
+            MAX_REFS.saturating_sub(used),
+        );
+        match others {
+            Ok(items) => {
+                facts.extend(items);
+                files.extend(rest);
+            }
+            Err(e) => {
+                stats.skipped += rest.len();
+                tracing::warn!(error=%e,"Caller search incomplete");
+            }
+        }
+    } else {
+        stats.skipped += rest.len();
+    }
     let mut anchors = BTreeMap::new();
     let mut outgoing = BTreeSet::new();
     let mut definitions: HashMap<&str, Vec<(usize, u32)>> = HashMap::new();
     for (i, entry) in facts.iter().enumerate() {
         let Some(f) = entry else { continue };
         let path = files[i].path.as_str();
-        let old = positions[i] >= heads;
+        let old = (heads..base_end).contains(&i);
         let lines = patch
             .map(|(diff, _)| if old { &diff.removed } else { &diff.edited })
             .and_then(|m| m.get(path));
@@ -377,14 +514,16 @@ pub fn inspect(
         let mut following = BTreeMap::new();
         for (i, entry) in facts.iter().enumerate() {
             let Some(f) = entry else { continue };
-            if positions[i] >= heads {
+            if (heads..base_end).contains(&i) {
                 continue;
             }
             let local = changed.contains(files[i].path.as_str());
             for r in &f.references {
                 let name = r.name.as_str();
                 let seed = if hop == 1 {
-                    if !anchors.contains_key(name) {
+                    if !anchors.get(name).is_some_and(|(owner, _, _)| {
+                        family(files[*owner].grammar) == family(files[i].grammar)
+                    }) {
                         continue;
                     }
                     name
@@ -519,6 +658,39 @@ mod tests {
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         String::from_utf8(o.stdout).unwrap()
     }
+    #[test]
+    fn prefilter_finds_a_distant_caller_even_when_the_hunk_has_no_function_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-b", "main"]);
+        fs::write(
+            dir.join("core.py"),
+            "def invoice_amount(value):\n    return value\n",
+        )
+        .unwrap();
+        fs::write(dir.join("unrelated.py"), "def other(): return True\n").unwrap();
+        fs::write(
+            dir.join("z report.py"),
+            "def render(): return invoice_amount(5)\n",
+        )
+        .unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "Sample"]);
+        let repo = Git {
+            bin: "git",
+            dir,
+            start: Instant::now(),
+        };
+        let files = repo.files("HEAD", &["core.py"]).unwrap();
+        let facts = load(&repo, &files, &mut None, &mut Evidence::default(), 100).unwrap();
+        let diff = DiffMap::parse(
+            "--- a/core.py\n+++ b/core.py\n@@ -2 +2 @@\n-    return 0\n+    return value",
+        );
+        let paths = matching_paths(&repo, &files, &facts, 1, Some(&diff)).unwrap();
+        assert!(paths.contains("z report.py"), "{paths:?}");
+        assert!(!paths.contains("unrelated.py"));
+    }
+
     #[test]
     fn cached_tail_cannot_consume_budget_before_modified_file() {
         let tmp = tempfile::tempdir().unwrap();
