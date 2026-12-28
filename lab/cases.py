@@ -345,6 +345,88 @@ def _price_list_case(replace: bool) -> BenchmarkCase:
     )
 
 
+def _photo_case(stable_id: bool) -> BenchmarkCase:
+    """The same preview guard depends on what an unchanged editor considers new."""
+    prefix = (
+        "async def refresh(editor, render):\n"
+        '    """Only display a preview of the current pixels."""\n'
+        "    photo = editor.current\n"
+        "    preview = await render(photo.pixels)\n"
+    )
+    suffix = "        editor.preview = preview\n"
+    return BenchmarkCase(
+        name="photo_revision" if stable_id else "clean_photo_revision",
+        category="async_snapshot",
+        expect_finding=stable_id,
+        summary="Keep previews aligned with the current pixels during edits and navigation.",
+        main_commits=(
+            CommitSpec("Add photo navigation and cropping", {
+                "editor.py": (
+                    "from typing import NamedTuple\n\n"
+                    "class Photo(NamedTuple):\n"
+                    "    id: object\n"
+                    "    pixels: bytes\n\n"
+                    "class Editor:\n"
+                    "    def open(self, pixels):\n"
+                    "        self.current = Photo(object(), pixels)\n"
+                    "        self.preview = None\n\n"
+                    "    def crop(self, width):\n"
+                    f"        self.current = Photo({'self.current.id' if stable_id else 'object()'}, self.current.pixels[:width])\n"
+                    "        self.preview = None\n"
+                ),
+            }, "2026-06-01T12:00:00+00:00"),
+            CommitSpec("Render a preview in the background", {
+                "preview.py": prefix + "    if editor.current is photo:\n" + suffix,
+            }, "2026-06-02T12:00:00+00:00"),
+            CommitSpec("Update the preview on crop", {
+                "tools.py": (
+                    "import asyncio\n"
+                    "from preview import refresh\n\n"
+                    "def resize(editor, width, render):\n"
+                    "    editor.crop(width)\n"
+                    "    return asyncio.create_task(refresh(editor, render))\n"
+                ),
+            }, "2026-06-03T12:00:00+00:00"),
+        ),
+        candidate_commit=CommitSpec("Compare photo IDs when displaying previews", {
+            "preview.py": prefix + "    if editor.current.id == photo.id:\n" + suffix,
+        }, "2026-06-04T12:00:00+00:00"),
+        expected_signal=ExpectedSignal(
+            target_paths=frozenset({"preview.py", "editor.py", "tools.py"}),
+            line_ranges={"preview.py": ((3, 6),), "editor.py": ((12, 14),), "tools.py": ((4, 6),)},
+            concept_groups=(
+                ("id", "identity"),
+                ("crop", "resize", "edit"),
+                ("stale", "older", "overwrite", "outdated", "old preview", "original", "wrong pixels"),
+            ),
+        ) if stable_id else None,
+        self_test_code=(
+            "import asyncio\n"
+            "from editor import Editor\n"
+            "from tools import resize\n"
+            "from preview import refresh\n"
+            "async def scenario():\n"
+            "    editor = Editor()\n"
+            "    editor.open(b'abc')\n"
+            "    async def immediate(pixels): return pixels.upper()\n"
+            "    await refresh(editor, immediate)\n"
+            "    assert editor.preview == b'ABC'\n"
+            "    async def navigate(pixels):\n"
+            "        editor.open(b'xyz')\n"
+            "        return pixels.upper()\n"
+            "    await refresh(editor, navigate)\n"
+            "    assert editor.preview is None\n"
+            "    async def slow(pixels):\n"
+            "        await resize(editor, 2, immediate)\n"
+            "        assert editor.preview == b'XY'\n"
+            "        return pixels.upper()\n"
+            "    await refresh(editor, slow)\n"
+            "    assert editor.preview == b'XY'\n"
+            "asyncio.run(scenario())\n"
+        ),
+    )
+
+
 CASES: tuple[BenchmarkCase, ...] = (
     # ------------------------------------------------------------------
     # 1. Repeated historical business-logic regression (context in git log)
@@ -1164,6 +1246,8 @@ CASES: tuple[BenchmarkCase, ...] = (
     _print_quote_case(False),
     _price_list_case(True),
     _price_list_case(False),
+    _photo_case(True),
+    _photo_case(False),
 )
 
 
