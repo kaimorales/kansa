@@ -83,14 +83,13 @@ fn clipped(line: &str, n: usize) -> String {
 
 // Compare the PR's old paths to the earlier commit's new paths. This
 // keeps a rename in the PR connected to the file it replaced.
-fn edits(diff: &str, additions: bool) -> BTreeMap<String, BTreeSet<&str>> {
+fn for_each_edit<'a>(diff: &'a str, additions: bool, mut visit: impl FnMut(&str, &'a str)) {
     use crate::diff::{clean_diff_path, Hunk};
     let (header, prefix, sign) = if additions {
         ("+++ ", "b/", '+')
     } else {
         ("--- ", "a/", '-')
     };
-    let mut result = BTreeMap::<String, BTreeSet<&str>>::new();
     let mut path: Option<String> = None;
     let mut hunk: Option<Hunk> = None;
     for line in diff.lines() {
@@ -104,28 +103,35 @@ fn edits(diff: &str, additions: bool) -> BTreeMap<String, BTreeSet<&str>> {
             if let (Some(file), Some(text)) = (&path, line.strip_prefix(sign)) {
                 let text = text.trim();
                 if text.len() >= 12 && text.chars().any(char::is_alphabetic) {
-                    result.entry(file.clone()).or_default().insert(text);
+                    visit(file, text);
                 }
             }
         } else if let Some(raw) = line.strip_prefix(header) {
             path = clean_diff_path(raw, prefix);
         }
     }
+}
+
+fn removed_lines(patch: &str) -> BTreeMap<String, BTreeSet<&str>> {
+    let mut result = BTreeMap::<String, BTreeSet<&str>>::new();
+    for_each_edit(patch, false, |file, line| {
+        result.entry(file.to_owned()).or_default().insert(line);
+    });
     result
 }
 
 fn restored_lines(removed: &BTreeMap<String, BTreeSet<&str>>, prior: &str) -> Vec<String> {
-    let added = edits(prior, true);
-    added
-        .iter()
-        .filter_map(|(path, lines)| Some((path, lines, removed.get(path)?)))
-        .flat_map(|(path, lines, deleted)| {
-            lines
-                .intersection(deleted)
-                .map(move |line| format!("{} | {}", clipped(path, 160), clipped(line, 180)))
-        })
-        .take(4)
-        .collect()
+    // Walk additions in source order so adjacent statements stay readable.
+    let mut matches = Vec::new();
+    for_each_edit(prior, true, |path, line| {
+        if matches.len() < 4 && removed.get(path).is_some_and(|lines| lines.contains(line)) {
+            let entry = format!("{} | {}", clipped(path, 160), clipped(line, 180));
+            if !matches.contains(&entry) {
+                matches.push(entry);
+            }
+        }
+    });
+    matches
 }
 
 pub fn inspect(
@@ -183,7 +189,7 @@ pub fn inspect(
     });
     let mut history = Vec::new();
     let mut inverse = Vec::new();
-    let removed = diff.map(|s| edits(s, false)).unwrap_or_default();
+    let removed = diff.map(removed_lines).unwrap_or_default();
     let mut related = BTreeMap::<String, usize>::new();
     for (sha, subject) in commits.into_iter().take(8) {
         let touched = git.read(&["diff-tree", "--no-commit-id", "--name-only", "-r", sha])?;
@@ -309,9 +315,8 @@ fn finds_function_names_in_diff_hunk_headers() {
 #[test]
 fn inverse_changes_need_substantive_exact_matches() {
     let old = "+++ b/ledger.rs\n@@ -0,0 +1,3 @@\n+   save_invoice(invoice)?;\n+}\n+other();";
-    let removed = edits(
+    let removed = removed_lines(
         "--- a/ledger.rs\n+++ b/new.rs\n@@ -5,2 +4,0 @@\n-save_invoice(invoice)?;\n-}",
-        false,
     );
     assert_eq!(
         restored_lines(&removed, old),
@@ -326,10 +331,21 @@ fn inverse_changes_ignore_headers_and_duplicate_matches() {
     let patch = "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -2,3 +1,0 @@\n--- a/different-file.rs\n-save_invoice(invoice)?;\n-save_invoice(invoice)?;\n";
     let prior =
         "+++ b/src/a.rs\n@@ -0,0 +1,2 @@\n+save_invoice(invoice)?;\n+save_invoice(invoice)?;\n";
-    let removed = edits(patch, false);
+    let removed = removed_lines(patch);
     assert_eq!(
         restored_lines(&removed, prior),
         vec!["src/a.rs | save_invoice(invoice)?;"]
     );
-    assert!(edits("--- a/long_file_name.rs\n+++ b/long_file_name.rs\n", false).is_empty());
+    assert!(removed_lines("--- a/long_file_name.rs\n+++ b/long_file_name.rs\n").is_empty());
+}
+
+#[test]
+fn earlier_fixes_keep_source_order() {
+    let removed =
+        removed_lines("--- a/jobs.rs\n@@ -1,2 +0,0 @@\n-write_changes();\n-advance_cursor();");
+    let prior = "+++ b/jobs.rs\n@@ -0,0 +1,2 @@\n+write_changes();\n+advance_cursor();";
+    assert_eq!(
+        restored_lines(&removed, prior),
+        ["jobs.rs | write_changes();", "jobs.rs | advance_cursor();"]
+    );
 }
