@@ -68,6 +68,16 @@ For large repositories Verdict prioritizes changed files and searches the tree f
 
 Run `verdict context src/file.py` to inspect the current HEAD without a diff. Pass the global `--config` before the subcommand when using a nondefault store. This command also works without a config.
 
+### Checking whether a failure is new
+
+Set `compare_base = true` under `[reviewer]` to try this experimental check. It requires both `history_context` and `syntax_index`. It is off by default. Run `verdict check --base main --explain` to see the exact earlier source that would accompany a review. The check adds no model calls.
+
+Verdict reads committed source at the common ancestor of the base branch and the proposed head. This matters when the base branch advanced after the PR branched. The reviewer compares the same input and sequence of actions at both revisions. An unchanged function can become reachable through a new caller. Report that new path or a worse outcome, and omit failures that were already reachable with the same effect.
+
+The syntax index considers up to 64 prior paths, prioritizing removals. It selects up to three eligible files, skipping common test paths. Each excerpt centers on the first removed line or, for pure insertions, a nearby old line. Verdict includes the enclosing definition when it fits, otherwise up to five lines on either side. The combined excerpt budget is 1,800 bytes. These are partial leads with **old** paths and line numbers. Review comments still cite the new revision. New files have no earlier source. If Git history or usable excerpts are missing, the review can continue without this comparison.
+
+The model still has to establish causality. Verdict does not execute the project or automatically reject comments based on the age of a line. Treat exported plans and prompts as source code.
+
 ### Checking a cross-file contract
 
 A function can change its behavior without changing its signature. Imagine that `availability()` starts returning `"waitlist"` for a full class. An untouched booking check that accepts anything except `"closed"` could still confirm a seat. A check that accepts only `"open"` would reject it. Both patches can look identical.

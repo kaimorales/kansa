@@ -91,6 +91,10 @@ history_context = true
 # For automatic and local reviews, this also requires history_context.
 syntax_index = true
 
+# Experimental. Compare the same input against earlier source at the merge base.
+# Requires history_context and syntax_index. Adds context without a model call.
+compare_base = false
+
 # Add up to three questions selected from the actual changed operations.
 # At the default of zero specialists, these use the primary call.
 targeted_checks = true
