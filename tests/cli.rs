@@ -261,6 +261,9 @@ fn local_check_uses_base_conventions_and_finds_caller_without_github() {
     let script = root.join("backend");
     fs::write(&script,r#"#!/bin/sh
 set -eu
+if grep -q 'Accept idle workers' "$1"; then
+    grep -q 'Wait for a job before running it' "$1"
+fi
 grep -q 'Always handle idle workers' "$1"
 grep -q 'Fix idle worker handling' "$1"
 grep -q 'worker.py:2:job = take' "$1"
@@ -285,6 +288,48 @@ echo '{"summary":"Broken caller","verdict":"comment","findings":[{"path":"worker
         String::from_utf8_lossy(&output.stderr)
     );
     let d: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    // Require a match on all three coordinates before exposing metadata to a reviewer.
+    let metadata = root.join("metadata.json");
+    let pinned = serde_json::json!({
+        "repo":"Example/Jobs","pr":41, "head_sha":d["head"],"merge_base_sha":d["base"],
+        "title":"Accept idle workers", "description":"Wait for a job before running it."
+    });
+    let inspect = || {
+        cli()
+            .current_dir(root)
+            .arg("--config")
+            .arg(&cfg)
+            .args(["check", "--json", "--repo", "example/jobs", "--pr-context"])
+            .arg(&metadata)
+            .output()
+            .unwrap()
+    };
+    fs::write(&metadata, pinned.to_string()).unwrap();
+    let reviewed = inspect();
+    assert!(
+        reviewed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reviewed.stderr)
+    );
+    let with_pr: serde_json::Value = serde_json::from_slice(&reviewed.stdout).unwrap();
+    assert_eq!(with_pr["title"], pinned["title"]);
+    assert_eq!(with_pr["pr"], 41);
+    for (k, v) in [
+        ("head_sha", d["base"].clone()),
+        ("merge_base_sha", d["head"].clone()),
+        ("repo", "example/other".into()),
+        ("pr", 0.into()),
+        ("title", "".into()),
+        ("unrecognized", true.into()),
+    ] {
+        let mut bad = pinned.clone();
+        bad[k] = v;
+        fs::write(&metadata, bad.to_string()).unwrap();
+        let failed = inspect();
+        assert!(!failed.status.success() && failed.stdout.is_empty(), "{k}");
+    }
+    fs::write(&metadata, vec![b' '; 512 * 1024 + 1]).unwrap();
+    assert!(!inspect().status.success());
     assert_eq!(d["items"][0]["withheld"], "Source file unavailable");
     assert_eq!(d["items"][1]["finding"]["line"], 3);
     assert_eq!(d["items"][1]["finding"]["body"], "Check worker.py:3");

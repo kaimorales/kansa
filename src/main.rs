@@ -51,6 +51,9 @@ enum Commands {
         /// Explicit owner/repo for matching local human feedback
         #[arg(long)]
         repo: Option<String>,
+        /// Read pinned PR number, title and description from a local JSON file
+        #[arg(long, requires = "repo")]
+        pr_context: Option<PathBuf>,
         /// Compare from the merge base of this ref and HEAD
         #[arg(long, default_value = "main")]
         base: String,
@@ -147,6 +150,7 @@ fn main() -> Result<()> {
         Commands::Check {
             explain,
             repo,
+            pr_context,
             base,
             json,
             fail_on,
@@ -164,6 +168,7 @@ fn main() -> Result<()> {
                 &engine,
                 repo.as_deref().unwrap_or("local"),
                 &base,
+                pr_context.as_deref(),
                 explain,
                 json,
                 fail_on.as_deref(),

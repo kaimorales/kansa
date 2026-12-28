@@ -1,12 +1,51 @@
 //! Review a committed branch without GitHub, network fetches or PR state.
 use crate::{github::PrDetail, review::ReviewEngine};
 use anyhow::{bail, ensure, Result};
-use std::process::Command;
+use std::{io::Read, path::Path, process::Command};
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrContext {
+    repo: String,
+    pr: u64,
+    head_sha: String,
+    merge_base_sha: String,
+    title: String,
+    description: String,
+}
+
+impl PrContext {
+    fn load(path: &Path, repo: &str, head: &str, merge_base: &str) -> Result<Self> {
+        let mut data = Vec::new();
+        const LIMIT: u64 = 512 * 1024;
+        std::fs::File::open(path)?
+            .take(LIMIT + 1)
+            .read_to_end(&mut data)?;
+        ensure!(data.len() as u64 <= LIMIT, "PR context exceeds 512 KiB");
+        let input: Self = serde_json::from_slice(&data)?;
+        ensure!(
+            input.repo.eq_ignore_ascii_case(repo)
+                && input.head_sha == head
+                && input.merge_base_sha == merge_base,
+            "PR context does not match repository, head or merge base"
+        );
+        ensure!(
+            input.pr > 0
+                && input.pr <= i64::MAX as u64
+                && !input.title.trim().is_empty()
+                && !input.title.chars().any(char::is_control)
+                && !input.description.contains('\0'),
+            "Invalid PR metadata"
+        );
+        Ok(input)
+    }
+}
 
 pub fn check(
     engine: &ReviewEngine,
     repo: &str,
     base: &str,
+    pr_context: Option<&Path>,
     explain: bool,
     json: bool,
     fail_on: Option<&str>,
@@ -38,6 +77,17 @@ pub fn check(
         "--end-of-options",
         &format!("{base}^{{commit}}"),
     ])?;
+    let (number, title, body) = if let Some(path) = pr_context {
+        let merge_base = git(&["merge-base", &base_oid, &head])?;
+        let input = PrContext::load(path, repo, &head, &merge_base)?;
+        (input.pr, input.title, input.description)
+    } else {
+        (
+            0,
+            git(&["show", "-s", "--format=%s", &head])?,
+            String::new(),
+        )
+    };
     let diff = git(&[
         "diff",
         "--no-ext-diff",
@@ -77,11 +127,11 @@ pub fn check(
     let detail = PrDetail {
         head_ref_oid: head.clone(),
         base_ref_oid: base_oid,
-        number: 0,
+        number,
         is_draft: false,
         is_cross_repository: false,
-        title: git(&["show", "-s", "--format=%s", &head])?,
-        body: String::new(),
+        title,
+        body,
         state: "OPEN".into(),
         head_ref_name: head[..8].into(),
         base_ref_name: base.to_string(),
