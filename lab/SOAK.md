@@ -13,9 +13,10 @@ Each scenario creates a disposable Git repository, an isolated home and a fresh 
 | --- | --- |
 | Kill during submission | A competing worker refuses the busy store. The daemon is killed after the simulated server reads the POST but before the response. Restarting with a missing marker leaves the delivery pending. Incorrect author, commit, delivery or review state cannot confirm it. The real marker reconciles it without another POST, and the next push remembers the finding. |
 | Lost response and late confirmation | A newer fix gets reviewed while an older submission remains unresolved. When the old receipt appears, the same bug reintroduced on a third revision is still reported. |
-| Rate limit | Three consecutive marker lookup failures yield failed poll exits. After recovery the unchanged head gets reviewed. |
+| Operator recovery | Malformed receipts stay pending. The CLI rejects a mismatched SHA and failed lookup. A remote match overrides a release request. Explicit recovery never posts. A forced retry that finds its previous delivery stops after confirmation. |
+| Rate limit | Three consecutive marker lookup failures yield failed poll exits and stop requests for subsequent PRs. After recovery the unchanged head gets reviewed. |
 | Oversized diff | A patch larger than the configured limit bypasses the model. A smaller follow-up is eligible. |
-| Missing patches | An empty response or missing file patch blocks inference. A complete response can retry on the same revision. |
+| Missing patches | An empty response, missing file patch or truncated hunk blocks inference. A complete response can retry on the same revision. |
 | Truncated model output | Two failures stop further inference on that head. The next push gets a fresh budget. |
 | Repeated polls | Each revision runs the model once. Duplicate polls and unchanged findings across pushes produce no extra submissions. |
 

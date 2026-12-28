@@ -74,6 +74,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
       - run: cargo build --locked --release
+      - name: Exercise delivery recovery and polling on the release executable
+        if: runner.os == 'Linux'
+        run: python3 lab/soak.py --verdict target/release/verdict --cycles 8 --daemon-cycles 2
       - name: Stage asset
         shell: bash
         run: |
