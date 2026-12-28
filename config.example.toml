@@ -86,6 +86,21 @@ suppress_repeats = true
 # Include base-branch history and current reference lines in reviewer prompts.
 history_context = true
 
+# Cache and match definitions and caller paths for supported languages.
+# For automatic and local reviews, this also requires history_context.
+syntax_index = true
+
+# Add up to three questions selected from the actual changed operations.
+# At the default of zero specialists, these use the primary call.
+targeted_checks = true
+
+# Optional, 0 to 3. Runs at most this many additional CLI calls in parallel
+# with the primary. Any proposals then require one more verification call.
+# Existing escalation settings apply after verification. Check quota first.
+specialists = 0
+# Optional model for verification on the same CLI, defaults to reviewer.model.
+# judge_model = "gemini-helium"
+
 # Preview only. Print the review without posting it.
 dry_run = false
 

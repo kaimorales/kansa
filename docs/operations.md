@@ -22,11 +22,53 @@ max_comments = 5
 
 The command is an argument array. Verdict runs it directly in a temporary checkout. Use absolute paths for executables and scripts. Read the prompt and JSON schema from the supplied files and emit one matching JSON object on stdout. A [sample response](../examples/review.json) shows the structure. For schema-driven tools include `source_line` and `suggestion`, using JSON null when unavailable. Keep stdout to a single complete response. Logs belong on stderr. Verdict rejects malformed or ambiguous responses, more than 256 findings and stdout above 4 MiB. On timeout or excess output, Verdict terminates the private process group on Unix or the immediate CLI on Windows. Use a supervisor for detached services and Windows descendants.
 
+## Inspect a review before running it
+
+From a committed branch with a configured reviewer, run the following commands. Both read the merge-base diff and build the same evidence as a local check. Neither calls a reviewer or contacts GitHub.
+
+```sh
+verdict check --base main --explain
+verdict check --base main --repo owner/repo --explain --json
+```
+
+The plan lists the selected questions, parallel calls, maximum model calls, optional verifier and escalation model. The maximum is for one attempt. A retry starts a new attempt. Evidence can contain source, commit subjects and your feedback. Treat exported plans as private.
+
 ## Repository memory
 
 Keep short, durable conventions in `.verdict.md` on the base branch. Describe subtle invariants, unexpected callers or previously broken behavior. The automatic context includes up to 1,800 characters of this file. Treat it as evidence to check, never an instruction to run commands.
 
-History lookup considers up to 20 paths, 32 recent non-merge commits and eight prioritized changes. It favors bug fixes, surfaces exact lines being removed again and samples current symbol references. Text matches can miss dynamic calls or large files. `history_context = false` disables automatic history, notes and reference collection. The review backend can still inspect the checkout.
+History lookup considers up to 20 paths, 32 recent non-merge commits and eight prioritized changes. It favors bug fixes, surfaces exact lines being removed again and samples current symbol references. Set `history_context = false` to turn off automatic history, notes, feedback and syntax evidence. The model still has a checkout.
+
+### Callers and definitions
+
+The default `syntax_index = true` enables Tree-sitter for Python, Rust, Go, JavaScript, JSX, TypeScript and TSX. Changed lines on both sides of a patch locate the containing definitions. The secondary search follows possible callers through up to two calls and identifies references and definitions used by the edit. Name matches can be ambiguous, especially across modules. Dynamic dispatch and aliases can hide real callers. Reviewers must check the reported locations.
+
+The index reads regular committed Git blobs. Only extracted names, locations and relationships are cached. The local `syntax.sqlite3` database is keyed by grammar version and Git object ID. Each run assembles the graph from the current revision, reusing unchanged blobs. When stopped, you can remove the index and its SQLite sidecars without deleting feedback or review history.
+
+For large repositories Verdict prioritizes changed files and searches the tree for relevant symbols before filling the remaining budget. Head selection is limited to 4,096 files and 32 MiB, with up to 64 additional base paths. The parser skips files over 512 KiB. The index stops after about 500,000 references or 20 seconds of indexing work. The reported skipped count reflects the budget and parser results for eligible files. Unsupported languages, generated directories and oversized files are excluded before counting. An unavailable index or cache does not block review.
+
+Run `verdict context src/file.py` to inspect the current HEAD without a diff. Pass the global `--config` before the subcommand when using a nondefault store. This command also works without a config.
+
+### Record decisions
+
+```sh
+verdict feedback add owner/repo accepted "Preserve queued work on retry" --path src/queue/ --evidence "test_retry checks that the checkpoint advances only after delivery"
+verdict feedback add owner/repo dismissed "An empty queue is valid" --path src/queue/poll.py --evidence "The idle branch returns before invoking run"
+verdict feedback list owner/repo
+verdict feedback remove owner/repo 2
+```
+
+Use the actual ID printed by the list command. A trailing slash matches a directory recursively. A file matches exactly. The third kind, `convention`, records a project rule. The store keeps your notes in `feedback.sqlite3`. No acceptance or dismissal is inferred from silence or a merged PR. Keep sensitive information out of notes. Relevant feedback goes to the configured review providers and is advisory. It cannot suppress findings on its own.
+
+Automatic reviews use the GitHub owner/repo. Local checks use feedback only with an explicit `--repo owner/repo`. Recall includes up to eight recent matches across the first 200 paths, bounded to 4 KiB.
+
+## Targeted checks and specialist mode
+
+`targeted_checks = true` selects up to three distinct questions from changed operations, including parsing, state changes, startup order and recovery. At the default `specialists = 0`, the primary review receives all questions. With no matches Verdict uses its ordinary prompt.
+
+To experiment, set `specialists = 2` under `[reviewer]` and preview the plan. If two questions match, Verdict runs the primary and two specialist calls in parallel in the same read-only-by-instruction checkout. They use separate prompt files. Providers and custom commands must support concurrent operation. Sandbox untrusted checkouts independently. The instructions alone do not enforce isolation.
+
+Any proposals from a panel trigger a required verifier on the primary backend. Set `judge_model` to override its model on a named CLI. Custom adapters receive the proposals in their prompt file. A verifier or specialist error prevents publication of a partial result. Each model call has its own timeout. Existing optional escalation runs afterward and can add one more call. With two specialists and escalation, a review can use five calls and take up to two reviewer timeout periods plus the escalation timeout and local work. Keep specialists off to preserve the original call budget.
 
 ## Polling safely
 
