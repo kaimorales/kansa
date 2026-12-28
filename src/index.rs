@@ -647,7 +647,7 @@ pub fn inspect(
         stats.text=format!("Tree-sitter symbol leads (possible matches only, verify scope and guards). {} files analyzed, {} skipped by budget or parser.\n{}",
             stats.parsed+stats.reused,stats.skipped,text.join("\n").chars().take(3400).collect::<String>());
     }
-    match pairs.evidence(&git, &files) {
+    match pairs.evidence(&git, &files, &facts) {
         Ok(evidence) => stats.text.push_str(&evidence),
         Err(e) => tracing::warn!(error=%e,"Contract excerpts unavailable"),
     }

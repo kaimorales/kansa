@@ -247,11 +247,11 @@ fn contracts_pair_a_return_change_with_the_committed_caller_and_guard() {
     let (_, links) = plan.split_once("Cross-file contracts").unwrap();
     assert!(links.contains("amount (definition edited)"), "{links}");
     assert!(
-        links.contains("rates.py:1 | def amount(total):  3 | return None"),
+        links.contains("rates.py:1 | def amount(total):\n    2 |     if total < 0:\n    3 |         return None\n    4 |     return total * 2"),
         "{links}"
     );
     assert!(
-        links.contains("invoices.py:2 | return amount(total)"),
+        links.contains("invoices.py:1 | def invoice(total):\n    2 |     return amount(total)"),
         "{links}"
     );
     assert!(!links.contains("uncommitted"));
@@ -298,11 +298,12 @@ fn contracts_find_a_multiline_argument_and_exclude_ambiguous_names() {
     let (_, links) = plan.split_once("Cross-file contracts").unwrap();
     assert!(links.contains("subtotal (call edited)"), "{links}");
     assert!(
-        links.contains("rates.py:1 | def subtotal(rows):  2 | return sum(rows) + len(rows)"),
+        links
+            .contains("rates.py:1 | def subtotal(rows):\n    2 |     return sum(rows) + len(rows)"),
         "{links}"
     );
     assert!(
-        links.contains("report.py:2 | return subtotal(  3 | iter(rows),"),
+        links.contains("report.py:1 | def report(rows):\n    2 |     return subtotal(\n    3 |         iter(rows),\n    4 |     )"),
         "{links}"
     );
     fs::write(
@@ -372,5 +373,47 @@ fn excerpt_budget_preserves_complete_pairs_and_unicode_boundaries() {
         assert_eq!(pairs.matches("report.py:").count(), expected);
         assert_eq!(pairs.matches("labels.py:").count(), expected);
         assert_eq!(pairs.contains('…'), token.len() > 120);
+    }
+}
+
+#[test]
+fn compact_contracts_expand_the_smallest_enclosing_caller_and_keep_other_pairs() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let store = tempfile::tempdir().unwrap();
+    git(dir, &["init", "-b", "main"]);
+    let provider = |value: u32| {
+        format!(
+        "def convert(x):\n    # {}\n    return x * {value}\n\ndef discount(x):\n    if x <= 0:\n        return 0\n    return x / {value}\n",
+        "long ".repeat(410)
+    )
+    };
+    fs::write(dir.join("costs.py"), provider(2)).unwrap();
+    fs::write(dir.join("receipts.py"),"def outer():\n    def format_line(x):\n        if x is None:\n            return None\n        value = convert(x)\n\n        return round(value)\n    return format_line\n\ndef subtotal(x):\n    return discount(x)\n").unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "Seed"]);
+    git(dir, &["switch", "-c", "update"]);
+    fs::write(dir.join("costs.py"), provider(3)).unwrap();
+    git(dir, &["commit", "-am", "Change rates"]);
+    let plan = explain(dir, store.path(), "");
+    let (_, pairs) = plan
+        .split_once("A changed contract alone is not a bug.")
+        .unwrap();
+    assert!(pairs.len() <= 1800);
+    assert_eq!(pairs.matches("definition edited").count(), 2);
+    for expected in [
+        "def convert(x):",
+        "return x * 3",
+        "def format_line(x):",
+        "if x is None:",
+        "return round(value)",
+        "if x <= 0:",
+        "return x / 3",
+        "def subtotal(x):",
+    ] {
+        assert!(pairs.contains(expected), "{expected}: {pairs}");
+    }
+    for excluded in ["long long", "def outer():", "return format_line"] {
+        assert!(!pairs.contains(excluded), "{pairs}");
     }
 }

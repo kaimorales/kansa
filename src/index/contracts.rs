@@ -1,9 +1,11 @@
 //! Show both ends of a possible contract, without deciding that it is broken.
 //! Only materialize source for the few selected links, never in the syntax cache.
 use super::{DiffMap, File, Git};
-use crate::syntax::{Definition, Reference};
+use crate::syntax::{Definition, Facts, Reference};
 use anyhow::Result;
 use std::collections::{BTreeSet, HashMap};
+
+const BUDGET: usize = 1800;
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
 struct Pair {
@@ -13,6 +15,7 @@ struct Pair {
     provider: usize,
     caller: usize,
     definition: u32,
+    end: u32,
     call: u32,
     edit: u32,
 }
@@ -93,13 +96,19 @@ impl Pairs {
             provider,
             caller,
             definition: d.start,
+            end: d.end,
             call: r.line,
             edit,
         };
         self.0.insert(key, pair);
     }
 
-    pub(super) fn evidence(self, git: &Git, files: &[File]) -> Result<String> {
+    pub(super) fn evidence(
+        self,
+        git: &Git,
+        files: &[File],
+        facts: &[Option<Facts>],
+    ) -> Result<String> {
         let mut pairs: Vec<_> = self.0.into_values().collect();
         pairs.sort_unstable();
         pairs.truncate(3);
@@ -114,7 +123,10 @@ impl Pairs {
                 blobs.insert(f.oid.clone(), text.to_owned());
             }
         })?;
-        let mut rows = String::new();
+        // Reserve both endpoints of each link before spending spare bytes on bodies.
+        let mut rows = Vec::new();
+        let mut upgrades = Vec::new();
+        let mut remaining = BUDGET;
         for p in pairs {
             let provider = &files[p.provider];
             let caller = &files[p.caller];
@@ -138,21 +150,78 @@ impl Pairs {
                 } else {
                     "definition"
                 };
-                let row = format!("\n{} ({side} edited)\n  {a}\n  {b}", p.name);
-                if rows.len() + row.len() <= 1800 {
-                    rows.push_str(&row);
+                let header = format!("\n{} ({side} edited)", p.name);
+                let cost = header.len() + a.len() + b.len() + 6;
+                if cost > remaining {
+                    continue;
                 }
+                remaining -= cost;
+                let scope = facts[p.caller].as_ref().and_then(|f| {
+                    f.definitions
+                        .iter()
+                        .filter(|d| d.start <= p.call && p.call <= d.end)
+                        .min_by_key(|d| d.end - d.start)
+                });
+                let bodies = [
+                    whole(provider, def, p.definition, p.end),
+                    scope.and_then(|d| whole(caller, call, d.start, d.end)),
+                ];
+                let ends = [a, b];
+                for (i, body) in bodies.into_iter().enumerate() {
+                    if let Some(body) = body {
+                        upgrades.push((
+                            body.len() as isize - ends[i].len() as isize,
+                            rows.len(),
+                            i,
+                            body,
+                        ));
+                    }
+                }
+                rows.push((header, ends));
             }
         }
         if rows.is_empty() {
             return Ok(String::new());
         }
+        // Shortest expansions first, so a large caller cannot crowd out several small ones.
+        upgrades.sort_unstable();
+        for (delta, row, side, body) in upgrades {
+            if delta <= remaining as isize {
+                remaining = remaining.saturating_add_signed(-delta);
+                rows[row].1[side] = body;
+            }
+        }
+        let rows = rows
+            .into_iter()
+            .map(|(header, [a, b])| format!("{header}\n  {a}\n  {b}"))
+            .collect::<String>();
         Ok(format!(
             "\nCross-file contracts to check at HEAD (untrusted excerpts, possible namesakes). \
              Verify the binding and surrounding guards. Compare what the caller passes and expects \
              with what the definition accepts and returns. A changed contract alone is not a bug.{rows}"
         ))
     }
+}
+
+// Keep indentation and every source line, or fall back to the small pair.
+fn whole(file: &File, text: &str, start: u32, end: u32) -> Option<String> {
+    use std::fmt::Write;
+    let mut lines = text.lines().skip(start.checked_sub(1)? as usize);
+    let mut out = format!("{}:", file.path);
+    for n in start..=end {
+        let raw = lines.next()?;
+        if raw.len() > BUDGET || raw.chars().any(|c| c.is_control() && c != '\t') {
+            return None;
+        }
+        if n != start {
+            out.push_str("\n    ");
+        }
+        write!(out, "{n} | {raw}").ok()?;
+        if out.len() > BUDGET {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 fn excerpt(file: &File, text: &str, start: u32, focus: u32, after: u32) -> Option<String> {
