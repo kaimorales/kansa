@@ -49,13 +49,30 @@ pub struct ReviewOutput {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Finding {
     pub path: String,
+    #[serde(deserialize_with = "number")]
     pub line: u32,
     pub severity: String,
+    #[serde(deserialize_with = "number")]
     pub confidence: f64,
     pub title: String,
     pub body: String,
     #[serde(default)]
     pub suggestion: Option<String>,
+}
+
+// Some local CLIs quote JSON numbers even under a schema. Accept exact
+// numeric strings only, then apply the same range checks as native values.
+fn number<'de, T, D>(de: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let v = serde_json::Value::deserialize(de)?;
+    match v {
+        serde_json::Value::String(value) => serde_json::from_str(&value),
+        _ => serde_json::from_value(v),
+    }
+    .map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Clone)]
