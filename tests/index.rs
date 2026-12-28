@@ -203,3 +203,114 @@ echo '{"summary":"verified clean","verdict":"approve","findings":[]}'
     }
     assert!(!root.join(".verdict").exists());
 }
+
+fn explain(root: &Path, store: &Path, options: &str) -> String {
+    let cfg = store.join("inspect.toml");
+    fs::write(&cfg,format!("[github]\nowners=['example']\n[storage]\ndata_dir={store:?}\n[reviewer]\nbackend='agy'\nmodel='fixture'\nbin='not-a-model'\n{options}\n")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_verdict"))
+        .current_dir(root)
+        .arg("--config")
+        .arg(cfg)
+        .args(["check", "--base", "main", "--explain", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["plan"]["max_calls"], 1);
+    result["plan"]["evidence"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn contracts_pair_a_return_change_with_the_committed_caller_and_guard() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    let store = tempfile::tempdir().unwrap();
+    setup(dir);
+    git(dir, &["switch", "-c", "branch"]);
+    fs::write(
+        dir.join("rates.py"),
+        "def amount(total):\n    if total < 0:\n        return None\n    return total * 2\n",
+    )
+    .unwrap();
+    git(dir, &["commit", "-am", "Handle cancellations"]);
+    fs::write(
+        dir.join("invoices.py"),
+        "def invoice(total): return local_uncommitted(total)\n",
+    )
+    .unwrap();
+    let read = || explain(dir, store.path(), "");
+    let plan = read();
+    let (_, links) = plan.split_once("Cross-file contracts").unwrap();
+    assert!(links.contains("amount (definition edited)"), "{links}");
+    assert!(
+        links.contains("rates.py:1 | def amount(total):  3 | return None"),
+        "{links}"
+    );
+    assert!(
+        links.contains("invoices.py:2 | return amount(total)"),
+        "{links}"
+    );
+    assert!(!links.contains("uncommitted"));
+    assert_eq!(read().split_once("Cross-file contracts").unwrap().1, links);
+    for opt in ["syntax_index=false", "history_context=false"] {
+        assert!(!explain(dir, store.path(), opt).contains("Cross-file contracts"));
+    }
+    fs::write(
+        dir.join("invoices.py"),
+        "def invoice(total): return amount(total) or 0\n",
+    )
+    .unwrap();
+    git(dir, &["commit", "-am", "Handle empty charges"]);
+    assert!(!read().contains("amount (definition edited)"));
+}
+
+#[test]
+fn contracts_find_a_multiline_argument_and_exclude_ambiguous_names() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    let store = tempfile::tempdir().unwrap();
+    git(dir, &["init", "-b", "main"]);
+    fs::write(
+        dir.join("report.py"),
+        "def report(rows):\n    return subtotal(\n        rows,\n    )\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("rates.py"),
+        "def subtotal(rows):\n    return sum(rows) + len(rows)\n",
+    )
+    .unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "Report"]);
+    git(dir, &["switch", "-c", "branch"]);
+    fs::write(
+        dir.join("report.py"),
+        "def report(rows):\n    return subtotal(\n        iter(rows),\n    )\n",
+    )
+    .unwrap();
+    git(dir, &["commit", "-am", "Stream rows"]);
+    let read = || explain(dir, store.path(), "");
+    let plan = read();
+    let (_, links) = plan.split_once("Cross-file contracts").unwrap();
+    assert!(links.contains("subtotal (call edited)"), "{links}");
+    assert!(
+        links.contains("rates.py:1 | def subtotal(rows):  2 | return sum(rows) + len(rows)"),
+        "{links}"
+    );
+    assert!(
+        links.contains("report.py:2 | return subtotal(  3 | iter(rows),"),
+        "{links}"
+    );
+    fs::write(
+        dir.join("other.py"),
+        "def subtotal(rows): return sum(rows)\n",
+    )
+    .unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "Duplicate name"]);
+    assert!(!read().contains("Cross-file contracts"));
+}

@@ -1,5 +1,6 @@
 //! Syntax facts are immutable per (grammar, blob). Edges are rebuilt only
 //! from the selected commit's tree, so a deleted file cannot leave a stale hit.
+mod contracts;
 use crate::{
     diff::DiffMap,
     syntax::{self, Facts},
@@ -510,6 +511,7 @@ pub fn inspect(
     }
     // Symbol names are leads, not binding resolution. Limit repeated names,
     // reward calls over incidental references and prefer an independent caller.
+    let mut pairs = contracts::Pairs::default();
     let mut candidates = Vec::new();
     let mut next = BTreeMap::new();
     for hop in 1..=2 {
@@ -524,6 +526,15 @@ pub fn inspect(
             let local = changed.contains(files[i].path.as_str());
             for r in &f.references {
                 let name = r.name.as_str();
+                if hop == 1 && r.call {
+                    if let (Some((diff, _)), Some([provider])) =
+                        (patch, definitions.get(&(lang, name)).map(Vec::as_slice))
+                    {
+                        if local != changed.contains(files[provider.0].path.as_str()) {
+                            pairs.consider(&files, diff, (i, r), *provider);
+                        }
+                    }
+                }
                 let seed = if hop == 1 {
                     if !anchors.contains_key(&(lang, name)) {
                         continue;
@@ -635,6 +646,10 @@ pub fn inspect(
     if !text.is_empty() {
         stats.text=format!("Tree-sitter symbol leads (possible matches only, verify scope and guards). {} files analyzed, {} skipped by budget or parser.\n{}",
             stats.parsed+stats.reused,stats.skipped,text.join("\n").chars().take(3400).collect::<String>());
+    }
+    match pairs.evidence(&git, &files) {
+        Ok(evidence) => stats.text.push_str(&evidence),
+        Err(e) => tracing::warn!(error=%e,"Contract excerpts unavailable"),
     }
     Ok(stats)
 }
