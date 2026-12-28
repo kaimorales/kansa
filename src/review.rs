@@ -477,6 +477,7 @@ impl ReviewEngine {
                     &self.evidence_dir,
                     diff_map.changed_files(),
                     Some((diff_map, &detail.base_ref_oid)),
+                    cfg.compare_base,
                 ) {
                     Ok(index) => {
                         syntax = Some(IndexStats {

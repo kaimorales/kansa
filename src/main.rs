@@ -192,7 +192,7 @@ fn main() -> Result<()> {
             let leads = context::inspect(&bin, dir, "HEAD", &files, None)?;
             let mut shown = false;
             if enabled {
-                match index::inspect(&bin, dir, &store, &files, None) {
+                match index::inspect(&bin, dir, &store, &files, None, false) {
                     Ok(index) => {
                         println!(
                             "Syntax index: {} parsed, {} reused, {} skipped",

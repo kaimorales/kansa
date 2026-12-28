@@ -91,6 +91,8 @@ pub struct ReviewerConfig {
     pub history_context: bool,
     #[serde(default = "default_true")]
     pub syntax_index: bool,
+    #[serde(default)]
+    pub compare_base: bool,
     #[serde(default = "default_true")]
     pub targeted_checks: bool,
     #[serde(default)]

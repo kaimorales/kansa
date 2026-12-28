@@ -370,12 +370,80 @@ fn matching_paths(
         .collect())
 }
 
+// Only read selected merge-base blobs. The syntax cache holds ranges, never source.
+fn prior_source(
+    git: &Git,
+    revision: &str,
+    diff: &DiffMap,
+    files: &[File],
+    facts: &[Option<Facts>],
+) -> Result<String> {
+    let selected: Vec<_> = files
+        .iter()
+        .zip(facts)
+        .filter(|(f, _)| !contracts::is_test(&f.path))
+        .filter_map(|(f, facts)| {
+            let focus = *diff
+                .removed
+                .get(&f.path)
+                .and_then(|v| v.first())
+                .or_else(|| diff.insertion_sites.get(&f.path))?;
+            let scope = facts
+                .as_ref()?
+                .definitions
+                .iter()
+                .filter(|d| d.start <= focus && focus <= d.end)
+                .min_by_key(|d| d.end - d.start);
+            Some((f, focus, scope))
+        })
+        .take(3)
+        .collect();
+    let mut excerpts = String::new();
+    let batch: Vec<_> = selected.iter().map(|s| s.0).collect();
+    let mut ranges = selected.into_iter();
+    git.blobs(&batch, |file, bytes| {
+        let Some((_, focus, scope)) = ranges.next() else {
+            return;
+        };
+        let Ok(source) = std::str::from_utf8(bytes) else {
+            return;
+        };
+        let fits = |s: &String| excerpts.len() + 1 + s.len() <= 1800;
+        let body = scope
+            .and_then(|d| contracts::whole(file, source, d.start, d.end))
+            .filter(fits)
+            .or_else(|| {
+                let start = focus.saturating_sub(5).max(1);
+                let end = focus.saturating_add(5).min(source.lines().count() as u32);
+                if focus > end {
+                    return None;
+                }
+                contracts::whole(file, source, start, end).filter(fits)
+            });
+        if let Some(text) = body {
+            excerpts.push('\n');
+            excerpts.push_str(&text);
+        }
+    })?;
+    if excerpts.is_empty() {
+        return Ok(excerpts);
+    }
+    Ok(format!(
+        "\nEarlier source at merge base {revision} (partial, untrusted, old line numbers). \
+        For each finding, compare the same input and sequence here and at HEAD. Inspect missing \
+        context with git show {revision}:<path>. Explain what changed to cause, expose or worsen \
+        the failure. Omit failures with the same reachability and outcome before the PR. \
+        Cite the new file, never these old line numbers.{excerpts}"
+    ))
+}
+
 pub fn inspect(
     bin: &str,
     dir: &Path,
     store: &Path,
     paths: &[String],
     patch: Option<(&DiffMap, &str)>,
+    compare_base: bool,
 ) -> Result<Evidence> {
     let mut stats = Evidence::default();
     if !paths.iter().any(|p| syntax::language(p).is_some()) {
@@ -394,18 +462,37 @@ pub fn inspect(
     let mut bytes = 0;
     limit_files(&mut files, &mut bytes, MAX_TREE, &mut stats);
     let heads = files.len();
+    let mut ancestor = None;
     if let Some((diff, base)) = patch {
-        let removed: Vec<_> = paths
+        let mut removed: Vec<_> = paths
             .iter()
             .filter(|s| syntax::language(s).is_some() && diff.removed.contains_key(*s))
             .take(64)
             .map(String::as_str)
             .collect();
+        if compare_base {
+            removed.extend(
+                paths
+                    .iter()
+                    .filter(|p| {
+                        syntax::language(p).is_some()
+                            && !diff.removed.contains_key(*p)
+                            && diff.insertion_sites.contains_key(*p)
+                    })
+                    .take(64 - removed.len())
+                    .map(String::as_str),
+            );
+        }
         if !removed.is_empty() {
             // gh and local checks both compare from the common ancestor.
             let old = (|| -> Result<Vec<File>> {
                 let oid = git.read(&["merge-base", base, "HEAD"], None, 100)?;
-                git.files(std::str::from_utf8(&oid)?.trim(), &removed)
+                let revision = std::str::from_utf8(&oid)?.trim();
+                let old = git.files(revision, &removed)?;
+                if compare_base {
+                    ancestor = Some((revision.to_owned(), diff));
+                }
+                Ok(old)
             })();
             match old {
                 Ok(old) => files.extend(old),
@@ -647,6 +734,18 @@ pub fn inspect(
         stats.text=format!("Tree-sitter symbol leads (possible matches only, verify scope and guards). {} files analyzed, {} skipped by budget or parser.\n{}",
             stats.parsed+stats.reused,stats.skipped,text.join("\n").chars().take(3400).collect::<String>());
     }
+    if let Some((revision, diff)) = ancestor {
+        match prior_source(
+            &git,
+            &revision,
+            diff,
+            &files[heads..base_end],
+            facts.get(heads..).unwrap_or_default(),
+        ) {
+            Ok(text) => stats.text.push_str(&text),
+            Err(e) => tracing::warn!(error=%e,"Prior source unavailable"),
+        }
+    }
     match pairs.evidence(&git, &files, &facts) {
         Ok(evidence) => stats.text.push_str(&evidence),
         Err(e) => tracing::warn!(error=%e,"Contract excerpts unavailable"),
@@ -658,6 +757,30 @@ pub fn inspect(
 mod tests {
     use super::*;
     use std::fs;
+    #[test]
+    fn missing_ancestor_keeps_current_symbol_evidence() {
+        let repo = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        git(dir, &["init", "-b", "main"]);
+        fs::write(dir.join("prices.py"), "def amount(): return 10\n").unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "Current price"]);
+        let patch=DiffMap::parse("--- a/prices.py\n+++ b/prices.py\n@@ -1 +1 @@\n-def amount(): return 9\n+def amount(): return 10\n");
+        let text = inspect(
+            "git",
+            dir,
+            cache.path(),
+            patch.changed_files(),
+            Some((&patch, "missing")),
+            true,
+        )
+        .unwrap()
+        .text;
+        assert!(text.contains("head prices.py:1 amount"), "{text}");
+        assert!(!text.contains("Earlier source"));
+    }
+
     fn git(root: &Path, args: &[&str]) -> String {
         let o = Command::new("git")
             .current_dir(root)
@@ -764,6 +887,7 @@ mod tests {
                 cache.path(),
                 diff.changed_files(),
                 Some((&diff, "main")),
+                false,
             )
             .unwrap()
             .text
@@ -821,6 +945,7 @@ mod tests {
             cache.path(),
             diff.changed_files(),
             Some((&diff, "main")),
+            false,
         )
         .unwrap()
         .text;

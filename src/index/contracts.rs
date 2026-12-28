@@ -23,7 +23,7 @@ struct Pair {
     edit: u32,
 }
 
-fn is_test(path: &str) -> bool {
+pub(super) fn is_test(path: &str) -> bool {
     path.split('/').any(|s| {
         matches!(s, "tests" | "test" | "__tests__" | "fixtures" | "mocks")
             || s.starts_with("test_")
@@ -300,7 +300,7 @@ impl Pair {
 }
 
 // Keep indentation and every source line, or fall back to the small pair.
-fn whole(file: &File, text: &str, start: u32, end: u32) -> Option<String> {
+pub(super) fn whole(file: &File, text: &str, start: u32, end: u32) -> Option<String> {
     use std::fmt::Write;
     let mut lines = text.lines().skip(start.checked_sub(1)? as usize);
     let mut out = format!("{}:", file.path);

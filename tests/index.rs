@@ -559,3 +559,126 @@ fn a_link_between_two_modified_files_cannot_shorten_the_first_pair() {
     assert!(links.contains("invoices.py:1"));
     assert!(!links.contains("adjust (definition edited)"));
 }
+
+#[test]
+fn earlier_source_uses_the_fork_point_even_after_main_moves() {
+    let repo = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let dir = repo.path();
+    setup(dir);
+    git(dir, &["branch", "feature"]);
+    fs::write(
+        dir.join("rates.py"),
+        "def amount(total):\n    return total * 77\n",
+    )
+    .unwrap();
+    git(dir, &["commit", "-am", "Later main behavior"]);
+    git(dir, &["switch", "feature"]);
+    fs::write(
+        dir.join("rates.py"),
+        "def amount(total):\n    if total < 0: return 0\n    return total * 2\n",
+    )
+    .unwrap();
+    git(dir, &["commit", "-am", "Add a guard"]);
+    fs::write(dir.join("rates.py"), "never read the uncommitted file").unwrap();
+    let read = |opts| explain(dir, store.path(), opts);
+    for opt in [
+        "",
+        "compare_base=true\nhistory_context=false",
+        "compare_base=true\nsyntax_index=false",
+    ] {
+        assert!(!read(opt).contains("Earlier source at merge base"));
+    }
+    let evidence = read("compare_base=true");
+    let old = evidence
+        .split_once("Earlier source at merge base ")
+        .unwrap()
+        .1;
+    assert!(
+        old.contains("rates.py:1 | def amount(total):\n    2 |     return total * 2"),
+        "{old}"
+    );
+    assert!(!old.contains("total * 77") && !old.contains("uncommitted"));
+    assert_eq!(evidence, read("compare_base=true"));
+}
+
+#[test]
+fn earlier_source_keeps_old_paths_and_skips_brand_new_files() {
+    let repo = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let dir = repo.path();
+    setup(dir);
+    let original = "def convert(n):\n    # retain these lines for rename detection\n    scale = 10\n    return n * scale\n";
+    fs::write(dir.join("old prices.py"), original).unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "Old prices"]);
+    git(dir, &["switch", "-c", "move"]);
+    git(dir, &["mv", "old prices.py", "prices.py"]);
+    fs::write(
+        dir.join("prices.py"),
+        original.replace("scale = 10", "scale = 12"),
+    )
+    .unwrap();
+    fs::write(dir.join("new.py"), "def new_only(): return 15\n").unwrap();
+    git(dir, &["rm", "rates.py"]);
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "Move and adjust"]);
+    let evidence = explain(dir, store.path(), "compare_base=true");
+    let old = evidence
+        .split_once("Earlier source at merge base ")
+        .unwrap()
+        .1
+        .split("Cross-file contracts")
+        .next()
+        .unwrap();
+    assert!(
+        old.contains("old prices.py:1 | def convert(n):") && old.contains("scale = 10"),
+        "{old}"
+    );
+    assert!(old.contains("rates.py:1 | def amount(total):"));
+    assert!(!old.contains("new.py"));
+}
+
+#[test]
+fn earlier_source_limits_large_functions_and_skips_tests() {
+    let repo = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let dir = repo.path();
+    git(dir, &["init", "-b", "main"]);
+    let source = format!(
+        "def amount(n):\n{}    return n * 2\n",
+        "    n += 1\n".repeat(300)
+    );
+    for file in ["a.py", "b.py", "c.py", "d.py", "0.test.js"] {
+        fs::write(
+            dir.join(file),
+            if file.ends_with("js") {
+                "function fixture(){return 2;}"
+            } else {
+                &source
+            },
+        )
+        .unwrap();
+    }
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "Initial"]);
+    git(dir, &["switch", "-c", "adjust"]);
+    for file in ["a.py", "b.py", "c.py", "d.py"] {
+        fs::write(dir.join(file), source.replace("n * 2", "n * 4")).unwrap();
+    }
+    fs::write(dir.join("0.test.js"), "function fixture(){return 4;}").unwrap();
+    git(dir, &["commit", "-am", "Adjust"]);
+    let evidence = explain(dir, store.path(), "compare_base=true");
+    let old = evidence
+        .split_once("Earlier source at merge base ")
+        .unwrap()
+        .1
+        .split_once('\n')
+        .unwrap()
+        .1
+        .split("Cross-file contracts")
+        .next()
+        .unwrap();
+    assert_eq!(old.matches("302 |     return n * 2").count(), 3, "{old}");
+    assert!(!old.contains("0.test.js") && !old.contains("d.py") && old.len() <= 1800);
+}
