@@ -51,6 +51,9 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --locked --release
+      - name: Exercise agent review snapshots on the release executable
+        if: runner.os == 'Linux'
+        run: python3 lab/test_skill.py
       - name: Exercise delivery recovery and polling on the release executable
         if: runner.os == 'Linux'
         run: python3 lab/soak.py --verdict target/release/verdict --cycles 8 --daemon-cycles 2
