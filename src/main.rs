@@ -15,6 +15,7 @@ mod review;
 mod runner;
 mod state;
 mod syntax;
+mod trace;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};

@@ -3,7 +3,7 @@ use crate::decision::Decision;
 use crate::diff::DiffMap;
 use crate::git::GitWorkspace;
 use crate::github::{GithubClient, PrDetail, RateLimited};
-use crate::runner::{ensure_schema_file, run_reviewer, ReviewOutput, RunnerSpec};
+use crate::runner::{ensure_schema_file, ReviewOutput, RunnerSpec};
 use crate::state::StateDb;
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
@@ -34,6 +34,7 @@ pub struct ReviewPlan {
     pub parallel_calls: usize,
     pub max_calls: usize,
     pub specialists: usize,
+    pub trace_mode: crate::trace::Mode,
     pub judge: Option<String>,
     pub escalation: Option<String>,
     pub syntax: Option<IndexStats>,
@@ -369,7 +370,9 @@ impl ReviewEngine {
             return Ok(true);
         }
         let (mut body, comments, count) = d.render();
-        if count == 0 && (!self.cfg.reviewer.post_when_clean || !d.items.is_empty()) {
+        if count == 0
+            && (!self.cfg.reviewer.post_when_clean || !d.items.is_empty() || d.inconclusive())
+        {
             let current = self.gh.get_pr_detail(repo, detail.number)?;
             d.check_current(&current)?;
             anyhow::ensure!(
@@ -511,15 +514,19 @@ impl ReviewEngine {
         };
         let specialists = cfg.specialists.min(plan.len());
         let calls = 1 + specialists;
+        let trace_mode = if plan.is_empty() {
+            crate::trace::Mode::Off
+        } else {
+            cfg.trace_mode
+        };
+        let verify = specialists > 0 || trace_mode == crate::trace::Mode::Verify;
         ReviewPlan {
             primary: cfg.model.clone(),
             specialists,
+            trace_mode,
             parallel_calls: calls,
-            max_calls: calls
-                + usize::from(specialists > 0)
-                + usize::from(self.cfg.escalation.enabled),
-            judge: (specialists > 0)
-                .then(|| cfg.judge_model.clone().unwrap_or_else(|| cfg.model.clone())),
+            max_calls: calls + usize::from(verify) + usize::from(self.cfg.escalation.enabled),
+            judge: verify.then(|| cfg.judge_model.clone().unwrap_or_else(|| cfg.model.clone())),
             escalation: self
                 .cfg
                 .escalation
@@ -582,10 +589,16 @@ impl ReviewEngine {
             model = %primary_spec.model,
             "running primary review"
         );
+        let session = crate::trace::Session {
+            mode: cfg.trace_mode,
+            git: &self.cfg.github.git_bin,
+            path,
+            schema: &schema_path,
+            diff: &diff_map,
+        };
         let (mut output, panel_label) = crate::panel::run(
             &primary_spec,
-            path,
-            &schema_path,
+            &session,
             &prompt,
             &plan,
             cfg.specialists,
@@ -622,13 +635,12 @@ impl ReviewEngine {
                 &memory,
                 Some(&output),
             );
-            match run_reviewer(
-                &esc_spec,
-                path,
-                &esc_prompt,
-                &schema_path,
-                &verdict_dir.join("escalation-prompt.md"),
-            ) {
+            let esc_prompt = if output.traces.is_empty() {
+                esc_prompt
+            } else {
+                format!("{esc_prompt}{}", crate::panel::focus(&plan))
+            };
+            match session.review(&esc_spec, &esc_prompt, "escalation-prompt.md", &plan) {
                 Ok(esc_out) => {
                     output = esc_out;
                     escalated = true;

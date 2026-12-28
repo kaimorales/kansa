@@ -44,8 +44,14 @@ pub const REVIEW_JSON_SCHEMA: &str = r#"{
 pub struct ReviewOutput {
     pub summary: String,
     pub verdict: String,
-    #[serde(deserialize_with = "findings")]
+    #[serde(deserialize_with = "objects")]
     pub findings: Vec<Finding>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "objects"
+    )]
+    pub traces: Vec<crate::trace::Example>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -88,8 +94,10 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     }
 }
 
-fn findings<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<Finding>, D::Error> {
-    let rows = Vec::<Object<Finding>>::deserialize(de)?;
+fn objects<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    de: D,
+) -> Result<Vec<T>, D::Error> {
+    let rows = Vec::<Object<T>>::deserialize(de)?;
     Ok(rows.into_iter().map(|Object(row)| row).collect())
 }
 
@@ -138,7 +146,7 @@ pub fn run_reviewer(
     let raw_stdout = match spec.backend {
         BackendKind::Agy => run_agy(spec, worktree, prompt, schema_path)?,
         BackendKind::Codex => run_codex(spec, worktree, prompt, schema_path)?,
-        BackendKind::Claude => run_claude(spec, worktree, prompt)?,
+        BackendKind::Claude => run_claude(spec, worktree, prompt, schema_path)?,
         BackendKind::Custom => run_custom(spec, worktree, prompt_file, schema_path)?,
     };
 
@@ -211,7 +219,12 @@ fn run_codex(
     execute(&mut cmd, spec.timeout_secs, Some(prompt))
 }
 
-fn run_claude(spec: &RunnerSpec, worktree: &Path, prompt: &str) -> Result<String> {
+fn run_claude(
+    spec: &RunnerSpec,
+    worktree: &Path,
+    prompt: &str,
+    schema_path: &Path,
+) -> Result<String> {
     let mut cmd = Command::new(&spec.bin);
     cmd.current_dir(worktree).args([
         "-p",
@@ -219,7 +232,7 @@ fn run_claude(spec: &RunnerSpec, worktree: &Path, prompt: &str) -> Result<String
         "--output-format",
         "json",
         "--json-schema",
-        REVIEW_JSON_SCHEMA,
+        &fs::read_to_string(schema_path)?,
     ]);
     if spec.model != "default" {
         cmd.args(["--model", &spec.model]);

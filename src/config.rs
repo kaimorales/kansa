@@ -96,6 +96,8 @@ pub struct ReviewerConfig {
     #[serde(default)]
     pub specialists: usize,
     #[serde(default)]
+    pub trace_mode: crate::trace::Mode,
+    #[serde(default)]
     pub judge_model: Option<String>,
     #[serde(default)]
     pub extra_instructions: String,
@@ -285,12 +287,17 @@ impl Config {
             cfg.reviewer.specialists == 0 || cfg.reviewer.targeted_checks,
             "specialists require targeted_checks"
         );
+        anyhow::ensure!(
+            cfg.reviewer.trace_mode == crate::trace::Mode::Off || cfg.reviewer.targeted_checks,
+            "trace_mode requires targeted_checks"
+        );
         if let Some(model) = &cfg.reviewer.judge_model {
             anyhow::ensure!(
-                cfg.reviewer.specialists > 0
+                (cfg.reviewer.specialists > 0
+                    || cfg.reviewer.trace_mode == crate::trace::Mode::Verify)
                     && !model.trim().is_empty()
                     && cfg.reviewer.backend != BackendKind::Custom,
-                "judge_model needs specialists and a named CLI backend"
+                "judge_model needs specialists or trace verification, and a named CLI backend"
             );
         }
         // A backend specified without a binary should use that backend's CLI.

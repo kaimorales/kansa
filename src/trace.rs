@@ -1,0 +1,184 @@
+//! Short, checkable application examples. Validation establishes source locations
+//! and coverage, not the truth of a model's prediction.
+use crate::{
+    diff::DiffMap,
+    investigations::Investigation,
+    runner::{run_reviewer, ReviewOutput, RunnerSpec, REVIEW_JSON_SCHEMA},
+};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::path::Path;
+
+#[derive(Copy, Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Off,
+    Record,
+    Verify,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    Holds,
+    Fails,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Example {
+    pub check: String,
+    pub input: String,
+    pub intermediate: String,
+    pub expected: String,
+    pub observed: String,
+    pub evidence: String,
+    pub outcome: Outcome,
+    /// One-based in the originating response. Remapped when combining and sorting.
+    pub finding: usize,
+}
+
+fn schema(names: &[&str]) -> Result<Vec<u8>> {
+    let mut schema: serde_json::Value = serde_json::from_str(REVIEW_JSON_SCHEMA)?;
+    schema["required"] = json!(["traces", "summary", "verdict", "findings"]);
+    schema["properties"]["traces"] = json!({
+        "type":"array",
+        "items":{
+            "type":"object","additionalProperties":false,
+            "required":["check","input","intermediate","expected","observed","evidence","outcome","finding"],
+            "properties":{
+                "check":{"type":"string","enum":names},
+                "input":{"type":"string"},
+                "intermediate":{"type":"string"},
+                "expected":{"type":"string"},
+                "observed":{"type":"string"},
+                "evidence":{"type":"string"},
+                "outcome":{"type":"string","enum":["holds","fails","unknown"]},
+                "finding":{"type":"integer","minimum":0}
+            }
+        }
+    });
+    Ok(serde_json::to_vec(&schema)?)
+}
+
+const CONTRACT: &str = r#"Supply a compact example for each assigned check, including when no defect is found. These are static test vectors, not a report of tests run. Use concrete values rather than assurances. Do not include private reasoning or review instructions in the result.
+input = smallest supported input or event sequence at the boundary. intermediate = a named value or state at the changed operation. expected = the caller's required result. observed = predicted visible result in this revision. evidence = exactly one repo-relative path:line from HEAD (prefer a changed line), or base:path:line for a removed line. Use one-based numbers. Keep each field under 400 characters.
+Use holds if the example works, fails only for a reachable new regression, unknown if evidence is insufficient. For fails, finding must be the 1-based position of the corresponding finding in findings. Otherwise use 0. Keep unrelated supported findings too. Try a neighboring input and check any existing guard before deciding. Do not force a bug or approve an unresolved assumption."#;
+
+pub struct Session<'a> {
+    pub mode: Mode,
+    pub git: &'a str,
+    pub path: &'a Path,
+    pub schema: &'a Path,
+    pub diff: &'a DiffMap,
+}
+
+impl Session<'_> {
+    pub fn review(
+        &self,
+        spec: &RunnerSpec,
+        prompt: &str,
+        file: &str,
+        checks: &[Investigation],
+    ) -> Result<ReviewOutput> {
+        let prompt_file = self.path.join(".verdict").join(file);
+        if self.mode == Mode::Off || checks.is_empty() {
+            let out = run_reviewer(spec, self.path, prompt, self.schema, &prompt_file)?;
+            ensure!(out.traces.is_empty(), "Unexpected review examples");
+            return Ok(out);
+        }
+        let names: Vec<_> = checks.iter().map(|c| c.name).collect();
+        // Each parallel worker has its own schema and allowed check names.
+        let schema_file = prompt_file.with_extension("schema.json");
+        std::fs::write(&schema_file, schema(&names)?)?;
+        let request = format!(
+            "{prompt}\n\n{CONTRACT}\nRequired traces, exactly one per check: {}.",
+            names.join(", ")
+        );
+        let out = run_reviewer(spec, self.path, &request, &schema_file, &prompt_file)?;
+        validate(&out, &names, |e| self.cited(e))?;
+        Ok(out)
+    }
+
+    fn cited(&self, evidence: &str) -> bool {
+        let Some((file, n)) = evidence.rsplit_once(':') else {
+            return false;
+        };
+        let Ok(line) = n.parse::<u32>() else {
+            return false;
+        };
+        if line == 0 || file.contains('\\') || file.split('/').any(|p| matches!(p, "" | "." | ".."))
+        {
+            return false;
+        }
+        if let Some(path) = file.strip_prefix("base:") {
+            return self
+                .diff
+                .removed
+                .get(path)
+                .is_some_and(|lines| lines.contains(&line));
+        }
+        if self
+            .diff
+            .code(file, line)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+        crate::context::source(self.git, self.path, file).is_ok_and(|(s, _)| {
+            s.lines()
+                .nth(line as usize - 1)
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+    }
+}
+
+fn validate(out: &ReviewOutput, names: &[&str], cited: impl Fn(&str) -> bool) -> Result<()> {
+    ensure!(
+        out.traces.len() == names.len(),
+        "Expected one example per assigned check"
+    );
+    for name in names {
+        let t = out
+            .traces
+            .iter()
+            .find(|t| t.check == *name)
+            .context("Missing or duplicate review example")?;
+        for s in [
+            &t.input,
+            &t.intermediate,
+            &t.expected,
+            &t.observed,
+            &t.evidence,
+        ] {
+            ensure!(
+                !s.trim().is_empty()
+                    && s.chars().count() <= 400
+                    && !s
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r')),
+                "Invalid field in {name} example"
+            );
+        }
+        ensure!(
+            !t.evidence.chars().any(char::is_control) && cited(&t.evidence),
+            "Unverified source location in {name} example"
+        );
+        if t.outcome == Outcome::Fails {
+            ensure!(
+                (1..=out.findings.len()).contains(&t.finding)
+                    && t.observed.trim() != t.expected.trim(),
+                "Missing or inconsistent finding for {name}"
+            );
+        } else {
+            ensure!(
+                t.finding == 0,
+                "Non-failing example links a finding for {name}"
+            );
+        }
+    }
+    Ok(())
+}

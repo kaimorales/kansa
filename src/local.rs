@@ -125,6 +125,9 @@ pub fn check(
                     index.parsed, index.reused, index.skipped
                 );
             }
+            if plan.trace_mode != crate::trace::Mode::Off {
+                println!("Examples · {:?}", plan.trace_mode);
+            }
             for (i, t) in plan.checks.iter().enumerate() {
                 let role = if i < plan.specialists {
                     "specialist"
@@ -134,7 +137,11 @@ pub fn check(
                 println!("\n{} ({role})\n{}", t.name, t.brief);
             }
             if let Some(judge) = plan.judge {
-                println!("\nVerifier if proposals exist · {judge}");
+                if plan.trace_mode == crate::trace::Mode::Verify {
+                    println!("\nVerify examples including clean results · {judge}");
+                } else {
+                    println!("\nVerifier if proposals exist · {judge}");
+                }
             }
             if let Some(model) = plan.escalation {
                 println!("Escalation if triggered · {model}");

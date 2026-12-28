@@ -18,6 +18,8 @@ pub struct Decision {
     pub summary: String,
     pub verdict: String,
     pub items: Vec<Item>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub traces: Vec<crate::trace::Example>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -38,19 +40,29 @@ impl Decision {
         pr: &PrDetail,
         model: String,
         escalated: bool,
-        mut output: ReviewOutput,
+        output: ReviewOutput,
         diff: &DiffMap,
         threshold: f64,
     ) -> Self {
-        output.findings.sort_by(|a, b| {
+        let mut indexed: Vec<_> = output.findings.into_iter().enumerate().collect();
+        indexed.sort_by(|(_, a), (_, b)| {
             rank(&a.severity)
                 .cmp(&rank(&b.severity))
                 .then_with(|| b.confidence.total_cmp(&a.confidence))
         });
-        let items = output
-            .findings
+        let mut traces = output.traces;
+        for t in &mut traces {
+            if t.finding > 0 {
+                t.finding = indexed
+                    .iter()
+                    .position(|(i, _)| *i == t.finding - 1)
+                    .expect("validated trace index")
+                    + 1;
+            }
+        }
+        let items = indexed
             .into_iter()
-            .map(|mut f| {
+            .map(|(_, mut f)| {
                 let anchor = diff.right_path(&f.path, f.line);
                 let inline = anchor.is_some();
                 f.path = anchor.unwrap_or_else(|| normalize_rel_path(&f.path));
@@ -81,6 +93,7 @@ impl Decision {
             summary: output.summary,
             verdict: output.verdict,
             items,
+            traces,
         }
     }
 
@@ -242,6 +255,12 @@ impl Decision {
         next
     }
 
+    pub fn inconclusive(&self) -> bool {
+        self.traces
+            .iter()
+            .any(|t| t.outcome == crate::trace::Outcome::Unknown)
+    }
+
     pub fn render(&self) -> (String, Vec<InlineComment>, usize) {
         let mut comments = Vec::new();
         let mut folded = String::new();
@@ -273,7 +292,9 @@ impl Decision {
                 folded.push_str(&format!("\n\n`{}`\n\n{text}", item.location()));
             }
         }
-        let label = if self.items.iter().any(|i| i.withheld.is_some()) {
+        let label = if self.inconclusive() {
+            format!("{count} finding(s) to review. Some targeted checks were inconclusive.")
+        } else if self.items.iter().any(|i| i.withheld.is_some()) {
             format!(
                 "{count} finding{} to review.",
                 if count == 1 { "" } else { "s" }
@@ -299,6 +320,9 @@ impl Decision {
             self.model,
             self.title
         );
+        for t in &self.traces {
+            println!("  {} · {:?} · {}", t.check, t.outcome, t.evidence);
+        }
         for (n, item) in self.items.iter().enumerate() {
             let f = &item.finding;
             let dest =
@@ -479,6 +503,7 @@ mod tests {
             summary: "Test".into(),
             verdict: "comment".into(),
             findings,
+            traces: vec![],
         };
         Decision::build(
             "example/test",
