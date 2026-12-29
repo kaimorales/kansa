@@ -2,7 +2,7 @@
 
 A tiny, stdlib-only Python benchmark harness for calibrating real-model PR reviews run through `verdict check --base main --json`.
 
-It creates 26 small invented Python repositories (<120 lines of code each) at runtime in temporary directories using `git init` (no `git worktree`, no git hooks, explicit local fixture author, no network). Every repository has a multi-commit `main` history and a `candidate` branch checked out at `HEAD`.
+It creates 28 small invented Python repositories (<120 lines of code each) at runtime in temporary directories using `git init` (no `git worktree`, no git hooks, explicit local fixture author, no network). Every repository has a multi-commit `main` history and a `candidate` branch checked out at `HEAD`.
 
 ## Cases
 
@@ -24,10 +24,11 @@ It creates 26 small invented Python repositories (<120 lines of code each) at ru
 | `kiosk_availability`, `clean_kiosk_availability` | paired | `mocked_contract` | A mock gives two reads the same value. The real venue determines whether switching to the property overstates availability when seats are on hold. |
 | `slideshow_pause`, `clean_slideshow_pause` | paired | `event_order` | Closing a panel sends a hidden event. Can another panel still be open when playback resumes? |
 | `night_packet`, `clean_night_packet` | paired | `command_default` | Printing now requires an option to include notes. Does the scheduled caller still print them? |
+| `route_labels`, `clean_route_labels` | paired | `removed_argument` | A call drops one argument. Does the default still preserve delivery order across all 121 sample routes? |
 
 The paired score requires exactly one active finding matching the regression and zero active findings on its clean control. A timeout or error on either side counts as a failed pair. Selecting just one side leaves that pair out of the denominator. The JSON summary exposes `pairs_passed` and `pairs_total`. During model runs, each temporary checkout has the neutral name `project` so the path cannot give away which side is clean.
 
-Each development pair shares inputs and assertions. The serial and preview pairs vary the patch. The workshop, print quote, register, photo, gallery, kiosk, slideshow and night packet pairs use identical patches within each pair. Only an untouched file differs, so the reviewer needs to inspect the unchanged caller or provider in `booking.py`, `pricing.py`, `catalog.py`, `editor.py`, `surfaces.py`, `venue.py`, `panels.py` or `handover.py` to tell the cases apart.
+Each development pair shares inputs and assertions. The serial and preview pairs vary the patch. The workshop, print quote, register, photo, gallery, kiosk, slideshow, night packet and route label pairs use identical patches within each pair. Only an untouched file differs, so the reviewer needs to inspect the unchanged caller or provider in `booking.py`, `pricing.py`, `catalog.py`, `editor.py`, `surfaces.py`, `venue.py`, `panels.py`, `handover.py` or `printing.py` to tell the cases apart.
 
 The slideshow oracle tries all 256 four-command sequences, checking playback after each command. It tracks the panels the public controls actually opened or closed. One provider allows Help and Details to overlap. The other rejects a second panel, so the same visibility callback works there. This bounded check covers those sequences only.
 

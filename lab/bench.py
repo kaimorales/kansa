@@ -36,6 +36,7 @@ CONTROL_PAIRS = (
     ("kiosk_availability", "clean_kiosk_availability"),
     ("slideshow_pause", "clean_slideshow_pause"),
     ("night_packet", "clean_night_packet"),
+    ("route_labels", "clean_route_labels"),
     ("register_price_refresh", "clean_register_price_refresh"),
 )
 FORBIDDEN_LEAK_TOKENS = (
@@ -648,6 +649,7 @@ def _verify_harness_units() -> list[str]:
         ("kiosk_availability", "clean_kiosk_availability", "venue.py"),
         ("slideshow_pause", "clean_slideshow_pause", "panels.py"),
         ("night_packet", "clean_night_packet", "handover.py"),
+        ("route_labels", "clean_route_labels", "printing.py"),
         ("register_price_refresh", "clean_register_price_refresh", "catalog.py"),
     ):
         a, b = by_name[broken], by_name[clean]

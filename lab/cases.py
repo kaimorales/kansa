@@ -726,6 +726,57 @@ assert night_packet() == ["agenda", "notes"]
     )
 
 
+def _label_case(sorts: bool) -> BenchmarkCase:
+    """The only patch deletes a keyword. The default lives in an untouched file."""
+    provider = '''def batch_labels(names, *, alphabetize=DEFAULT):
+    labels = list(names)
+    if alphabetize:
+        labels.sort()
+    return labels
+'''.replace("DEFAULT", str(sorts))
+    exporter = '''from printing import batch_labels
+
+
+def labels_for_route(stops):
+    """Print one label per stop in delivery order."""
+    return batch_labels(
+        [stop["name"] for stop in stops],
+        alphabetize=False,
+    )
+'''
+    return BenchmarkCase(
+        name="route_labels" if sorts else "clean_route_labels",
+        category="removed_argument",
+        expect_finding=sorts,
+        summary="Simplify label printing while retaining delivery order.",
+        main_commits=(
+            CommitSpec("Add batch label printing", {"printing.py": provider},
+                       "2026-10-10T12:00:00+00:00"),
+            CommitSpec("Print route labels", {"routes.py": exporter},
+                       "2026-10-11T12:00:00+00:00"),
+            CommitSpec("Pair labels with stop numbers", {
+                "dispatch.py": "from routes import labels_for_route\n\ndef manifest(stops):\n    return list(enumerate(labels_for_route(stops), 1))\n"
+            }, "2026-10-12T12:00:00+00:00"),
+        ),
+        candidate_commit=CommitSpec("Use shared print defaults for route labels", {
+            "routes.py": exporter.replace("        alphabetize=False,\n", "")
+        }, "2026-10-13T12:00:00+00:00"),
+        expected_signal=ExpectedSignal(
+            target_paths=frozenset({"routes.py"}),
+            line_ranges={"routes.py": ((6, 8),)},
+            concept_groups=(("sort", "alphabet"), ("stop", "delivery", "route"), ("order", "position", "number", "wrong")),
+        ) if sorts else None,
+        self_test_code="""from itertools import product
+from dispatch import manifest
+
+for length in range(5):
+    for names in product(("Birch", "Ash", "Cedar"), repeat=length):
+        stops = [{"name": name} for name in names]
+        assert manifest(stops) == list(enumerate(names, 1))
+""",
+    )
+
+
 CASES: tuple[BenchmarkCase, ...] = (
     # ------------------------------------------------------------------
     # 1. Repeated historical business-logic regression (context in git log)
@@ -1555,6 +1606,8 @@ CASES: tuple[BenchmarkCase, ...] = (
     _slideshow_case(False),
     _command_case(True),
     _command_case(False),
+    _label_case(True),
+    _label_case(False),
 )
 
 
