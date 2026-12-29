@@ -66,6 +66,8 @@ This is a line-based hint for Python, Dart, Java, JavaScript, TypeScript, Kotlin
 
 The “Possible callers and tests” section searches committed source files in related languages. For example, a change in TypeScript can surface a JSX caller. Verdict looks up at most ten names, preferring declarations in patch hunk headers. It ranks nearby files and calls first, with up to two lines per file and twelve overall. This text search can miss dynamic dispatch, string-based registrations and languages outside its extension list. Same-name matches still need verification. The syntax index runs separately.
 
+When an example changes from `parcel pack` to `parcel pack --receipt`, Verdict can also show scripts that still run the bare command. It checks the first adjacent replacement adding just one long option and shows up to six untouched files at HEAD. It searches for exact shell lines, simple wrappers like `parcel("pack")` and argument lists like `["parcel", "pack"]`. It never runs those commands. A wrapper might supply its own defaults. Check the caller before treating a match as a regression. Multiline commands, aliases and other argument formats can be missed. The search stops after three seconds or 128 KiB of Git output.
+
 Set `history_context = false` to turn off automatic history, notes, feedback and syntax evidence. The model still has a checkout.
 
 ### Callers and definitions

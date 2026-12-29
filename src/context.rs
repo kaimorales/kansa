@@ -1,5 +1,6 @@
 //! Small, inspectable leads from history. No hosted index or embeddings.
 //! Prefer the base branch for intent, and the actual PR head for references.
+mod commands;
 mod ownership;
 mod references;
 use anyhow::{ensure, Context, Result};
@@ -27,7 +28,7 @@ impl Repo<'_> {
         let (output, truncated) = crate::process::prefix(
             Command::new(self.bin)
                 .current_dir(self.dir)
-                // Only the reference search uses fixed glob patterns.
+                // Grep callers use only fixed glob patterns.
                 .args((args[0] != "grep").then_some("--literal-pathspecs"))
                 .args(args)
                 .env("GIT_NO_LAZY_FETCH", "1")
@@ -47,6 +48,17 @@ impl Repo<'_> {
         }
         Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
     }
+}
+
+// Parse `git grep -n -z HEAD` with NUL separators, including paths with colons.
+fn grep_rows(hits: &str) -> impl Iterator<Item = (&str, u32, &str)> {
+    hits.lines().filter_map(|line| {
+        let (path, rest) = line.strip_prefix("HEAD:")?.split_once('\0')?;
+        let (line, text) = rest.split_once('\0')?;
+        let number = line.parse::<u32>().ok()?;
+        (number > 0 && !path.chars().any(char::is_control) && text.len() <= 2048)
+            .then_some((path, number, text))
+    })
 }
 
 pub fn ownership_hint(bin: &str, dir: &Path, patch: &crate::diff::DiffMap) -> Option<String> {
@@ -335,6 +347,9 @@ pub fn inspect(
 
     let mut names = BTreeSet::new();
     if let Some(patch) = diff {
+        if let Some(calls) = commands::find(&git, patch, paths) {
+            lines.push(calls);
+        }
         names = symbols(patch);
     } else {
         for path in targets.iter().take(3) {

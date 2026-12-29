@@ -953,3 +953,45 @@ fn references_cross_js_extensions_and_keep_the_committed_call_over_imports() {
         .1;
     assert_eq!(refs.trim(), "src/checkout view.jsx:2:const one = calculateCart();\nsrc/checkout view.jsx:3:const two = calculateCart();");
 }
+
+#[test]
+fn a_new_command_option_surfaces_committed_consumers_across_languages() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let store = tempfile::tempdir().unwrap();
+    setup(root);
+    let guide = root.join("guide.md");
+    fs::write(&guide, "Use `parcel pack` for the delivery kit.\n").unwrap();
+    for (path, text) in [
+        ("nightly.sh", "set -e\nparcel pack\n"),
+        ("preview.ts", "await parcel('pack');\n"),
+        ("weekly.py", "run(['parcel', 'pack'])\n"),
+        ("manual.py", "parcel('pack', '--receipt')\n"),
+        (
+            "other.sh",
+            "parcel package\nother-parcel pack\n# parcel pack\n",
+        ),
+        ("notes.ts", "const sample = 'parcel pack';\n"),
+    ] {
+        fs::write(root.join(path), text).unwrap();
+    }
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "Add packing jobs"]);
+    git(root, &["switch", "-c", "topic"]);
+    fs::write(guide, "Use `parcel pack --receipt` for the delivery kit.\n").unwrap();
+    git(root, &["commit", "-am", "Make printed receipts optional"]);
+    fs::write(root.join("nightly.sh"), "parcel pack --receipt\n").unwrap();
+
+    let evidence = explain(root, store.path(), "");
+    for present in [
+        "nightly.sh:2:parcel pack",
+        "preview.ts:1:await parcel('pack');",
+        "weekly.py:1:run(['parcel', 'pack'])",
+    ] {
+        assert!(evidence.contains(present), "{evidence}");
+    }
+    for absent in ["manual.py:", "other.sh:", "notes.ts:", "guide.md:1:"] {
+        assert!(!evidence.contains(absent), "{evidence}");
+    }
+    assert!(!explain(root, store.path(), "history_context=false").contains("nightly.sh:"));
+}

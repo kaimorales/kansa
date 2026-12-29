@@ -138,18 +138,8 @@ pub(super) fn find(
     ]);
     let hits = git.read(&args)?;
     let mut candidates = Vec::new();
-    for line in hits.lines() {
-        let Some((path, rest)) = line.strip_prefix("HEAD:").and_then(|s| s.split_once('\0')) else {
-            continue;
-        };
-        let Some((number, text)) = rest.split_once('\0') else {
-            continue;
-        };
-        if targets.contains(&path)
-            || path.chars().any(char::is_control)
-            || number.parse::<u32>().is_err()
-            || text.len() > 2048
-        {
+    for (path, number, text) in super::grep_rows(&hits) {
+        if targets.contains(&path) {
             continue;
         }
         let prefix = format!("{path}:{number}:");
