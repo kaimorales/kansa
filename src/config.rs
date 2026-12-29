@@ -15,35 +15,47 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct GithubConfig {
     pub owners: Vec<String>,
-    #[serde(default)]
     pub exclude_repos: Vec<String>,
-    #[serde(default)]
     pub only_repos: Vec<String>,
-    #[serde(default)]
     pub include_forks: bool,
-    #[serde(default)]
     pub allow_fork_prs: bool,
-    #[serde(default)]
     pub include_drafts: bool,
-    #[serde(default = "default_ignore_authors")]
     pub ignore_authors: Vec<String>,
-    #[serde(default = "default_poll_interval_secs")]
     pub poll_interval_secs: u64,
-    #[serde(default = "default_max_pr_age_hours")]
     pub max_pr_age_hours: u64,
-    #[serde(default = "default_max_reviews_per_poll")]
     pub max_reviews_per_poll: usize,
-    #[serde(default = "default_true")]
     pub seed_existing_on_first_run: bool,
-    #[serde(default = "default_max_diff_bytes")]
     pub max_diff_bytes: usize,
-    #[serde(default = "default_gh_bin")]
     pub gh_bin: String,
-    #[serde(default = "default_git_bin")]
     pub git_bin: String,
+}
+
+impl Default for GithubConfig {
+    fn default() -> Self {
+        Self {
+            owners: vec![],
+            only_repos: vec![],
+            exclude_repos: vec![],
+            include_forks: false,
+            allow_fork_prs: false,
+            include_drafts: false,
+            ignore_authors: vec![
+                "dependabot[bot]".into(),
+                "renovate[bot]".into(),
+                "github-actions[bot]".into(),
+            ],
+            poll_interval_secs: 60,
+            max_pr_age_hours: 72,
+            max_reviews_per_poll: 3,
+            seed_existing_on_first_run: true,
+            max_diff_bytes: 250_000,
+            gh_bin: "gh".into(),
+            git_bin: "git".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -120,27 +132,19 @@ pub struct ReviewerConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct EscalationConfig {
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
     pub fallback_to_primary: bool,
-    #[serde(default = "default_escalation_backend")]
     pub backend: BackendKind,
-    #[serde(default = "default_agy_bin")]
     pub bin: String,
-    #[serde(default = "default_escalation_model")]
     pub model: String,
+    // An explicit escalation section without an effort inherits the CLI setting.
     #[serde(default)]
     pub effort: Option<String>,
-    #[serde(default = "default_escalation_timeout_secs")]
     pub timeout_secs: u64,
-    #[serde(default = "default_trigger_severities")]
     pub trigger_severities: Vec<String>,
-    #[serde(default = "default_trigger_paths")]
     pub trigger_paths: Vec<String>,
-    #[serde(default)]
     pub custom_command: Vec<String>,
 }
 
@@ -149,45 +153,25 @@ impl Default for EscalationConfig {
         Self {
             enabled: false,
             fallback_to_primary: false,
-            backend: default_escalation_backend(),
+            backend: BackendKind::Agy,
             bin: default_agy_bin(),
-            model: default_escalation_model(),
+            model: "gemini-4-neon".into(),
             effort: Some("high".to_string()),
-            timeout_secs: default_escalation_timeout_secs(),
-            trigger_severities: default_trigger_severities(),
-            trigger_paths: default_trigger_paths(),
+            timeout_secs: 360,
+            trigger_severities: vec!["critical".into(), "high".into()],
+            trigger_paths: vec![
+                "**/auth/**".into(),
+                "**/security/**".into(),
+                "**/migrations/**".into(),
+                "**/*.sql".into(),
+            ],
             custom_command: Vec::new(),
         }
     }
 }
 
-fn default_ignore_authors() -> Vec<String> {
-    vec![
-        "dependabot[bot]".into(),
-        "renovate[bot]".into(),
-        "github-actions[bot]".into(),
-    ]
-}
-fn default_poll_interval_secs() -> u64 {
-    60
-}
-fn default_max_pr_age_hours() -> u64 {
-    72
-}
-fn default_max_reviews_per_poll() -> usize {
-    3
-}
 fn default_true() -> bool {
     true
-}
-fn default_max_diff_bytes() -> usize {
-    250_000
-}
-fn default_gh_bin() -> String {
-    "gh".into()
-}
-fn default_git_bin() -> String {
-    "git".into()
 }
 fn default_agy_bin() -> String {
     "agy".into()
@@ -204,27 +188,6 @@ fn default_max_comments() -> usize {
 fn default_max_failures() -> u32 {
     2
 }
-fn default_escalation_backend() -> BackendKind {
-    BackendKind::Agy
-}
-fn default_escalation_model() -> String {
-    "gemini-4-neon".into()
-}
-fn default_escalation_timeout_secs() -> u64 {
-    360
-}
-fn default_trigger_severities() -> Vec<String> {
-    vec!["critical".into(), "high".into()]
-}
-fn default_trigger_paths() -> Vec<String> {
-    vec![
-        "**/auth/**".into(),
-        "**/security/**".into(),
-        "**/migrations/**".into(),
-        "**/*.sql".into(),
-    ]
-}
-
 pub fn default_config_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -474,6 +437,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let base = "[github]\nowners=['example']\n[reviewer]\nbackend='codex'\nmodel='default'\n";
+        fs::write(&path, base.replace("owners=['example']", "")).unwrap();
+        assert!(Config::load(Some(&path))
+            .unwrap_err()
+            .to_string()
+            .contains("github.owners"));
         for extra in [
             "dryrun=true",
             "timeout_secs=0",
@@ -487,6 +455,8 @@ mod tests {
         let (cfg, _) = Config::load(Some(&path)).unwrap();
         assert_eq!(cfg.reviewer.bin, "codex");
         assert_eq!(cfg.escalation.bin, "claude");
+        assert_eq!(cfg.escalation.effort, None);
+        assert_eq!(cfg.escalation.timeout_secs, 360);
         fs::write(&path, format!("{base}bin='override'")).unwrap();
         assert_eq!(
             Config::load(Some(&path)).unwrap().0.reviewer.bin,
