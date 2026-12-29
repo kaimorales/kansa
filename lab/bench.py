@@ -38,6 +38,10 @@ CONTROL_PAIRS = (
     ("night_packet", "clean_night_packet"),
     ("route_labels", "clean_route_labels"),
     ("register_price_refresh", "clean_register_price_refresh"),
+    ("bulletin_delivery", "clean_bulletin_delivery"),
+    ("issue_schedule", "clean_issue_schedule"),
+    ("proof_history", "clean_proof_history"),
+    ("weekly_mileage", "clean_weekly_mileage"),
 )
 FORBIDDEN_LEAK_TOKENS = (
     "answer_key",
@@ -653,6 +657,10 @@ def _verify_harness_units() -> list[str]:
         ("night_packet", "clean_night_packet", "handover.py"),
         ("route_labels", "clean_route_labels", "printing.py"),
         ("register_price_refresh", "clean_register_price_refresh", "catalog.py"),
+        ("bulletin_delivery", "clean_bulletin_delivery", "channel.py"),
+        ("issue_schedule", "clean_issue_schedule", "intake.py"),
+        ("proof_history", "clean_proof_history", "bindery.py"),
+        ("weekly_mileage", "clean_weekly_mileage", "storage.py"),
     ):
         a, b = by_name[broken], by_name[clean]
         assert a.expect_finding and not b.expect_finding

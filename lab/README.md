@@ -2,7 +2,7 @@
 
 A tiny, stdlib-only Python benchmark harness for calibrating real-model PR reviews run through `verdict check --base main --json`.
 
-It creates 28 small invented Python repositories (<120 lines of code each) at runtime in temporary directories using `git init` (no `git worktree`, no git hooks, explicit local fixture author, no network). Every repository has a multi-commit `main` history and a `candidate` branch checked out at `HEAD`.
+It creates 36 small invented Python repositories (<120 lines of code each) at runtime in temporary directories using `git init` (no `git worktree`, no git hooks, explicit local fixture author, no network). Every repository has a multi-commit `main` history and a `candidate` branch checked out at `HEAD`.
 
 ## Cases
 
@@ -25,10 +25,14 @@ It creates 28 small invented Python repositories (<120 lines of code each) at ru
 | `slideshow_pause`, `clean_slideshow_pause` | paired | `event_order` | Closing a panel sends a hidden event. Can another panel still be open when playback resumes? |
 | `night_packet`, `clean_night_packet` | paired | `command_default` | Printing now requires an option to include notes. Does the scheduled caller still print them? |
 | `route_labels`, `clean_route_labels` | paired | `removed_argument` | A call drops one argument. Does the default still preserve delivery order across all 121 sample routes? |
+| `weekly_mileage`, `clean_weekly_mileage` | paired | `sql_aggregation` | A weekly report joins service miles to boardings. Does the view return one row per route and day, or one per bus? |
+| `proof_history`, `clean_proof_history` | paired | `archive_identity` | A print proof index replaces archive entries with names. Do those names uniquely identify older revisions? |
+| `issue_schedule`, `clean_issue_schedule` | paired | `calendar_composition` | Does resuming a monthly series after February give the same dates as reading the full schedule? |
+| `bulletin_delivery`, `clean_bulletin_delivery` | paired | `nested_dispatch` | A broadcaster reuses a buffer. Does the next paragraph arrive during publication or after the buffer clears? |
 
 The paired score requires exactly one active finding matching the regression and zero active findings on its clean control. A timeout or error on either side counts as a failed pair. Selecting just one side leaves that pair out of the denominator. The JSON summary exposes `pairs_passed` and `pairs_total`. During model runs, each temporary checkout has the neutral name `project` so the path cannot give away which side is clean.
 
-Each development pair shares inputs and assertions. The serial and preview pairs vary the patch. The workshop, print quote, register, photo, gallery, kiosk, slideshow, night packet and route label pairs use identical patches within each pair. Only an untouched file differs, so the reviewer needs to inspect the unchanged caller or provider in `booking.py`, `pricing.py`, `catalog.py`, `editor.py`, `surfaces.py`, `venue.py`, `panels.py`, `handover.py` or `printing.py` to tell the cases apart.
+The 15 pairs share inputs and assertions within each pair. The serial and preview pairs vary the patch. The other 13 pairs keep the patch identical and vary one untouched file. For example, the same archive lookup is correct when the publisher assigns each proof a distinct name. When the publisher reuses a name, that lookup silently returns the last revision. The self-test checks that the candidate commit and assertions match and that only the expected dependency differs.
 
 The slideshow oracle tries all 256 four-command sequences, checking playback after each command. It tracks the panels the public controls actually opened or closed. One provider allows Help and Details to overlap. The other rejects a second panel, so the same visibility callback works there. This bounded check covers those sequences only.
 
@@ -52,6 +56,7 @@ python3 lab/bench.py --self-test
 python3 lab/bench.py --list
 python3 lab/bench.py --self-test --case billing_proration_regression
 python3 lab/bench.py --self-test --limit 2
+python3 lab/bench.py --self-test --case proof_history,clean_proof_history
 ```
 
 ### 3. Run against a real `verdict` binary

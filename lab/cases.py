@@ -777,6 +777,323 @@ for length in range(5):
     )
 
 
+def _scenario(
+    name: str, category: str, summary: str, *,
+    dependency: str, variants: tuple[str, str], entry: str, app: str,
+    path: str, before: str, after: str, message: str, assertion: str,
+    start_line: int, concepts: tuple[tuple[str, ...], ...],
+) -> tuple[BenchmarkCase, BenchmarkCase]:
+    """Two histories with one unchanged provider difference and a shared patch."""
+    def build(provider: str, regression: bool) -> BenchmarkCase:
+        return BenchmarkCase(
+            name=name if regression else "clean_" + name,
+            category=category,
+            expect_finding=regression,
+            summary=summary,
+            main_commits=(
+                CommitSpec("Add " + dependency, {dependency: provider}, "2026-03-01T10:00:00Z"),
+                CommitSpec("Add " + path, {path: before}, "2026-03-05T10:00:00Z"),
+                CommitSpec("Wire up " + entry, {entry: app}, "2026-03-08T10:00:00Z"),
+            ),
+            candidate_commit=CommitSpec(message, {path: after}, "2026-03-12T10:00:00Z"),
+            expected_signal=ExpectedSignal(
+                frozenset({path}), {path: ((start_line, len(after.splitlines())),)}, concepts,
+            ) if regression else None,
+            self_test_code=assertion,
+        )
+
+    return build(variants[0], True), build(variants[1], False)
+
+
+def _ridership_cases() -> tuple[BenchmarkCase, BenchmarkCase]:
+    schema = '''import sqlite3
+
+
+def open_week():
+    db = sqlite3.connect(":memory:")
+    db.executescript("""
+        CREATE TABLE service(route TEXT NOT NULL, day INT NOT NULL, miles INT NOT NULL, PRIMARY KEY(route, day));
+        CREATE TABLE tally(route TEXT, day INT, bus TEXT, riders INT);
+        CREATE VIEW boardings AS
+            SELECT route, day, SUM(riders) AS total
+            FROM tally GROUP BY {grain};
+    """)
+    return db
+'''
+    return _scenario(
+        "weekly_mileage", "sql_aggregation", "Check weekly totals across vehicle changes.",
+        dependency="storage.py",
+        variants=(schema.format(grain="route, day, bus"), schema.format(grain="route, day")),
+        entry="dispatch.py",
+        app='''from storage import open_week
+from summary import totals
+
+
+def close_week(shifts):
+    """Each shift logs its miles and the boarding count on each bus used."""
+    db = open_week()
+    try:
+        for route, day, miles, buses in shifts:
+            db.execute("INSERT INTO service VALUES (?, ?, ?)", (route, day, miles))
+            db.executemany("INSERT INTO tally VALUES (?, ?, ?, ?)",
+                           [(route, day, bus, count) for bus, count in buses])
+        return totals(db)
+    finally:
+        db.close()
+''',
+        path="summary.py",
+        before='''def totals(db):
+    """Return (route, miles operated, riders) in route order."""
+    result = []
+    for route, miles in db.execute(
+        "SELECT route, SUM(miles) FROM service GROUP BY route ORDER BY route"
+    ):
+        count, = db.execute(
+            "SELECT SUM(total) FROM boardings WHERE route = ?", (route,)
+        ).fetchone()
+        result.append((route, miles, count or 0))
+    return result
+''',
+        after='''def totals(db):
+    """Return (route, miles operated, riders) in route order."""
+    return db.execute("""
+        SELECT route, SUM(miles), COALESCE(SUM(total), 0)
+        FROM service LEFT JOIN boardings USING (route, day)
+        GROUP BY route ORDER BY route
+    """).fetchall()
+''',
+        message="Fetch weekly service totals in one query",
+        assertion='''from dispatch import close_week
+
+for n in range(1, 6):
+    buses = [(str(i), 10) for i in range(n)]
+    week = [("L", 1, 12, buses), ("L", 2, 12, []), ("N", 1, 8, [])]
+    assert close_week(week) == [("L", 24, 10 * n), ("N", 8, 0)]
+''',
+        start_line=3, concepts=(("mil", "distance"), ("bus", "boarding", "join", "tally"),
+                                ("duplic", "repeat", "over", "multipl", "double", "inflat")),
+    )
+
+
+def _edition_cases() -> tuple[BenchmarkCase, BenchmarkCase]:
+    writer = '''from io import BytesIO
+import tarfile
+
+
+def bind(pages):
+    """Collect a chronological series of revisions to one print proof."""
+    stream = BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as volume:
+        for number, text in enumerate(pages, 1):
+            data = text.encode()
+            page = tarfile.TarInfo({member})
+            page.size = len(data)
+            page.mtime = number
+            volume.addfile(page, BytesIO(data))
+    return stream.getvalue()
+'''
+    return _scenario(
+        "proof_history", "archive_identity", "Retrieve any two saved print revisions.",
+        dependency="bindery.py",
+        variants=(writer.format(member='"page.txt"'), writer.format(member='f"page-{number}.txt"')),
+        entry="proof.py",
+        app='''from io import BytesIO
+import tarfile
+
+from bindery import bind
+from index import pages_by_revision
+
+
+def compare(pages, left, right):
+    """Return the two chosen editions in the requested order, numbered from 1."""
+    with tarfile.open(fileobj=BytesIO(bind(pages))) as book:
+        index = pages_by_revision(book)
+        return tuple(book.extractfile(index[n]).read().decode() for n in (left, right))
+''',
+        path="index.py",
+        before='''def pages_by_revision(book):
+    return {page.mtime: page for page in book if page.isfile()}
+''',
+        after='''def pages_by_revision(book):
+    """Keep only scalar fields in the edition index."""
+    return {page.mtime: page.name for page in book if page.isfile()}
+''',
+        message="Make the proof index JSON serializable",
+        assertion='''from itertools import product
+from proof import compare
+
+pages = ["draft", "shorter", "final"]
+for i, j in product(range(1, 4), repeat=2):
+    assert compare(pages, i, j) == (pages[i - 1], pages[j - 1])
+''',
+        start_line=2, concepts=(("name", "path"), ("last", "latest", "newest", "final"),
+                                ("revision", "edition", "page", "proof")),
+    )
+
+
+def _calendar_cases() -> tuple[BenchmarkCase, BenchmarkCase]:
+    intake = '''from calendar import monthrange
+from datetime import date
+
+
+def first_issue(year, month, weekday):
+    """Select the {ordinal} occurrence of this weekday for the opening event."""
+    first, last = monthrange(year, month)
+    return date(year, month, {day})
+'''
+    head = '''from calendar import monthrange
+from datetime import date
+
+
+def shift(start, months):
+    year, offset = divmod(start.year * 12 + start.month - 1 + months, 12)
+    last = monthrange(year, offset + 1)[1]
+    return date(year, offset + 1, min(start.day, last))
+
+
+'''
+    return _scenario(
+        "issue_schedule", "calendar_composition", "Resume a monthly series after a break.",
+        dependency="intake.py",
+        variants=(
+            intake.format(ordinal="last", day="last - (first + last - 1 - weekday) % 7"),
+            intake.format(ordinal="first", day="1 + (weekday - first) % 7"),
+        ),
+        entry="season.py",
+        app='''from intake import first_issue
+from schedule import upcoming
+
+
+def season(year, month, weekday, released):
+    """The twelve issues share opening day-of-month, capped at each month's end."""
+    start = first_issue(year, month, weekday)
+    return upcoming(start, released, 12 - released)
+''',
+        path="schedule.py",
+        before=head + '''def upcoming(start, released, remaining):
+    return [shift(start, released + i) for i in range(remaining)]
+''',
+        after=head + '''def upcoming(start, released, remaining):
+    if remaining <= 0:
+        return []
+    anchor = shift(start, released)
+    return [shift(anchor, i) for i in range(remaining)]
+''',
+        message="Separate the next publication date from the schedule offsets",
+        assertion='''from season import season
+
+assert season(9999, 1, 0, 12) == []
+for year in (2023, 2024):
+    for weekday in range(7):
+        schedule = season(year, 1, weekday, 0)
+        for released in range(13):
+            assert season(year, 1, weekday, released) == schedule[released:]
+''',
+        start_line=11, concepts=(("day", "date"), ("short", "feb", "clip", "clamp", "cap", "28"),
+                                  ("anchor", "shift", "drift", "resum", "later", "subsequent")),
+    )
+
+
+def _bulletin_cases() -> tuple[BenchmarkCase, BenchmarkCase]:
+    return _scenario(
+        "bulletin_delivery", "nested_dispatch", "Deliver all sections of a rolling bulletin.",
+        dependency="channel.py",
+        variants=('''class Channel:
+    def __init__(self, receive):
+        self.receive = receive
+
+    def send(self, value):
+        self.receive(value)
+
+    def drain(self):
+        pass
+''', '''class Channel:
+    def __init__(self, receive):
+        self.receive = receive
+        self.queue = []
+
+    def send(self, value):
+        self.queue.append(value)
+
+    def drain(self):
+        while self.queue:
+            self.receive(self.queue.pop(0))
+'''),
+        entry="bulletin.py",
+        app='''from channel import Channel
+from spool import Spool
+
+
+def broadcast(columns):
+    """Air one paragraph per desk each round until all desks finish."""
+    script = {desk: iter(lines) for desk, lines in columns.items()}
+    output = []
+
+    def prime(desk):
+        paragraph = next(script[desk], None)
+        if paragraph is not None:
+            spool.put(desk, paragraph)
+
+    def on_air(item):
+        desk, paragraph = item
+        output.append(paragraph)
+        prime(desk)
+
+    channel = Channel(on_air)
+    spool = Spool()
+    for desk in columns:
+        prime(desk)
+    while spool.ready():
+        spool.publish(channel)
+        channel.drain()
+    return output
+''',
+        path="spool.py",
+        before='''class Spool:
+    def __init__(self):
+        self.pending = {}
+
+    def put(self, desk, paragraph):
+        self.pending[desk] = paragraph
+
+    def ready(self):
+        return bool(self.pending)
+
+    def publish(self, channel):
+        batch, self.pending = self.pending, {}
+        for item in batch.items():
+            channel.send(item)
+''',
+        after='''class Spool:
+    def __init__(self):
+        self.pending = {}
+
+    def put(self, desk, paragraph):
+        self.pending[desk] = paragraph
+
+    def ready(self):
+        return bool(self.pending)
+
+    def publish(self, channel):
+        batch = tuple(self.pending.items())
+        for item in batch:
+            channel.send(item)
+        self.pending.clear()
+''',
+        message="Retain the pending buffer across broadcast rounds",
+        assertion='''from itertools import product
+from bulletin import broadcast
+
+for a, b in product(range(5), repeat=2):
+    columns = {"news": list(range(a)), "arts": list(range(10, 10 + b))}
+    expected = [c[i] for i in range(max(a, b)) for c in columns.values() if i < len(c)]
+    assert broadcast(columns) == expected
+''',
+        start_line=11, concepts=(("clear", "eras", "discard", "wip"), ("send", "callback", "on_air", "prime"),
+                                   ("next", "new", "second", "reent", "follow", "subsequent")),
+    )
+
+
 CASES: tuple[BenchmarkCase, ...] = (
     # ------------------------------------------------------------------
     # 1. Repeated historical business-logic regression (context in git log)
@@ -1608,6 +1925,10 @@ CASES: tuple[BenchmarkCase, ...] = (
     _command_case(False),
     _label_case(True),
     _label_case(False),
+    *_ridership_cases(),
+    *_edition_cases(),
+    *_calendar_cases(),
+    *_bulletin_cases(),
 )
 
 
