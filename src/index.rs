@@ -279,10 +279,37 @@ fn load(
     Ok(result)
 }
 
-fn intersects(lines: &[u32], start: u32, end: u32) -> bool {
-    lines
-        .get(lines.partition_point(|v| *v < start))
-        .is_some_and(|n| *n <= end)
+// A deleted argument or guard changes the surrounding syntax even if the
+// diff adds no lines. Only include gaps strictly inside a surviving node:
+// the line before the gap and the line after it must both belong to it.
+#[derive(Default)]
+struct Edits<'a> {
+    lines: &'a [u32],
+    gaps: &'a [u32],
+}
+
+impl<'a> Edits<'a> {
+    fn file(diff: &'a DiffMap, path: &str, old: bool) -> Self {
+        let lines = if old { &diff.removed } else { &diff.edited };
+        Self {
+            lines: lines.get(path).map_or(&[], Vec::as_slice),
+            gaps: if old {
+                &[]
+            } else {
+                diff.gaps.get(path).map_or(&[], Vec::as_slice)
+            },
+        }
+    }
+
+    fn within(&self, start: u32, end: u32) -> &'a [u32] {
+        let lines = &self.lines[self.lines.partition_point(|n| *n < start)..];
+        let added = &lines[..lines.partition_point(|n| *n <= end)];
+        if !added.is_empty() || start >= end {
+            return added;
+        }
+        let gaps = &self.gaps[self.gaps.partition_point(|n| *n <= start)..];
+        &gaps[..gaps.partition_point(|n| *n <= end)]
+    }
 }
 
 fn family(name: &str) -> &str {
@@ -318,22 +345,16 @@ fn matching_paths(
     let mut names = BTreeSet::new();
     for (i, (f, parsed)) in files.iter().zip(facts).enumerate() {
         let Some(parsed) = parsed else { continue };
-        let lines = diff.and_then(|d| {
-            if i < heads {
-                d.edited.get(&f.path)
-            } else {
-                d.removed.get(&f.path)
-            }
-        });
+        let edits = diff
+            .map(|d| Edits::file(d, &f.path, i >= heads))
+            .unwrap_or_default();
         for d in &parsed.definitions {
-            if d.name.len() >= 4
-                && (diff.is_none() || lines.is_some_and(|l| intersects(l, d.start, d.end)))
-            {
+            if d.name.len() >= 4 && (diff.is_none() || !edits.within(d.start, d.end).is_empty()) {
                 names.insert(d.name.as_str());
             }
         }
         for r in &parsed.references {
-            if r.call && r.name.len() >= 5 && lines.is_some_and(|l| intersects(l, r.line, r.end)) {
+            if r.call && r.name.len() >= 5 && !edits.within(r.line, r.end).is_empty() {
                 names.insert(r.name.as_str());
             }
         }
@@ -568,9 +589,9 @@ pub fn inspect(
         let path = files[i].path.as_str();
         let lang = family(files[i].grammar);
         let old = (heads..base_end).contains(&i);
-        let lines = patch
-            .map(|(diff, _)| if old { &diff.removed } else { &diff.edited })
-            .and_then(|m| m.get(path));
+        let edits = patch
+            .map(|(diff, _)| Edits::file(diff, path, old))
+            .unwrap_or_default();
         for d in &f.definitions {
             if !old {
                 definitions
@@ -579,7 +600,7 @@ pub fn inspect(
                     .push((i, d));
             }
             if changed.contains(path)
-                && (patch.is_none() || lines.is_some_and(|l| intersects(l, d.start, d.end)))
+                && (patch.is_none() || !edits.within(d.start, d.end).is_empty())
             {
                 anchors
                     .entry((lang, d.name.as_str()))
@@ -588,9 +609,7 @@ pub fn inspect(
         }
         if !old && changed.contains(path) {
             for r in &f.references {
-                if r.call
-                    && (patch.is_none() || lines.is_some_and(|l| intersects(l, r.line, r.end)))
-                {
+                if r.call && (patch.is_none() || !edits.within(r.line, r.end).is_empty()) {
                     outgoing.insert((lang, r.name.as_str()));
                 }
             }
@@ -757,6 +776,37 @@ pub fn inspect(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn deletions_belong_only_to_syntax_spanning_the_gap() {
+        for hunk in [
+            "@@ -4,2 +3,0 @@\n-a\n-b",
+            "@@ -3,4 +3,2 @@\n before\n-a\n-b\n after",
+        ] {
+            let patch = DiffMap::parse(&format!("--- a/old.py\n+++ b/new.py\n{hunk}\n"));
+            let head = Edits::file(&patch, "new.py", false);
+            assert_eq!(head.within(3, 4), &[4]);
+            assert!(head.within(1, 3).is_empty());
+            assert!(head.within(4, 6).is_empty());
+            assert!(head.within(4, 4).is_empty());
+            assert_eq!(Edits::file(&patch, "old.py", true).within(4, 5), &[4, 5]);
+            assert!(patch.citations().is_empty());
+            assert!(patch.edited.is_empty());
+        }
+    }
+
+    #[test]
+    fn multiple_deletions_use_head_coordinates_and_prefer_an_actual_addition() {
+        let patch = DiffMap::parse(
+            "--- a/job.py\n+++ b/job.py\n@@ -1,7 +1,5 @@\n start\n-removed\n mid\n-removed\n end\n-a\n+b\n tail\n",
+        );
+        let head = Edits::file(&patch, "job.py", false);
+        assert_eq!(head.within(1, 3), &[2, 3]);
+        assert_eq!(head.within(2, 3), &[3]);
+        assert_eq!(head.within(1, 5), &[4]);
+        assert_eq!(patch.edited["job.py"], &[4]);
+    }
+
     #[test]
     fn missing_ancestor_keeps_current_symbol_evidence() {
         let repo = tempfile::tempdir().unwrap();

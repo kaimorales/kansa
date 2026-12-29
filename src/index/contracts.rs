@@ -1,6 +1,6 @@
 //! Show both ends of a possible contract, without deciding that it is broken.
 //! Only materialize source for the few selected links, never in the syntax cache.
-use super::{DiffMap, File, Git};
+use super::{DiffMap, Edits, File, Git};
 use crate::syntax::{Definition, Facts, Reference};
 use anyhow::Result;
 use std::collections::{BTreeSet, HashMap};
@@ -32,14 +32,6 @@ pub(super) fn is_test(path: &str) -> bool {
             || s.contains(".test.")
             || s.contains(".spec.")
     })
-}
-
-fn edits<'a>(diff: &'a DiffMap, path: &str, start: u32, end: u32) -> &'a [u32] {
-    let Some(lines) = diff.edited.get(path) else {
-        return &[];
-    };
-    let lines = &lines[lines.partition_point(|n| *n < start)..];
-    &lines[..lines.partition_point(|n| *n <= end)]
 }
 
 #[derive(Default)]
@@ -87,8 +79,8 @@ impl Pairs {
         }
         let source = &files[provider].path;
         let usage = &files[caller].path;
-        let definition = edits(diff, source, d.start, d.end);
-        let call = edits(diff, usage, r.line, r.end);
+        let definition = Edits::file(diff, source, false).within(d.start, d.end);
+        let call = Edits::file(diff, usage, false).within(r.line, r.end);
         let (lines, caller_changed) = match (definition, call) {
             ([_, ..], []) => (definition, false),
             ([], [_, ..]) => (call, true),
@@ -96,7 +88,7 @@ impl Pairs {
         };
         // Preserve existing pairs with a completely untouched file first.
         let other = if caller_changed { source } else { usage };
-        let both_files_edited = diff.edited.contains_key(other) || diff.removed.contains_key(other);
+        let both_files_edited = diff.edited.contains_key(other) || diff.gaps.contains_key(other);
         let test = is_test(usage);
         if is_test(source) || (test && caller_changed) {
             return;

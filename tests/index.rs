@@ -995,3 +995,64 @@ fn a_new_command_option_surfaces_committed_consumers_across_languages() {
     }
     assert!(!explain(root, store.path(), "history_context=false").contains("nightly.sh:"));
 }
+
+#[test]
+fn removing_an_argument_reveals_the_unchanged_default_but_not_adjacent_calls() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let store = tempfile::tempdir().unwrap();
+    git(root, &["init", "-b", "main"]);
+    let provider = root.join("formats.py");
+    fs::write(&provider, "def render_rows(rows, *, headers=False):\n    return (['labels'] if headers else []) + rows\n\ndef archive(rows):\n    return rows\n").unwrap();
+    let caller = root.join("sheet.py");
+    let initial = "from formats import archive, render_rows\n\ndef report(rows):\n    result = render_rows(\n        rows,\n        headers=True,\n    )\n    # Save the sheet.\n    return archive(\n        result,\n    )\n";
+    fs::write(&caller, initial).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "Export labeled sheets"]);
+    git(root, &["switch", "-c", "branch"]);
+    fs::write(
+        &caller,
+        initial
+            .replace("        headers=True,\n", "")
+            .replace("    # Save the sheet.\n", ""),
+    )
+    .unwrap();
+    git(root, &["commit", "-am", "Use shared options"]);
+    fs::write(&provider, "def render_rows(rows, *, headers=True): pass\n").unwrap();
+    let plan = explain(root, store.path(), "");
+    assert!(plan.contains("render_rows (call edited)"), "{plan}");
+    assert!(plan.contains("headers=False"), "{plan}");
+    assert!(!plan.contains("archive (call edited)"), "{plan}");
+    assert!(
+        !plan
+            .split_once("Cross-file contracts")
+            .unwrap()
+            .1
+            .contains("headers=True"),
+        "{plan}"
+    );
+}
+
+#[test]
+fn deleting_a_provider_guard_keeps_its_untouched_consumer_in_the_plan() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let store = tempfile::tempdir().unwrap();
+    setup(root);
+    fs::write(
+        root.join("rates.py"),
+        "def amount(total):\n    if total < 0:\n        return 0\n    return total * 2\n",
+    )
+    .unwrap();
+    git(root, &["commit", "-am", "Handle returns"]);
+    git(root, &["switch", "-c", "branch"]);
+    fs::write(
+        root.join("rates.py"),
+        "def amount(total):\n    return total * 2\n",
+    )
+    .unwrap();
+    git(root, &["commit", "-am", "Simplify calculation"]);
+    let plan = explain(root, store.path(), "");
+    assert!(plan.contains("amount (definition edited)"), "{plan}");
+    assert!(plan.contains("return amount(total)"), "{plan}");
+}

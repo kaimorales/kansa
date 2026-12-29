@@ -14,6 +14,9 @@ pub struct DiffMap {
     // Both sides matter: the removed function may no longer have a definition in HEAD.
     pub(crate) edited: HashMap<String, Vec<u32>>,
     pub(crate) removed: HashMap<String, Vec<u32>>,
+    // HEAD line immediately after each deletion, for syntax ranges only.
+    // A gap is neither an addition nor a valid inline comment location.
+    pub(crate) gaps: HashMap<String, Vec<u32>>,
     // Anchor pure insertions near an existing line without treating it as deleted.
     pub(crate) insertion_sites: HashMap<String, u32>,
 }
@@ -118,6 +121,12 @@ impl DiffMap {
                 }
                 if !active.done() {
                     if line.starts_with('-') {
+                        if let Some((path, _)) = &file {
+                            let gaps = result.gaps.entry(path.clone()).or_default();
+                            if gaps.last() != Some(&active.next_new) {
+                                gaps.push(active.next_new);
+                            }
+                        }
                         if let Some(path) = &old_file {
                             result
                                 .removed
@@ -322,7 +331,8 @@ impl Hunk {
             old_remaining,
             next_old,
             new_remaining,
-            next_new,
+            // A zero-length new range names the line preceding the deletion.
+            next_new: next_new.checked_add(u32::from(new_remaining == 0))?,
         })
     }
 
