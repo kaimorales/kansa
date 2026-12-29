@@ -3,8 +3,6 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const EXAMPLE_CONFIG: &str = include_str!("../config.example.toml");
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -417,31 +415,42 @@ impl Config {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
-        let mut example = EXAMPLE_CONFIG.to_string();
-        if let Some(repo) = repo {
-            example = example.replace(
-                "only_repos = []",
-                &format!("only_repos = [{}]", toml::Value::String(repo.to_string())),
-            );
-        }
-        if let Some(owner) = owner.or_else(|| repo.and_then(|r| r.split_once('/').map(|s| s.0))) {
-            anyhow::ensure!(
-                !owner.is_empty()
-                    && !owner.starts_with('-')
-                    && owner
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-                "Expected a GitHub owner name"
-            );
-            example = example.replace("your-username", owner);
-        }
-        if let Some(bin @ ("codex" | "claude")) = backend {
-            example = example
-                .replacen("backend = \"agy\"", &format!("backend = \"{bin}\""), 1)
-                .replacen("bin = \"agy\"", &format!("bin = \"{bin}\""), 1)
-                .replace("gemini-helium", "default")
-                .replace("effort = \"xhigh\"", "# effort = \"high\"");
-        }
+        let owner = owner
+            .or_else(|| repo.and_then(|r| r.split_once('/').map(|s| s.0)))
+            .unwrap_or("your-username");
+        anyhow::ensure!(
+            !owner.is_empty()
+                && !owner.starts_with('-')
+                && owner
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "Expected a GitHub owner name"
+        );
+        let backend = backend.unwrap_or("agy");
+        let model = match backend {
+            "codex" | "claude" => r#"model = "default""#,
+            "agy" => "model = \"gemini-helium\"\neffort = \"xhigh\"",
+            _ => anyhow::bail!("Unknown backend"),
+        };
+        let repos = toml::Value::try_from(repo.into_iter().collect::<Vec<_>>())?;
+        let example = format!(
+            r#"[github]
+owners = ["{owner}"]
+# Empty watches all eligible repositories for the owners above.
+only_repos = {repos}
+
+[reviewer]
+backend = "{backend}"
+bin = "{backend}"
+{model}
+
+# One call by default. Uncomment for two, or choose "deep" for three.
+# mode = "verified"
+# Set true to preview automatic reviews without posting to GitHub.
+dry_run = false
+suppress_repeats = true
+"#
+        );
         use std::io::Write;
         let mut file = fs::OpenOptions::new()
             .write(true)
@@ -550,12 +559,23 @@ mod tests {
 
     #[test]
     fn parses_example_config() {
-        let cfg: Config = toml::from_str(EXAMPLE_CONFIG).expect("example config should parse");
+        let cfg: Config = toml::from_str(include_str!("../config.example.toml"))
+            .expect("example config should parse");
         assert_eq!(cfg.github.owners, vec!["your-username"]);
         assert_eq!(cfg.reviewer.backend, BackendKind::Agy);
         assert_eq!(cfg.reviewer.model, "gemini-helium");
         assert_eq!(cfg.reviewer.effort.as_deref(), Some("xhigh"));
         assert!(!cfg.github.include_forks);
         assert!(cfg.github.seed_existing_on_first_run);
+
+        // The short starter should inherit the documented defaults.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        Config::write_example(Some(&path), false, None, None, None).unwrap();
+        let (starter, _) = Config::load(Some(&path)).unwrap();
+        assert_eq!(
+            serde_json::to_value(starter).unwrap(),
+            serde_json::to_value(cfg).unwrap()
+        );
     }
 }

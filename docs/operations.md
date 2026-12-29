@@ -8,7 +8,7 @@ The `codex` and `claude` presets use the configured model of the respective CLI.
 
 ## Configure a backend
 
-Edit the generated [example](../config.example.toml). The following section replaces its reviewer settings.
+The starter config shows the repository scope, backend and posting behavior. Omitted settings use the defaults in the [full reference](../config.example.toml). For a custom command, replace the starter’s `[reviewer]` section with the following.
 
 ```toml
 [reviewer]

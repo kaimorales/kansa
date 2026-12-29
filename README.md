@@ -66,10 +66,6 @@ verdict check --mode deep --explain
 
 Set `mode = "verified"` under `[reviewer]` to save a preference. Omitting the mode preserves existing settings. See [review budgets](docs/operations.md#review-budgets) for automatic reviews and custom routing.
 
-To let the reviewer ask for earlier code, callers and history for a specific suspicion, try [adaptive investigations](docs/operations.md#adaptive-investigations). Up to three questions share one verification call.
-
-For two independent reviews, set [`second_model`](docs/operations.md#two-independent-reviews) to the same explicit model name or another model on your CLI. A third call checks the claims against source, even if both reviewers reported nothing. Preview the model names and maximum call count with `verdict check --base main --explain`.
-
 ### Give your coding agent a second review
 
 The [Verdict Review skill](skills/verdict-review/SKILL.md) lets an agent review exactly what you staged with `--base HEAD --staged`, or all tracked edits with `--base HEAD --worktree`. It calls the configured reviewer in a private checkout and leaves your index alone. To install it in Codex, run this from the Verdict source checkout after setting up the CLI.
