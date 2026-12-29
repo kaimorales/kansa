@@ -78,6 +78,8 @@ The index reads regular committed Git blobs. Only extracted names, locations and
 
 For large repositories Verdict prioritizes changed files and searches the tree for relevant symbols before filling the remaining budget. Head selection is limited to 4,096 files and 32 MiB, with up to 64 additional base paths. The parser skips files over 512 KiB. The index stops after about 500,000 references or 20 seconds of indexing work. The reported skipped count reflects the budget and parser results for eligible files. Unsupported languages, generated directories and oversized files are excluded before counting. An unavailable index or cache does not block review.
 
+If the Git tree listing exceeds 16 MiB, Verdict discards the incomplete listing and tries the directories of up to 64 changed files in supported languages. Files at the repository root are requested individually. If the smaller listing still exceeds the limit, Verdict requests only those changed paths. All attempts share the indexing deadline. The log and review evidence flag partial coverage because callers elsewhere can be missed.
+
 Run `verdict context src/file.py` to inspect the current HEAD without a diff. Pass the global `--config` before the subcommand when using a nondefault store. This command also works without a config.
 
 ### Checking whether a failure is new

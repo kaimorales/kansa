@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+const MAX_LISTING: u64 = 16 * 1024 * 1024;
 const MAX_FILE: usize = 512 * 1024;
 const MAX_TREE: usize = 4096;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -26,14 +27,19 @@ struct Git<'a> {
     start: Instant,
 }
 impl Git<'_> {
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(self.bin);
+        cmd.current_dir(self.dir)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .arg("--literal-pathspecs")
+            .args(args);
+        cmd
+    }
+
     fn read(&self, args: &[&str], input: Option<&[u8]>, limit: u64) -> Result<Vec<u8>> {
         let out = crate::process::run(
-            Command::new(self.bin)
-                .current_dir(self.dir)
-                .env("GIT_NO_LAZY_FETCH", "1")
-                .env("GIT_OPTIONAL_LOCKS", "0")
-                .arg("--literal-pathspecs")
-                .args(args),
+            &mut self.command(args),
             input,
             MAX_TIME.saturating_sub(self.start.elapsed()),
             limit,
@@ -47,49 +53,94 @@ impl Git<'_> {
     }
 
     fn files(&self, revision: &str, paths: &[&str]) -> Result<Vec<File>> {
+        self.tree(revision, paths, MAX_LISTING)?
+            .context("Tree listing too large")
+    }
+
+    // Never index a truncated prefix. The relevant package might sort last.
+    // All attempts share the original deadline and each listing stays bounded.
+    fn head_files(&self, paths: &[String], limit: u64) -> Result<(Vec<File>, bool)> {
+        if let Some(files) = self.tree("HEAD", &[], limit)? {
+            return Ok((files, false));
+        }
+        let targets: Vec<_> = paths
+            .iter()
+            .map(String::as_str)
+            .filter(|p| p.len() <= 400 && syntax::language(p).is_some())
+            .take(64)
+            .collect();
+        ensure!(!targets.is_empty(), "No eligible syntax paths");
+        let nearby: Vec<_> = targets
+            .iter()
+            .map(|p| p.rsplit_once('/').map_or(*p, |(dir, _)| dir))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if nearby != targets {
+            if let Some(files) = self.tree("HEAD", &nearby, limit)? {
+                return Ok((files, true));
+            }
+        }
+        let files = self
+            .tree("HEAD", &targets, limit)?
+            .context("Changed paths exceed listing budget")?;
+        Ok((files, true))
+    }
+
+    fn tree(&self, revision: &str, paths: &[&str], limit: u64) -> Result<Option<Vec<File>>> {
         let mut args = vec!["ls-tree", "-rzl", "--full-tree", revision, "--"];
         args.extend_from_slice(paths);
-        let bytes = self.read(&args, None, 16 * 1024 * 1024)?;
-        Ok(bytes
-            .split(|b| *b == 0)
-            .filter_map(|row| {
-                let (meta, path) = std::str::from_utf8(row).ok()?.split_once('\t')?;
-                let mut fields = meta.split_ascii_whitespace();
-                if !matches!(fields.next()?, "100644" | "100755") || fields.next()? != "blob" {
-                    return None;
-                }
-                let oid = fields.next()?;
-                let size = fields.next()?.parse().ok()?;
-                if size > MAX_FILE
-                    || path.len() > 400
-                    || path.chars().any(char::is_control)
-                    || path.split('/').any(|part| {
-                        matches!(
-                            part,
-                            "node_modules"
-                                | "vendor"
-                                | "dist"
-                                | "target"
-                                | "build"
-                                | ".venv"
-                                | ".next"
-                                | "coverage"
-                                | "__pycache__"
-                        )
+        let (out, truncated) = crate::process::prefix(
+            &mut self.command(&args),
+            MAX_TIME.saturating_sub(self.start.elapsed()),
+            limit,
+        )?;
+        if truncated {
+            return Ok(None);
+        }
+        ensure!(out.status.success(), "git ls-tree failed while indexing");
+        Ok(Some(
+            out.stdout
+                .split(|b| *b == 0)
+                .filter_map(|row| {
+                    let (meta, path) = std::str::from_utf8(row).ok()?.split_once('\t')?;
+                    let mut fields = meta.split_ascii_whitespace();
+                    if !matches!(fields.next()?, "100644" | "100755") || fields.next()? != "blob" {
+                        return None;
+                    }
+                    let oid = fields.next()?;
+                    let size = fields.next()?.parse().ok()?;
+                    if size > MAX_FILE
+                        || path.len() > 400
+                        || path.chars().any(char::is_control)
+                        || path.split('/').any(|part| {
+                            matches!(
+                                part,
+                                "node_modules"
+                                    | "vendor"
+                                    | "dist"
+                                    | "target"
+                                    | "build"
+                                    | ".venv"
+                                    | ".next"
+                                    | "coverage"
+                                    | "__pycache__"
+                            )
+                        })
+                        || path.ends_with(".min.js")
+                        || path.ends_with(".pb.go")
+                    {
+                        return None;
+                    }
+                    Some(File {
+                        path: path.into(),
+                        oid: oid.into(),
+                        grammar: syntax::language(path)?,
+                        size,
                     })
-                    || path.ends_with(".min.js")
-                    || path.ends_with(".pb.go")
-                {
-                    return None;
-                }
-                Some(File {
-                    path: path.into(),
-                    oid: oid.into(),
-                    grammar: syntax::language(path)?,
-                    size,
                 })
-            })
-            .collect())
+                .collect(),
+        ))
     }
 
     // One bounded process per batch. Consume framing by byte count, never by
@@ -476,8 +527,13 @@ pub fn inspect(
         start: Instant::now(),
     };
     let changed: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
-    let (mut files, mut rest): (Vec<_>, Vec<_>) = git
-        .files("HEAD", &[])?
+    let (listing, limited) = git.head_files(paths, MAX_LISTING)?;
+    if limited {
+        tracing::warn!(
+            "Tree listing too large. Syntax coverage limited to changed paths and nearby files."
+        );
+    }
+    let (mut files, mut rest): (Vec<_>, Vec<_>) = listing
         .into_iter()
         .partition(|f| changed.contains(f.path.as_str()));
     let mut bytes = 0;
@@ -769,6 +825,9 @@ pub fn inspect(
         Ok(evidence) => stats.text.push_str(&evidence),
         Err(e) => tracing::warn!(error=%e,"Contract excerpts unavailable"),
     }
+    if limited {
+        stats.text.push_str("\nPartial syntax coverage: the repository listing exceeded the size limit. Check for callers beyond the indexed paths.");
+    }
     Ok(stats)
 }
 
@@ -805,6 +864,47 @@ mod tests {
         assert_eq!(head.within(2, 3), &[3]);
         assert_eq!(head.within(1, 5), &[4]);
         assert_eq!(patch.edited["job.py"], &[4]);
+    }
+
+    #[test]
+    fn oversized_listing_keeps_the_changed_package_even_when_it_sorts_last() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        git(dir, &["init", "-b", "main"]);
+        fs::create_dir(dir.join("z package")).unwrap();
+        for i in 0..15 {
+            fs::write(dir.join(format!("earlier{i}.py")), "").unwrap();
+        }
+        for file in ["z package/caller.py", "z package/change.py", "entry.py"] {
+            fs::write(dir.join(file), "x = 0").unwrap();
+        }
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "Initial packages"]);
+        let index = Git {
+            bin: "git",
+            dir,
+            start: Instant::now(),
+        };
+        let paths = ["z package/change.py".into(), "entry.py".into()];
+        let (all, limited) = index.head_files(&paths, MAX_LISTING).unwrap();
+        assert!(!limited);
+        assert_eq!(all.len(), 18);
+        let (local, limited) = index.head_files(&paths, 450).unwrap();
+        assert!(limited);
+        let names = |files: Vec<File>| files.into_iter().map(|f| f.path).collect::<Vec<_>>();
+        assert_eq!(
+            names(local),
+            ["entry.py", "z package/caller.py", "z package/change.py"]
+        );
+        for i in 0..12 {
+            fs::write(dir.join(format!("z package/extra{i}.py")), "").unwrap();
+        }
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "Large package"]);
+        let (exact, limited) = index.head_files(&paths, 450).unwrap();
+        assert!(limited);
+        assert_eq!(names(exact), ["entry.py", "z package/change.py"]);
+        assert!(index.head_files(&paths, 10).is_err());
     }
 
     #[test]
