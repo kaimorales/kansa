@@ -52,19 +52,19 @@ For a script or CI job, run `verdict check --base origin/main --json --fail-on h
 
 | Mode | Calls per PR | What gets checked |
 | --- | ---: | --- |
-| `fast` | 1 | One reviewer follows the change into related code. |
-| `verified` | 2 | A fresh pass checks the evidence and looks for a missed regression, even after a clean review. |
-| `deep` | 3 | Two independent reviews run in parallel. One verifier checks their combined findings. |
+| `standard` *(alias `fast`)* | 1 *(2 if clean + judge)* | One reviewer follows the change into related code. If `judge_model` is set and pass 1 returns no findings, pass 2 checks for a missed regression. |
+| `verified` | 2 | A fresh pass checks every proposed finding against source and looks for a missed regression, even after a clean review. |
+| `deep` | 2 | Runs the primary reviewer at `xhigh` effort, then verifies its findings in a second pass. |
 
 ```sh
-verdict check --mode fast
+verdict check --mode standard
 verdict check --mode verified
 verdict check --mode deep --explain
 ```
 
-`--explain` shows the mode, backend, model, effort and call budget without spending tokens. Remove it to run the review. **Fast makes one call at your configured effort.** If you're using Codex at `xhigh`, Fast still uses `xhigh`. Verified and Deep each have two sequential stages because Deep starts both reviewers in parallel.
+`--explain` shows the mode, backend, model, effort and call budget without spending tokens. Remove it to run the review. **Standard makes one call at your configured effort** (plus one optional safety-net pass when `judge_model` is configured and pass 1 finds nothing). **Deep steps the primary pass to `xhigh` effort** before verification. Set `adaptive_effort = true` to automatically step `high` to `xhigh` on large diffs (`>= 10` files or `> 30 KB`).
 
-Set `mode = "verified"` under `[reviewer]` to save a preference. Omitting the mode preserves existing settings. See [review budgets](docs/operations.md#review-budgets) for automatic reviews and custom routing.
+Set `mode = "verified"` under `[reviewer]` to save a preference, and optionally set `judge_model` / `judge_effort` to split discovery and verification models (e.g., `verdict init --backend codex` starts with `gpt-6.2-astra` `high` + `gpt-6.2-sol` `high` in `standard` mode). Omitting the mode preserves existing settings. See [review budgets](docs/operations.md#review-budgets) for automatic reviews and custom routing.
 
 ### Give your coding agent a second review
 
@@ -100,7 +100,7 @@ Use `verdict init --owner your-org --backend claude` for every eligible reposito
 ## What happens on a push
 
 1. **Checkout.** Fetch the PR ref and base branch into a cached bare repository. Verify the expected head and create a detached worktree.
-2. **Context.** Look for earlier changes to the same files, lines introduced by past commits that this patch removes, related paths and references in the current source. Pair [changed functions with their callers](docs/operations.md#checking-a-cross-file-contract) so the reviewer can check how a new result is used. Include optional [repository conventions](.verdict.md) from the base revision. These are leads for the reviewer to check.
+2. **Context.** Look for earlier changes to the same files, lines introduced by past commits that this patch removes, related paths, manifest/CI toolchain references, and references (including subclass overrides) in the current source. Pair [changed functions with their callers](docs/operations.md#checking-a-cross-file-contract) so the reviewer can check how a new result is used. Include optional [repository conventions](.verdict.md) from the base revision. These are leads for the reviewer to check.
 3. **Review.** Ask for a concrete failure, affected caller and fix. Optionally route severe findings or selected paths to a second model. A failed second pass withholds the review by default.
 4. **Verification.** Compare source quotes with Git objects. Move a misplaced quote only when it has a unique match. Route verified findings outside the diff to the summary. Filter low-confidence, duplicate and repeated findings before applying the comment limit.
 5. **Publication.** Recheck both revisions and PR state. Save a delivery record in SQLite before submitting against the reviewed head. If the connection drops, [reconcile the receipt](docs/operations.md#recover-a-pending-review) before sending anything else for that commit. A clean review normally stays silent.

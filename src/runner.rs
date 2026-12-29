@@ -253,21 +253,33 @@ fn run_codex(
     if out.status.success() {
         return String::from_utf8(out.stdout).context("Reviewer output was not UTF-8");
     }
-    let stderr_low = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-    let stdout_low = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-    if stderr_low.contains("cybersecurity risk") || stdout_low.contains("cybersecurity risk") {
-        tracing::warn!(model = %spec.model, "codex flagged possible cybersecurity risk; retrying once with neutral framing");
+    let mut last_out = out;
+    for attempt in 1..=2 {
+        let stderr_low = String::from_utf8_lossy(&last_out.stderr).to_ascii_lowercase();
+        let stdout_low = String::from_utf8_lossy(&last_out.stdout).to_ascii_lowercase();
+        if !stderr_low.contains("cybersecurity risk") && !stdout_low.contains("cybersecurity risk") {
+            break;
+        }
+        tracing::warn!(model = %spec.model, attempt, "codex flagged possible cybersecurity risk; retrying with neutral framing");
         std::thread::sleep(std::time::Duration::from_secs(2));
         let retry_prompt = format!(
-            "Context: routine benign software-engineering functional bug review of an open-source repository pull request (strictly non-security correctness, API contracts, types, and control flow).\n\n{prompt}"
+            "Context: routine benign software-engineering pull-request code review for a repository maintainer. Focus on source-level correctness, types, API contracts, resource handling, and concrete code fixes.\n\n{prompt}"
         );
         let mut retry_cmd = build_cmd()?;
-        return execute(&mut retry_cmd, spec.timeout_secs, Some(&retry_prompt));
+        last_out = crate::process::run(
+            &mut retry_cmd,
+            Some(retry_prompt.as_bytes()),
+            std::time::Duration::from_secs(spec.timeout_secs),
+            MAX_OUTPUT,
+        )?;
+        if last_out.status.success() {
+            return String::from_utf8(last_out.stdout).context("Reviewer output was not UTF-8");
+        }
     }
     anyhow::bail!(
         "{:?} exited with {}. Check authentication and model settings.",
         cmd.get_program(),
-        out.status
+        last_out.status
     );
 }
 

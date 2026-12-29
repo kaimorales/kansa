@@ -293,9 +293,14 @@ pub fn check(
                 );
             }
             if let Some(judge) = plan.judge {
-                if plan.second_model.is_some() {
+                if plan.verify_empty_only {
+                    println!("\nSecond-look verifier only when primary returns 0 findings · {judge}");
+                } else if plan.second_model.is_some() {
                     println!("\nVerify both reviews including clean results · {judge}");
-                } else if plan.mode == Some(crate::config::ReviewMode::Verified) {
+                } else if matches!(
+                    plan.mode,
+                    Some(crate::config::ReviewMode::Verified | crate::config::ReviewMode::Deep)
+                ) {
                     println!("\nVerify the review including clean results · {judge}");
                 } else if plan.trace_mode == crate::trace::Mode::Verify {
                     println!("\nVerify examples including clean results · {judge}");

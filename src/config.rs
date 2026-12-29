@@ -77,7 +77,9 @@ pub enum BackendKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum ReviewMode {
-    Fast,
+    #[serde(alias = "fast")]
+    #[value(alias = "fast")]
+    Standard,
     Verified,
     Deep,
 }
@@ -93,6 +95,8 @@ pub struct ReviewerConfig {
     pub model: String,
     #[serde(default)]
     pub effort: Option<String>,
+    #[serde(default)]
+    pub adaptive_effort: bool,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
     #[serde(default = "default_min_confidence")]
@@ -205,15 +209,15 @@ pub fn default_data_dir() -> PathBuf {
 
 impl ReviewerConfig {
     pub fn peer(&self) -> Option<&str> {
-        if self.mode == Some(ReviewMode::Deep) {
-            Some(&self.model)
-        } else {
-            self.second_model.as_deref()
-        }
+        self.second_model.as_deref()
     }
 
     pub fn verify_all(&self) -> bool {
-        self.mode == Some(ReviewMode::Verified) || self.peer().is_some()
+        matches!(self.mode, Some(ReviewMode::Verified | ReviewMode::Deep)) || self.peer().is_some()
+    }
+
+    pub fn verify_on_empty(&self) -> bool {
+        self.mode == Some(ReviewMode::Standard) && self.judge_model.is_some()
     }
 }
 
@@ -305,17 +309,15 @@ impl Config {
             // Verified findings already survived a second-stage source check.
             cfg.reviewer.min_confidence = 0.50;
         }
-        if let Some(active_mode) = cfg.reviewer.mode {
+        if cfg.reviewer.mode.is_some() {
             let r = &cfg.reviewer;
-            let allows_judge = matches!(active_mode, ReviewMode::Verified | ReviewMode::Deep);
             anyhow::ensure!(
                 !r.adaptive
                     && r.specialists == 0
                     && r.trace_mode == crate::trace::Mode::Off
                     && r.second_model.is_none()
-                    && (allows_judge || (r.judge_model.is_none() && r.judge_effort.is_none()))
                     && !cfg.escalation.enabled,
-                "Fixed review modes require adaptive, specialists, trace_mode and escalation off. Remove second_model (and judge_model/judge_effort in fast mode), or omit mode to keep custom routing."
+                "Fixed review modes require adaptive, specialists, trace_mode and escalation off. Remove second_model, or omit mode to keep custom routing."
             );
         }
         if cfg.reviewer.mode == Some(ReviewMode::Deep) {
@@ -336,6 +338,7 @@ impl Config {
             );
         }
         let has_judge = cfg.reviewer.verify_all()
+            || cfg.reviewer.verify_on_empty()
             || cfg.reviewer.adaptive
             || cfg.reviewer.specialists > 0
             || cfg.reviewer.second_model.is_some()
@@ -346,7 +349,7 @@ impl Config {
                     && !model.trim().is_empty()
                     && model.trim() == model.as_str()
                     && cfg.reviewer.backend != BackendKind::Custom,
-                "judge_model needs verified/deep mode, adaptive, second_model, specialists or trace verification on a named CLI backend"
+                "judge_model needs standard/verified/deep mode, adaptive, second_model, specialists or trace verification on a named CLI backend"
             );
         }
         if let Some(effort) = &cfg.reviewer.judge_effort {
@@ -419,11 +422,17 @@ impl Config {
         );
         let backend = backend.unwrap_or("agy");
         let model = match backend {
-            "codex" | "claude" => r#"model = "default""#,
+            "codex" => "model = \"gpt-6.2-astra\"\neffort = \"high\"\nmode = \"standard\"\njudge_model = \"gpt-6.2-sol\"\njudge_effort = \"high\"",
+            "claude" => r#"model = "default""#,
             "agy" => "model = \"gemini-helium\"\neffort = \"xhigh\"",
             _ => anyhow::bail!("Unknown backend"),
         };
         let repos = toml::Value::try_from(repo.into_iter().collect::<Vec<_>>())?;
+        let mode_comment = if backend == "codex" {
+            "# Switch mode to \"verified\" (always verify) or \"deep\" (xhigh + verify) when needed."
+        } else {
+            "# One call by default. Uncomment for \"standard\", \"verified\", or \"deep\" (xhigh + verify).\n# mode = \"verified\""
+        };
         let example = format!(
             r#"[github]
 owners = ["{owner}"]
@@ -435,8 +444,7 @@ backend = "{backend}"
 bin = "{backend}"
 {model}
 
-# One call by default. Uncomment for two, or choose "deep" for three.
-# mode = "verified"
+{mode_comment}
 # Set true to preview automatic reviews without posting to GitHub.
 dry_run = false
 suppress_repeats = true
@@ -522,13 +530,17 @@ mod tests {
         for backend in ["codex", "claude", "agy"] {
             let path = tmp.path().join(backend);
             Config::write_example(Some(&path), false, None, None, Some(backend)).unwrap();
-            for mode in [ReviewMode::Fast, ReviewMode::Verified, ReviewMode::Deep] {
+            for mode in [ReviewMode::Standard, ReviewMode::Verified, ReviewMode::Deep] {
                 let (cfg, _) = Config::load_with_mode(Some(&path), Some(mode)).unwrap();
                 assert_eq!(cfg.reviewer.mode, Some(mode));
-                assert_eq!(cfg.reviewer.verify_all(), mode != ReviewMode::Fast);
-                assert_eq!(cfg.reviewer.peer().is_some(), mode == ReviewMode::Deep);
+                assert_eq!(cfg.reviewer.verify_all(), mode != ReviewMode::Standard);
+                assert!(cfg.reviewer.peer().is_none());
             }
-            assert_eq!(Config::load(Some(&path)).unwrap().0.reviewer.mode, None);
+            let expected_default = (backend == "codex").then_some(ReviewMode::Standard);
+            assert_eq!(
+                Config::load(Some(&path)).unwrap().0.reviewer.mode,
+                expected_default
+            );
         }
     }
 
@@ -544,7 +556,7 @@ mod tests {
             "[escalation]\nenabled=true",
         ] {
             fs::write(&path, format!("[github]\nowners=['test']\n[reviewer]\nbackend='codex'\nmodel='one'\n{setting}")).unwrap();
-            for mode in [ReviewMode::Fast, ReviewMode::Verified, ReviewMode::Deep] {
+            for mode in [ReviewMode::Standard, ReviewMode::Verified, ReviewMode::Deep] {
                 let err = Config::load_with_mode(Some(&path), Some(mode)).unwrap_err();
                 assert!(
                     err.to_string().contains("Fixed review modes"),
@@ -552,19 +564,19 @@ mod tests {
                 );
             }
         }
-        // judge_model and judge_effort are rejected in fast mode, allowed in verified/deep.
-        for setting in ["judge_model='three'", "judge_effort='high'"] {
-            fs::write(&path, format!("[github]\nowners=['test']\n[reviewer]\nbackend='codex'\nmodel='one'\n{setting}")).unwrap();
-            let err = Config::load_with_mode(Some(&path), Some(ReviewMode::Fast)).unwrap_err();
-            assert!(
-                err.to_string().contains("Fixed review modes"),
-                "{setting}: {err}"
-            );
-            for mode in [ReviewMode::Verified, ReviewMode::Deep] {
-                let (cfg, _) = Config::load_with_mode(Some(&path), Some(mode)).unwrap();
-                assert_eq!(cfg.reviewer.mode, Some(mode));
-            }
+        // judge_model is accepted across standard (empty-review fallback), verified, and deep.
+        fs::write(&path, "[github]\nowners=['test']\n[reviewer]\nbackend='codex'\nmodel='one'\njudge_model='sol'\njudge_effort='high'\n").unwrap();
+        for mode in [ReviewMode::Standard, ReviewMode::Verified, ReviewMode::Deep] {
+            let (cfg, _) = Config::load_with_mode(Some(&path), Some(mode)).unwrap();
+            assert_eq!(cfg.reviewer.mode, Some(mode));
+            assert_eq!(cfg.reviewer.verify_on_empty(), mode == ReviewMode::Standard);
         }
+        // Legacy "fast" alias still deserializes cleanly to Standard.
+        fs::write(&path, "[github]\nowners=['test']\n[reviewer]\nbackend='codex'\nmodel='one'\nmode='fast'\n").unwrap();
+        assert_eq!(
+            Config::load(Some(&path)).unwrap().0.reviewer.mode,
+            Some(ReviewMode::Standard)
+        );
     }
 
     #[test]

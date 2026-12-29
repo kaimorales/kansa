@@ -960,7 +960,7 @@ fn text_preview_distinguishes_fast_mode_from_model_and_effort() {
     assert!(out.status.success(), "{:?}", out.stderr);
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(
-        text.contains("Fast · Codex · repeat · effort xhigh"),
+        text.contains("Standard · Codex · repeat · effort xhigh"),
         "{text}"
     );
     assert!(text.lines().any(|line| line == "1 model call"));
@@ -969,9 +969,9 @@ fn text_preview_distinguishes_fast_mode_from_model_and_effort() {
 #[test]
 fn review_modes_plan_saved_settings_and_cli_overrides_without_persisting() {
     let cases = [
-        ("fast", 1, 1, Value::Null),
+        ("standard", 1, 1, Value::Null),
         ("verified", 1, 2, json!("repeat")),
-        ("deep", 2, 3, json!("repeat")),
+        ("deep", 1, 2, json!("repeat")),
     ];
     for (i, (mode, parallel, max, judge)) in cases.iter().enumerate() {
         let saved = cases[(i + 1) % cases.len()].0;
@@ -988,7 +988,7 @@ fn review_modes_plan_saved_settings_and_cli_overrides_without_persisting() {
         assert!(plan.get("escalation_effort").is_none());
         assert_eq!(plan["parallel_calls"], *parallel);
         assert_eq!(plan["max_calls"], *max);
-        let stages = if *mode == "fast" {
+        let stages = if *mode == "standard" {
             json!([300])
         } else {
             json!([300, 300])
@@ -1010,19 +1010,19 @@ fn review_modes_plan_saved_settings_and_cli_overrides_without_persisting() {
             .iter()
             .all(|l| l.contains("elapsed_ms=") && l.contains("parsed=true")));
         assert!(timings.iter().any(|l| l.contains("primary")));
-        assert_eq!(timings.iter().any(|l| l.contains("peer")), *mode == "deep");
+        assert!(!timings.iter().any(|l| l.contains("peer")));
         assert_eq!(
             timings.iter().any(|l| l.contains("verification")),
-            *mode != "fast"
+            *mode != "standard"
         );
         let out = success(run);
         assert_eq!(out["mode"], *mode);
         assert!(dir.join("first.called").exists());
-        assert_eq!(dir.join("second.called").exists(), *mode == "deep");
-        assert_eq!(dir.join("judge.called").exists(), *mode != "fast");
+        assert!(!dir.join("second.called").exists());
+        assert_eq!(dir.join("judge.called").exists(), *mode != "standard");
         assert_eq!(
             out["summary"],
-            if *mode == "fast" {
+            if *mode == "standard" {
                 "first private summary"
             } else {
                 "judge private summary"
@@ -1167,7 +1167,7 @@ fn verified_mode_sorts_deduplicates_and_blinds_proposals_for_the_judge() {
 
 #[test]
 fn deep_mode_checks_clean_results_and_never_publishes_a_partial_pass() {
-    for failed in [None, Some("second"), Some("judge")] {
+    for failed in [None, Some("first"), Some("judge")] {
         let tmp = review_mode("deep");
         let dir = tmp.path();
         if let Some(model) = failed {
@@ -1178,20 +1178,17 @@ fn deep_mode_checks_clean_results_and_never_publishes_a_partial_pass() {
             assert_eq!(success(out)["summary"], "judge private summary");
             assert_eq!(fs::read_to_string(dir.join("evidence")).unwrap(), "[]");
             assert!(dir.join("first.called").exists());
-            assert!(dir.join("second.called").exists());
+            assert!(!dir.join("second.called").exists());
             assert!(dir.join("judge.called").exists());
         } else {
             assert!(!out.status.success() && out.stdout.is_empty());
             assert_eq!(dir.join("judge.called").exists(), failed == Some("judge"));
             let log = String::from_utf8_lossy(&out.stderr);
             assert!(!log.contains("primary reviewer failed"), "{log}");
-            // The two same-model calls acquire fixture slots in either order.
             let stage = log.lines().find(|l| l.contains("parsed=false")).unwrap();
             let cause = if failed == Some("judge") {
                 assert!(stage.contains("verification"));
                 "Verifying review evidence"
-            } else if stage.contains("peer") {
-                "Independent second review failed"
             } else {
                 assert!(stage.contains("primary"));
                 "Primary review failed"
@@ -1199,6 +1196,50 @@ fn deep_mode_checks_clean_results_and_never_publishes_a_partial_pass() {
             assert!(log.contains(cause), "{log}");
         }
     }
+}
+
+#[test]
+fn standard_mode_runs_judge_only_when_primary_is_clean() {
+    // Non-empty Stage 1 in standard mode skips the judge completely.
+    let tmp = review_mode("standard");
+    let dir = tmp.path();
+    let cfg_path = dir.join("config.toml");
+    let mut cfg = fs::read_to_string(&cfg_path).unwrap();
+    cfg.push_str("judge_model = \"sol-verifier\"\n");
+    fs::write(&cfg_path, &cfg).unwrap();
+
+    let claim = json!({
+        "path": "rates.py",
+        "line": 2,
+        "severity": "high",
+        "confidence": 0.90,
+        "title": "Dropped fraction",
+        "body": "A rate of 4.75 now returns 4.",
+        "source_line": "    return int(total)",
+        "suggestion": null
+    });
+    fs::write(
+        dir.join("first.json"),
+        json!({"summary": "found one", "verdict": "comment", "findings": [claim]}).to_string(),
+    )
+    .unwrap();
+    let out = success(check(dir, &[]));
+    assert!(dir.join("first.called").exists());
+    assert!(!dir.join("judge.called").exists());
+    assert_eq!(out["summary"], "found one");
+    assert_eq!(out["items"].as_array().unwrap().len(), 1);
+
+    // Empty Stage 1 in standard mode triggers the second-look judge.
+    let tmp2 = review_mode("standard");
+    let dir2 = tmp2.path();
+    let cfg_path2 = dir2.join("config.toml");
+    let mut cfg2 = fs::read_to_string(&cfg_path2).unwrap();
+    cfg2.push_str("judge_model = \"sol-verifier\"\n");
+    fs::write(&cfg_path2, &cfg2).unwrap();
+    let out2 = success(check(dir2, &[]));
+    assert!(dir2.join("first.called").exists());
+    assert!(dir2.join("judge.called").exists());
+    assert_eq!(out2["summary"], "judge private summary");
 }
 
 #[test]
@@ -1255,7 +1296,7 @@ fn verified_mode_supports_separate_judge_model_and_effort() {
     let judge_prompt = fs::read_to_string(dir.join("judge.in")).unwrap();
     assert!(first_prompt.contains("Stage-1 discovery goal:"));
     assert!(judge_prompt.contains("Keep distinct failure scenarios"));
-    assert!(judge_prompt.contains("Focus strictly on verifying, pruning, and deduplicating"));
+    assert!(judge_prompt.contains("Never split a single submitted candidate"));
     // 0.60 confidence survives verified mode's 0.50 default threshold.
     assert_eq!(out["items"].as_array().unwrap().len(), 1);
     assert!(out["items"][0]["withheld"].is_null());

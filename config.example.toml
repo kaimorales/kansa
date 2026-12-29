@@ -62,15 +62,20 @@ bin = "agy"
 # Primary model (fast, high-headroom model for every PR push).
 model = "gemini-helium"
 
-# Optional fixed per-PR budget. Use fast (1 call), verified (2), or deep (3).
+# Optional fixed per-PR budget:
+# - "standard" (alias "fast"): 1 call; if judge_model is set, runs it only when the first pass returns 0 findings.
+# - "verified": 2 calls; runs Stage-2 verification on every PR.
+# - "deep": 2 calls; runs primary at xhigh effort, then verifies with judge_model.
 # Leave unset for custom routing, specialists, trace mode, adaptive or escalation.
-# Preview with verdict check --mode deep --explain
-# mode = "verified"
+# Preview with verdict check --mode verified --explain
+# mode = "standard"
 
 # Optional effort for agy and codex ("low", "medium", "high", "xhigh").
-# Fast, Verified and Deep use this same setting. Claude and custom commands
-# manage their own effort.
+# Deep mode automatically steps primary effort to xhigh.
 effort = "xhigh"
+
+# Automatically step primary effort from high to xhigh on large diffs (>=10 files or >30 KB).
+adaptive_effort = false
 
 # Timeout for each individual model call, in seconds.
 timeout_secs = 300

@@ -1,6 +1,7 @@
 //! Small, inspectable leads from history. No hosted index or embeddings.
 //! Prefer the base branch for intent, and the actual PR head for references.
 mod commands;
+mod manifests;
 mod ownership;
 mod references;
 use anyhow::{ensure, Context, Result};
@@ -349,6 +350,9 @@ pub fn inspect(
     if let Some(patch) = diff {
         if let Some(calls) = commands::find(&git, patch, paths) {
             lines.push(calls);
+        }
+        if let Some(ci) = manifests::find(&git, patch, paths) {
+            lines.push(ci);
         }
         names = symbols(patch);
     } else {

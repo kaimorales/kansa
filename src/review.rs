@@ -50,6 +50,9 @@ pub struct ReviewPlan {
     /// A full second look is mandatory even when the first review is clean.
     #[serde(skip)]
     pub verify_all: bool,
+    /// Run the judge only when the primary pass returns zero findings.
+    #[serde(skip)]
+    pub verify_empty_only: bool,
     pub escalation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub escalation_backend: Option<BackendKind>,
@@ -544,8 +547,10 @@ impl ReviewEngine {
             cfg.trace_mode
         };
         let verify_all = cfg.verify_all();
+        let verify_empty_only = cfg.verify_on_empty();
         let verify = cfg.adaptive
             || verify_all
+            || verify_empty_only
             || specialists > 0
             || trace_mode == crate::trace::Mode::Verify;
         // The primary, peer and specialists run concurrently. They share one
@@ -559,10 +564,23 @@ impl ReviewEngine {
         }
         let escalation = &self.cfg.escalation;
         let escalation_backend = escalation.enabled.then_some(escalation.backend);
+        let primary_effort = if cfg.mode == Some(crate::config::ReviewMode::Deep)
+            && matches!(cfg.backend, BackendKind::Agy | BackendKind::Codex)
+        {
+            Some("xhigh".to_owned())
+        } else if cfg.adaptive_effort
+            && matches!(cfg.backend, BackendKind::Agy | BackendKind::Codex)
+            && (diff_map.file_count >= 10 || diff.len() > 30_000)
+            && matches!(cfg.effort.as_deref(), None | Some("high"))
+        {
+            Some("xhigh".to_owned())
+        } else {
+            forwarded_effort(cfg.backend, cfg.effort.as_deref())
+        };
         ReviewPlan {
             primary: cfg.model.clone(),
             backend: cfg.backend,
-            effort: forwarded_effort(cfg.backend, cfg.effort.as_deref()),
+            effort: primary_effort,
             mode: cfg.mode,
             second_model: cfg.peer().map(str::to_owned),
             specialists,
@@ -576,6 +594,7 @@ impl ReviewEngine {
             max_calls: calls + stage_timeouts_secs.len() - 1,
             stage_timeouts_secs,
             verify_all,
+            verify_empty_only,
             judge: verify.then(|| cfg.judge_model.clone().unwrap_or_else(|| cfg.model.clone())),
             judge_effort: verify
                 .then(|| {

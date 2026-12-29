@@ -4,7 +4,7 @@
 
 Start with `verdict init --repo owner/project --backend codex` and inspect the file it writes. The default locations are `~/.config/verdict/config.toml` on Linux, `~/Library/Application Support/verdict/config.toml` on macOS and `%APPDATA%\verdict\config.toml` on Windows. Use `--config` to select another file. Initialization refuses overwrites unless you pass `--force`.
 
-The `codex` and `claude` presets use the configured model of the respective CLI. Set a model name explicitly if needed. The `agy` preset includes an example model. Check access before polling. Run `verdict doctor`, then try an actual `review --dry-run`. A successful version check cannot guarantee model access.
+The `codex` preset configures `gpt-6.2-astra` (`high`) in `standard` mode with `gpt-6.2-sol` (`high`) as an empty-review safety-net judge. The `claude` preset uses the configured default model of Claude Code. The `agy` preset includes an example model. Check access before polling. Run `verdict doctor`, then try an actual `review --dry-run`. A successful version check cannot guarantee model access.
 
 ## Configure a backend
 
@@ -64,7 +64,9 @@ When a new line starts with a constructor call, Verdict can show one ownership q
 
 This is a line-based hint for Python, Dart, Java, JavaScript, TypeScript, Kotlin and Swift. Aliases, multiline expressions and reused names can obscure ownership. The check considers up to 12 candidate lines per file, reads at most four complete HEAD blobs of up to 128 KiB each under a shared two-second Git budget, and adds no model calls. It never creates a finding on its own. Inspect the evidence with `verdict check --base main --explain`.
 
-The “Possible callers and tests” section searches committed source files in related languages. For example, a change in TypeScript can surface a JSX caller. Verdict looks up at most ten names, preferring declarations in patch hunk headers. It ranks nearby files and calls first, with up to two lines per file and twelve overall. This text search can miss dynamic dispatch, string-based registrations and languages outside its extension list. Same-name matches still need verification. The syntax index runs separately.
+The “Possible callers and tests” section searches committed source files in related languages. For example, a change in TypeScript can surface a JSX caller, and a changed C++/C#/Java `virtual` or `override` method surfaces matching subclass overrides. Verdict looks up at most ten names, preferring declarations in patch hunk headers. It ranks nearby files and calls first, with up to two lines per file and twelve overall. This text search can miss dynamic dispatch, string-based registrations and languages outside its extension list. Same-name matches still need verification. The syntax index runs separately.
+
+When a diff edits `package.json`, `Cargo.toml`, or `pyproject.toml`, Verdict also checks `.github/workflows/*.yml`, `Dockerfile*`, and `Makefile` for references to changed toolchain or package-manager tokens (bounded to a three-second Git search).
 
 When an example changes from `parcel pack` to `parcel pack --receipt`, Verdict can also show scripts that still run the bare command. It checks the first adjacent replacement adding just one long option and shows up to six untouched files at HEAD. It searches for exact shell lines, simple wrappers like `parcel("pack")` and argument lists like `["parcel", "pack"]`. It never runs those commands. A wrapper might supply its own defaults. Check the caller before treating a match as a regression. Multiline commands, aliases and other argument formats can be missed. The search stops after three seconds or 128 KiB of Git output.
 
@@ -161,28 +163,28 @@ Any proposals from a panel trigger a required verifier on the primary backend. V
 
 ## Review budgets
 
-Each reviewer call logs its stage and elapsed milliseconds to stderr. In Deep, primary and peer run concurrently, so the longer of those calls determines when verification can start. The `parsed` field records whether the backend returned a valid response. Source checks and delivery still follow. These timings exclude checkout and indexing. Set `RUST_LOG=verdict=warn` to hide progress logs.
+Each reviewer call logs its stage and elapsed milliseconds to stderr. The `parsed` field records whether the backend returned a valid response. Source checks and delivery still follow. These timings exclude checkout and indexing. Set `RUST_LOG=verdict=warn` to hide progress logs.
 
-Choose `--mode fast`, `--mode verified`, or `--mode deep` on `check`, `review`, `once`, or `daemon`. A flag overrides `[reviewer].mode` for this invocation. It never edits your TOML. When you select a mode, the completed decision from `check --json` records it in `mode`. With no mode set, the field is absent and existing review routing is unchanged.
+Choose `--mode standard` (alias `fast`), `--mode verified`, or `--mode deep` on `check`, `review`, `once`, or `daemon`. A flag overrides `[reviewer].mode` for this invocation. It never edits your TOML. When you select a mode, the completed decision from `check --json` records it in `mode`. With no mode set, the field is absent and existing review routing is unchanged.
 
 ```sh
 verdict check --base main --mode deep --explain --json
 verdict review owner/project#42 --mode verified --dry-run
 ```
 
-The first command previews the evidence, model and maximum number of calls. The JSON field `plan.stage_timeouts_secs` lists sequential model timeouts. With a 300-second timeout, Deep shows `[300, 300]` because the two initial calls overlap. These limits exclude local work and do not predict typical latency. The second inspects a PR without posting a comment. Automatic polling still applies your normal eligibility, repeat suppression and delivery rules. Switching mode alone does not force a previously reviewed commit to run again.
+The first command previews the evidence, model and maximum number of calls. The JSON field `plan.stage_timeouts_secs` lists sequential model timeouts. With a 300-second timeout, Verified and Deep show `[300, 300]` for their two sequential stages. These limits exclude local work and do not predict typical latency. The second inspects a PR without posting a comment. Automatic polling still applies your normal eligibility, repeat suppression and delivery rules. Switching mode alone does not force a previously reviewed commit to run again.
 
-In the preview, `plan.backend` names the reviewer CLI and `plan.effort` shows the requested effort Verdict sends to Codex or Antigravity. A null value means Verdict leaves effort to the backend. This includes Claude and custom commands. The preview cannot resolve a CLI's defaults. Peers and verification share the reviewer's effort. A separately configured escalation has its own `plan.escalation_backend` and, when forwarded, `plan.escalation_effort`.
+In the preview, `plan.backend` names the reviewer CLI and `plan.effort` shows the requested effort Verdict sends to Codex or Antigravity. A null value means Verdict leaves effort to the backend. This includes Claude and custom commands. The preview cannot resolve a CLI's defaults. Set `judge_model` and `judge_effort` to choose a separate verifier model or effort on the same CLI; otherwise verification inherits the primary model and effort. Set `adaptive_effort = true` to automatically step `effort = "high"` up to `"xhigh"` on large diffs (`>= 10` files or `> 30 KB`). A separately configured escalation has its own `plan.escalation_backend` and, when forwarded, `plan.escalation_effort`.
 
-- **Fast** runs the primary once at the configured effort.
-- **Verified** runs the primary and then checks its proposals against source. The verifier also checks for missed behavior when the proposal list is empty.
-- **Deep** starts two independent calls with the same configured model and prompt, then verifies the combined evidence. Use a named CLI backend. Codex and Claude also accept the starter `default` model. Two runs can make the same mistake.
+- **Standard** *(alias `fast`)* runs the primary once at the configured effort. If `judge_model` is configured and the primary pass returns zero findings, Verdict runs one independent verification pass as an empty-review safety net.
+- **Verified** runs the primary and then checks every proposal against source. The verifier also checks for missed behavior when the proposal list is empty.
+- **Deep** steps the primary reviewer to `xhigh` effort (on Codex/Antigravity) and then runs the Stage-2 verifier against source (2 calls max). Use a named CLI backend; Codex and Claude also accept `default`.
 
-The verifier is asked to report one finding per focused fix. For example, if two screens lose drafts because the same event handler clears them, one comment should describe both triggers at that handler. Two independent defects on one line still deserve separate comments. This grouping relies on model judgment.
+The verifier is asked to keep one distinct finding per independent defect without splitting a single candidate into duplicates or over-merging unrelated root causes. When `min_confidence` is omitted, Verdict defaults to `0.75` for single-pass/standard reviews and `0.50` for `verified`/`deep` reviews whose findings already survived Stage-2 verification.
 
-Only the final response enters the normal finding filters. Required calls must succeed, so a verifier failure cannot publish an unverified draft. Each call gets its own `timeout_secs`. Allow up to two model timeouts plus checkout and indexing time for Verified and Deep.
+Only the final response enters the normal finding filters. Required calls must succeed, so a verifier failure cannot publish an unverified draft. Each call gets its own `timeout_secs`. Allow up to two model timeouts plus checkout and indexing time for Verified and Deep (and Standard when the empty-review safety net fires).
 
-Fixed modes use a predictable call budget per reviewed PR. Leave `adaptive` off, `specialists` at zero, `trace_mode` off and escalation disabled. Omit `second_model` and `judge_model`. Verdict rejects combinations that would conflict with a fixed budget. To choose different models or use specialized reviews, leave `mode` unset and use the individual options below. The usual history, indexing, base comparison, and targeted check settings remain available.
+Fixed modes use a predictable call budget per reviewed PR. Leave `adaptive` off, `specialists` at zero, `trace_mode` off, `second_model` unset, and escalation disabled. Verdict rejects combinations that would conflict with a fixed budget; `judge_model`, `judge_effort`, and `adaptive_effort` work in fixed modes. To run two parallel models or specialized checks, leave `mode` unset and use the individual options below. The usual history, indexing, base comparison, and targeted check settings remain available.
 
 ## Two independent reviews
 

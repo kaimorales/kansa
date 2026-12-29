@@ -23,6 +23,16 @@ fn words(mut text: &str) -> impl Iterator<Item = (&str, &str)> {
 }
 
 fn declaration(code: &str) -> Option<&str> {
+    // Extract C++/C#/Java virtual or override method declarations first so a trailing
+    // C++ `const` qualifier (e.g. `virtual String foo() const = 0;`) doesn't shadow it.
+    if words(code).any(|(w, _)| matches!(w, "virtual" | "override")) {
+        if let Some((name, _)) = words(code).find(|(w, tail)| {
+            tail.trim_start().starts_with('(')
+                && !matches!(*w, "if" | "for" | "while" | "switch" | "catch" | "return" | "sizeof")
+        }) {
+            return Some(name);
+        }
+    }
     let (keyword, tail) = words(code).find(|(w, rest)| {
         matches!(
             *w,
@@ -146,10 +156,11 @@ pub(super) fn find(
         let snippet = clipped(text.trim(), 170usize.saturating_sub(prefix.chars().count()));
         let (_, code) = code_only(&snippet, path.ends_with(".py"));
         let declared = declaration(&code);
-        // Prefer an invocation, then the more specific name. Stable sort
-        // preserves Git's file and line order for equally ranked matches.
+        let is_override = words(&code).any(|(w, _)| w == "override");
+        // Prefer an invocation or subclass override, then the more specific name.
+        // Stable sort preserves Git's file and line order for equally ranked matches.
         let Some(score) = words(&code)
-            .filter(|(word, _)| names.contains(*word) && declared != Some(*word))
+            .filter(|(word, _)| names.contains(*word) && (declared != Some(*word) || is_override))
             .map(|(word, tail)| (tail.trim_start().starts_with('('), word.len()))
             .max()
         else {
@@ -203,5 +214,11 @@ mod tests {
                 "makeCart".to_owned()
             ])
         );
+    }
+
+    #[test]
+    fn extracts_virtual_and_override_method_declarations() {
+        let names = symbols("+virtual String get_video_adapter_type() const = 0;\n");
+        assert!(names.contains("get_video_adapter_type"));
     }
 }
