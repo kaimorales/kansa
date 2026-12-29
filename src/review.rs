@@ -372,7 +372,8 @@ impl ReviewEngine {
         )?;
 
         *attempts += 1;
-        let mut decision = self.analyze(repo, detail, &diff, worktree.path())?;
+        let mut decision =
+            self.analyze(repo, detail, &diff, DiffMap::parse(&diff), worktree.path())?;
         drop(worktree);
         let previous = if !force && self.cfg.reviewer.suppress_repeats {
             self.db.previous(repo, detail.number)?
@@ -589,9 +590,9 @@ impl ReviewEngine {
         repo: &str,
         detail: &PrDetail,
         diff: &str,
+        diff_map: DiffMap,
         path: &Path,
     ) -> Result<Decision> {
-        let diff_map = DiffMap::parse(diff);
         // Write diff inside the ephemeral worktree so read-only CLI tools can read it without extra dir flags.
         let verdict_dir = path.join(".verdict");
         fs::create_dir(&verdict_dir)

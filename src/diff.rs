@@ -7,10 +7,14 @@ use std::collections::{HashMap, HashSet};
 /// with HTTP 422, so we validate against this map before posting.
 #[derive(Debug, Default, Clone)]
 pub struct DiffMap {
+    // One patch per file, even when a rename contributes two paths.
+    pub file_count: u64,
+    pub additions: u64,
+    pub deletions: u64,
     files: Vec<String>,
     previous: HashMap<String, String>,
     snippets: HashMap<String, HashMap<u32, String>>,
-    additions: String,
+    citations: String,
     // Both sides matter: the removed function may no longer have a definition in HEAD.
     pub(crate) edited: HashMap<String, Vec<u32>>,
     pub(crate) removed: HashMap<String, Vec<u32>>,
@@ -100,6 +104,7 @@ impl DiffMap {
         let mut hunk: Option<Hunk> = None;
         for line in diff.lines() {
             if let Some(paths) = line.strip_prefix("diff --git ") {
+                result.file_count += 1;
                 file = None;
                 old_file = None;
                 hunk = None;
@@ -121,6 +126,7 @@ impl DiffMap {
                 }
                 if !active.done() {
                     if line.starts_with('-') {
+                        result.deletions += 1;
                         if let Some((path, _)) = &file {
                             let gaps = result.gaps.entry(path.clone()).or_default();
                             if gaps.last() != Some(&active.next_new) {
@@ -136,6 +142,7 @@ impl DiffMap {
                         }
                     }
                     if line.starts_with('+') {
+                        result.additions += 1;
                         if let Some(path) = &old_file {
                             // A zero-context insertion uses the preceding line in the header.
                             let anchor = if active.old_remaining == 0 && !active.empty_old_range {
@@ -202,7 +209,7 @@ impl DiffMap {
                 remember(path);
             }
         }
-        result.additions = anchors.render();
+        result.citations = anchors.render();
         result
     }
 
@@ -211,7 +218,7 @@ impl DiffMap {
     }
 
     pub fn citations(&self) -> &str {
-        &self.additions
+        &self.citations
     }
 
     pub fn code(&self, path: &str, line: u32) -> Option<String> {
@@ -437,8 +444,16 @@ new file mode 100644
     }
 
     #[test]
+    fn counts_header_like_edits_only_inside_hunks() {
+        let map = DiffMap::parse("diff --git a/count.js b/count.js\n--- a/count.js\n+++ b/count.js\n@@ -1 +1 @@\n--- counter\n+++ counter\n");
+        assert_eq!((map.file_count, map.additions, map.deletions), (1, 1, 1));
+        assert_eq!(map.code("count.js", 1).as_deref(), Some("++ counter"));
+    }
+
+    #[test]
     fn keeps_both_paths_when_renaming_without_hunks() {
         let map=DiffMap::parse("diff --git a/old name b/new name\nsimilarity index 100%\nrename from old name\nrename to new name");
+        assert_eq!((map.file_count, map.additions, map.deletions), (1, 0, 0));
         assert_eq!(map.changed_files(), &["old name", "new name"]);
         assert!(!map.contains_right_line("new name", 1));
     }

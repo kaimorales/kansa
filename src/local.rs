@@ -213,6 +213,7 @@ pub fn check(
         ])?;
     }
     git(&["-C", dest, "checkout", "--quiet", "--detach", &head])?;
+    let diff_map = crate::diff::DiffMap::parse(&diff);
     let detail = PrDetail {
         head_ref_oid: head.clone(),
         base_ref_oid: base_oid,
@@ -224,21 +225,11 @@ pub fn check(
         state: "OPEN".into(),
         head_ref_name: head[..8].into(),
         base_ref_name: base.to_string(),
-        changed_files: diff
-            .lines()
-            .filter(|l| l.starts_with("diff --git "))
-            .count() as u64,
-        additions: diff
-            .lines()
-            .filter(|l| l.starts_with('+') && !l.starts_with("+++ "))
-            .count() as u64,
-        deletions: diff
-            .lines()
-            .filter(|l| l.starts_with('-') && !l.starts_with("--- "))
-            .count() as u64,
+        changed_files: diff_map.file_count,
+        additions: diff_map.additions,
+        deletions: diff_map.deletions,
     };
     if explain {
-        let diff_map = crate::diff::DiffMap::parse(&diff);
         let plan = engine.plan(repo, &detail, &diff, &path, &diff_map);
         if json {
             println!(
@@ -328,7 +319,7 @@ pub fn check(
         }
         return Ok(false);
     }
-    let mut d = engine.analyze(repo, &detail, &diff, &path)?;
+    let mut d = engine.analyze(repo, &detail, &diff, diff_map, &path)?;
     d.filter(&Default::default(), engine.cfg.reviewer.max_comments);
     if json {
         println!("{}", serde_json::to_string_pretty(&d)?);
