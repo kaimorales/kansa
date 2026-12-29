@@ -427,17 +427,16 @@ def summarize_scores(scores: Sequence[CaseScore]) -> dict[str, Any]:
 
 
 def _run_case_assertion(repo_dir: Path, test_code: str) -> subprocess.CompletedProcess[str]:
-    env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "PYTHONDONTWRITEBYTECODE": "1",
-    }
+    # Isolated Python ignores PYTHONDONTWRITEBYTECODE. Keep imports from
+    # caching the candidate across the checkout of main.
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
     runner = (
         "import sys; "
         "sys.path.insert(0, sys.argv[1]); "
         "exec(compile(sys.argv[2], '<self-test>', 'exec'), {})"
     )
     return subprocess.run(
-        [sys.executable, "-I", "-c", runner, str(repo_dir), test_code],
+        [sys.executable, "-I", "-B", "-c", runner, str(repo_dir), test_code],
         cwd=repo_dir,
         env=env,
         stdin=subprocess.DEVNULL,
@@ -504,6 +503,9 @@ def _verify_fixture_case(case: BenchmarkCase) -> dict[str, Any]:
                 raise AssertionError(
                     f"{case.name}: clean control failed at candidate HEAD: {cand_res.stderr.strip()}"
                 )
+
+        if _run_git(repo_dir, ["status", "--porcelain"], case.candidate_commit.timestamp).strip():
+            raise AssertionError(f"{case.name}: candidate assertion left files in the checkout")
 
         # 4. Checkout main and verify the exact same assertions PASS on main.
         _run_git(repo_dir, ["checkout", "main"], case.candidate_commit.timestamp)
