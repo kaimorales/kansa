@@ -506,7 +506,7 @@ fn two_full_reviews_always_trigger_one_evidence_check() {
     let out = success(check(dir, &[]));
     let question = fs::read_to_string(dir.join("judge.in")).unwrap();
     assert!(question.contains("For each rejected claim"));
-    assert!(question.contains("unresolved"));
+    assert!(question.contains("external API/SDK contract hazards"));
     assert_eq!(out["summary"], "judge private summary");
     assert_eq!(
         out["model"],
@@ -1199,4 +1199,64 @@ fn deep_mode_checks_clean_results_and_never_publishes_a_partial_pass() {
             assert!(log.contains(cause), "{log}");
         }
     }
+}
+
+#[test]
+fn verified_mode_supports_separate_judge_model_and_effort() {
+    let tmp = review_mode("verified");
+    let dir = tmp.path();
+    let cfg_path = dir.join("config.toml");
+    let mut cfg = fs::read_to_string(&cfg_path).unwrap();
+    cfg.push_str("judge_model = \"sol-verifier\"\njudge_effort = \"high\"\n");
+    fs::write(&cfg_path, cfg).unwrap();
+    // Allow this test's mock CLI to accept and record the judge's distinct effort.
+    let bin = dir.join("model");
+    let script = fs::read_to_string(&bin).unwrap().replace(
+        "test \"$5\" = 'model_reasoning_effort=\"xhigh\"'",
+        "if [ -f .verdict/candidates.json ]; then echo \"$5\" > \"$FIX/verifier_effort\"; else test \"$5\" = 'model_reasoning_effort=\"xhigh\"'; fi",
+    );
+    fs::write(&bin, script).unwrap();
+
+    let claim = json!({
+        "path": "rates.py",
+        "line": 2,
+        "severity": "high",
+        "confidence": 0.60,
+        "title": "Dropped fraction",
+        "body": "A rate of 4.75 now returns 4.",
+        "source_line": "    return int(total)",
+        "suggestion": null
+    });
+    fs::write(
+        dir.join("first.json"),
+        json!({"summary": "lead", "verdict": "comment", "findings": [claim]}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("judge.json"),
+        json!({"summary": "confirmed", "verdict": "comment", "findings": [claim]}).to_string(),
+    )
+    .unwrap();
+
+    let plan = success(check(dir, &["--explain"]))["plan"].clone();
+    assert_eq!(plan["judge"], "sol-verifier");
+    assert_eq!(plan["judge_effort"], "high");
+
+    let out = success(check(dir, &[]));
+    assert_eq!(
+        fs::read_to_string(dir.join("verifier")).unwrap().trim(),
+        "sol-verifier"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("verifier_effort")).unwrap().trim(),
+        "model_reasoning_effort=\"high\""
+    );
+    let first_prompt = fs::read_to_string(dir.join("first.in")).unwrap();
+    let judge_prompt = fs::read_to_string(dir.join("judge.in")).unwrap();
+    assert!(first_prompt.contains("Stage-1 discovery goal:"));
+    assert!(judge_prompt.contains("Keep distinct failure scenarios"));
+    assert!(judge_prompt.contains("Focus strictly on verifying, pruning, and deduplicating"));
+    // 0.60 confidence survives verified mode's 0.50 default threshold.
+    assert_eq!(out["items"].as_array().unwrap().len(), 1);
+    assert!(out["items"][0]["withheld"].is_null());
 }

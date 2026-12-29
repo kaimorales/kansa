@@ -76,6 +76,7 @@ effort = "xhigh"
 timeout_secs = 300
 
 # Drop findings below this confidence score (0.0 - 1.0).
+# Unset defaults to 0.75 in single-pass reviews and 0.50 in verified/deep modes.
 min_confidence = 0.75
 
 # Cap inline comments per review to avoid wall-of-text spam.
@@ -127,8 +128,9 @@ specialists = 0
 # even when both initial reviews are clean.
 # second_model = "another-model-on-this-cli"
 
-# Optional model for verification on the same CLI, defaults to reviewer.model.
-# judge_model = "gemini-helium"
+# Optional model and effort for verification on the same CLI, defaults to reviewer.model / effort.
+# judge_model = "gpt-6.2-sol"
+# judge_effort = "high"
 
 # Preview only. Print the review without posting it.
 dry_run = false

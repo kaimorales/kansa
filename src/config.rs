@@ -126,6 +126,8 @@ pub struct ReviewerConfig {
     #[serde(default)]
     pub judge_model: Option<String>,
     #[serde(default)]
+    pub judge_effort: Option<String>,
+    #[serde(default)]
     pub extra_instructions: String,
     #[serde(default)]
     pub custom_command: Vec<String>,
@@ -294,12 +296,26 @@ impl Config {
             "adaptive investigations require history_context"
         );
         cfg.reviewer.mode = mode.or(cfg.reviewer.mode);
-        if cfg.reviewer.mode.is_some() {
+        if cfg.reviewer.verify_all()
+            && parsed
+                .get("reviewer")
+                .and_then(|v| v.get("min_confidence"))
+                .is_none()
+        {
+            // Verified findings already survived a second-stage source check.
+            cfg.reviewer.min_confidence = 0.50;
+        }
+        if let Some(active_mode) = cfg.reviewer.mode {
             let r = &cfg.reviewer;
+            let allows_judge = matches!(active_mode, ReviewMode::Verified | ReviewMode::Deep);
             anyhow::ensure!(
-                !r.adaptive && r.specialists == 0 && r.trace_mode == crate::trace::Mode::Off
-                    && r.second_model.is_none() && r.judge_model.is_none() && !cfg.escalation.enabled,
-                "Fixed review modes require adaptive, specialists, trace_mode and escalation off. Remove second_model and judge_model, or omit mode to keep custom routing."
+                !r.adaptive
+                    && r.specialists == 0
+                    && r.trace_mode == crate::trace::Mode::Off
+                    && r.second_model.is_none()
+                    && (allows_judge || (r.judge_model.is_none() && r.judge_effort.is_none()))
+                    && !cfg.escalation.enabled,
+                "Fixed review modes require adaptive, specialists, trace_mode and escalation off. Remove second_model (and judge_model/judge_effort in fast mode), or omit mode to keep custom routing."
             );
         }
         if cfg.reviewer.mode == Some(ReviewMode::Deep) {
@@ -319,14 +335,26 @@ impl Config {
                 "second_model requires explicit model names on a named CLI backend"
             );
         }
+        let has_judge = cfg.reviewer.verify_all()
+            || cfg.reviewer.adaptive
+            || cfg.reviewer.specialists > 0
+            || cfg.reviewer.second_model.is_some()
+            || cfg.reviewer.trace_mode == crate::trace::Mode::Verify;
         if let Some(model) = &cfg.reviewer.judge_model {
             anyhow::ensure!(
-                (cfg.reviewer.adaptive || cfg.reviewer.specialists > 0
-                    || cfg.reviewer.second_model.is_some()
-                    || cfg.reviewer.trace_mode == crate::trace::Mode::Verify)
+                has_judge
                     && !model.trim().is_empty()
+                    && model.trim() == model.as_str()
                     && cfg.reviewer.backend != BackendKind::Custom,
-                "judge_model needs adaptive, second_model, specialists or trace verification on a named CLI backend"
+                "judge_model needs verified/deep mode, adaptive, second_model, specialists or trace verification on a named CLI backend"
+            );
+        }
+        if let Some(effort) = &cfg.reviewer.judge_effort {
+            anyhow::ensure!(
+                has_judge
+                    && !effort.trim().is_empty()
+                    && matches!(cfg.reviewer.backend, BackendKind::Agy | BackendKind::Codex),
+                "judge_effort needs verification enabled on an agy or codex backend"
             );
         }
         // A backend specified without a binary should use that backend's CLI.
@@ -513,7 +541,6 @@ mod tests {
             "specialists=1",
             "trace_mode='verify'",
             "second_model='two'",
-            "judge_model='three'",
             "[escalation]\nenabled=true",
         ] {
             fs::write(&path, format!("[github]\nowners=['test']\n[reviewer]\nbackend='codex'\nmodel='one'\n{setting}")).unwrap();
@@ -523,6 +550,19 @@ mod tests {
                     err.to_string().contains("Fixed review modes"),
                     "{setting}: {err}"
                 );
+            }
+        }
+        // judge_model and judge_effort are rejected in fast mode, allowed in verified/deep.
+        for setting in ["judge_model='three'", "judge_effort='high'"] {
+            fs::write(&path, format!("[github]\nowners=['test']\n[reviewer]\nbackend='codex'\nmodel='one'\n{setting}")).unwrap();
+            let err = Config::load_with_mode(Some(&path), Some(ReviewMode::Fast)).unwrap_err();
+            assert!(
+                err.to_string().contains("Fixed review modes"),
+                "{setting}: {err}"
+            );
+            for mode in [ReviewMode::Verified, ReviewMode::Deep] {
+                let (cfg, _) = Config::load_with_mode(Some(&path), Some(mode)).unwrap();
+                assert_eq!(cfg.reviewer.mode, Some(mode));
             }
         }
     }

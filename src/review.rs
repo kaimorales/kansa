@@ -45,6 +45,8 @@ pub struct ReviewPlan {
     pub specialists: usize,
     pub trace_mode: crate::trace::Mode,
     pub judge: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub judge_effort: Option<String>,
     /// A full second look is mandatory even when the first review is clean.
     #[serde(skip)]
     pub verify_all: bool,
@@ -575,6 +577,14 @@ impl ReviewEngine {
             stage_timeouts_secs,
             verify_all,
             judge: verify.then(|| cfg.judge_model.clone().unwrap_or_else(|| cfg.model.clone())),
+            judge_effort: verify
+                .then(|| {
+                    forwarded_effort(
+                        cfg.backend,
+                        cfg.judge_effort.as_deref().or(cfg.effort.as_deref()),
+                    )
+                })
+                .flatten(),
             escalation: escalation.enabled.then(|| escalation.model.clone()),
             escalation_backend,
             escalation_effort: escalation_backend
