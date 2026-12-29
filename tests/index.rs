@@ -1056,3 +1056,34 @@ fn deleting_a_provider_guard_keeps_its_untouched_consumer_in_the_plan() {
     assert!(plan.contains("amount (definition edited)"), "{plan}");
     assert!(plan.contains("return amount(total)"), "{plan}");
 }
+
+#[test]
+fn deletion_leads_fill_spare_slots_after_explicit_edits() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let store = tempfile::tempdir().unwrap();
+    git(root, &["init", "-b", "main"]);
+    let source = root.join("prices.py");
+    let original = "def alpha(x):\n    x = round(x)\n    return x\n\ndef bravo(x): return x + 1\ndef charlie(x): return x + 1\ndef delta(x): return x + 1\n";
+    fs::write(&source, original).unwrap();
+    fs::write(root.join("receipt.py"), "from prices import alpha, bravo, charlie, delta\n\ndef total(x):\n    return alpha(x) + bravo(x) + charlie(x) + delta(x)\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "Print four columns"]);
+    git(root, &["switch", "-c", "branch"]);
+    fs::write(
+        &source,
+        original
+            .replace("    x = round(x)\n", "")
+            .replace("+ 1", "+ 2"),
+    )
+    .unwrap();
+    git(root, &["commit", "-am", "Update adjustments"]);
+    let plan = explain(root, store.path(), "");
+    for name in ["bravo", "charlie", "delta"] {
+        assert!(
+            plan.contains(&format!("{name} (definition edited)")),
+            "{plan}"
+        );
+    }
+    assert!(!plan.contains("alpha (definition edited)"), "{plan}");
+}

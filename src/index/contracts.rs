@@ -13,6 +13,9 @@ type Definitions<'a> = HashMap<(&'a str, &'a str), Vec<(usize, &'a Definition)>>
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
 struct Pair {
     both_files_edited: bool,
+    // Within each tier, spend the limited slots on actual edits before
+    // inferring that a deletion changed a surviving definition or call.
+    deletion_only: bool,
     test: bool,
     caller_changed: bool,
     name: String,
@@ -98,8 +101,13 @@ impl Pairs {
             return;
         }
         let edit = lines[0];
+        let changed = if caller_changed { usage } else { source };
+        let deletion_only = !diff
+            .edited
+            .get(changed)
+            .is_some_and(|v| v.binary_search(&edit).is_ok());
         // Prefer the observable return over a declaration or a formatting edit.
-        let edit = if caller_changed {
+        let edit = if caller_changed || deletion_only {
             edit
         } else {
             lines
@@ -114,6 +122,7 @@ impl Pairs {
         };
         let pair = Pair {
             both_files_edited,
+            deletion_only,
             test,
             caller_changed,
             name: d.name.clone(),
@@ -291,7 +300,7 @@ impl Pair {
         facts: &[Option<Facts>],
         definitions: &Definitions<'a>,
     ) -> Option<(&'a File, &'a Definition, String)> {
-        if self.caller_changed || self.test {
+        if self.caller_changed || self.test || self.deletion_only {
             return None;
         }
         let lang = super::family(files[self.provider].grammar);
