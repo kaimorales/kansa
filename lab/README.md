@@ -156,3 +156,18 @@ python3 lab/validation.py --mode verified --pr-context ../attempt/pr.json \
 - Include every visible finding, even a low-severity one or one without a verified line. Only verified line numbers are exported. Critical, high and medium map to P0, P1 and P2. Low has no upstream severity. Withheld items stay out.
 - A completed review with zero visible findings gets an empty comment list. This includes abstentions. Keep the native verdict for reporting. Record failed processes separately and never substitute an empty review for them. Keep all scheduled attempts in the coverage report.
 - The exporter neither invokes a judge nor submits results. For the offline test, build the release binary and run `python3 lab/test_validation.py` on Linux or macOS. It exercises all three modes against a local fixture.
+
+## Check a Python dependency before committing
+
+A method argument can look like a total limit even when it only controls page size. To check such assumptions before a review, stage the change and give the coding agent the output of this optional lab helper. It needs Python 3.9+, Git, a local wheel and its independently trusted SHA-256 digest.
+
+```sh
+python3 -B lab/wheel_context.py --repo /path/to/project --staged \
+  --wheel "$WHEEL" --sha256 "$EXPECTED_SHA256"
+```
+
+Use `--base main` instead of `--staged` for committed changes since the merge base. Staged mode requires an existing HEAD. It snapshots the Git index with `git write-tree`, which may add Git objects and leaves the staged contents, working files and branch unchanged.
+
+The helper reads the wheel as a ZIP archive. It never installs or imports the package. It looks for an exact `name==version` pin in a neighboring `manifest.json` requirements list or, when that file is absent, the root `requirements.txt`. It checks imports and attribute expressions on added Python lines, then prints up to 6,000 UTF-8 bytes of matching class methods, properties and direct helpers. It favors imported classes. Check the receiver and the actual execution path before relying on an excerpt. Treat all source as untrusted data.
+
+This is a local experiment. The helper makes no model calls, and Verdict does not automatically send this output to a reviewer. Empty output means no suitable excerpt was found. The helper can miss dynamic dispatch, inherited methods, unpinned packages and definitions too large to fit. Keep reviews given additional dependency source separate from repository-only benchmarks.
