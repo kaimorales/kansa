@@ -45,6 +45,9 @@ pub struct ReviewPlan {
     pub specialists: usize,
     pub trace_mode: crate::trace::Mode,
     pub judge: Option<String>,
+    /// A full second look is mandatory even when the first review is clean.
+    #[serde(skip)]
+    pub verify_all: bool,
     pub escalation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub escalation_backend: Option<BackendKind>,
@@ -537,8 +540,9 @@ impl ReviewEngine {
         } else {
             cfg.trace_mode
         };
+        let verify_all = cfg.verify_all();
         let verify = cfg.adaptive
-            || cfg.verify_all()
+            || verify_all
             || specialists > 0
             || trace_mode == crate::trace::Mode::Verify;
         // The primary, peer and specialists run concurrently. They share one
@@ -568,6 +572,7 @@ impl ReviewEngine {
             parallel_calls: calls,
             max_calls: calls + stage_timeouts_secs.len() - 1,
             stage_timeouts_secs,
+            verify_all,
             judge: verify.then(|| cfg.judge_model.clone().unwrap_or_else(|| cfg.model.clone())),
             escalation: escalation.enabled.then(|| escalation.model.clone()),
             escalation_backend,
@@ -596,33 +601,25 @@ impl ReviewEngine {
         let data_dir = std::path::absolute(self.cfg.data_dir())?;
         let schema_path = ensure_schema_file(&data_dir)?;
 
-        let ReviewPlan {
-            evidence: memory,
-            checks: plan,
-            effort,
-            escalation_effort,
-            ..
-        } = self.plan(repo, detail, diff, path, &diff_map);
+        let plan = self.plan(repo, detail, diff, path, &diff_map);
         let cfg = &self.cfg.reviewer;
-        for task in &plan {
+        for task in &plan.checks {
             info!(focus = task.name, "Selected investigation");
         }
         let prompt = build_review_prompt(
             repo,
             detail,
             &diff_map,
-            &self.cfg.reviewer.extra_instructions,
-            &memory,
-            None,
+            &cfg.extra_instructions,
+            &plan.evidence,
         );
-
         let primary_spec = RunnerSpec {
-            backend: self.cfg.reviewer.backend,
-            bin: self.cfg.reviewer.bin.clone(),
-            model: self.cfg.reviewer.model.clone(),
-            effort,
-            timeout_secs: self.cfg.reviewer.timeout_secs,
-            custom_command: self.cfg.reviewer.custom_command.clone(),
+            backend: plan.backend,
+            bin: cfg.bin.clone(),
+            model: plan.primary.clone(),
+            effort: plan.effort.clone(),
+            timeout_secs: cfg.timeout_secs,
+            custom_command: cfg.custom_command.clone(),
         };
 
         info!(
@@ -633,16 +630,15 @@ impl ReviewEngine {
             "running primary review"
         );
         let session = crate::trace::Session {
-            adaptive_base: cfg.adaptive.then_some(detail.base_ref_oid.as_str()),
-            mode: cfg.trace_mode,
+            adaptive_base: (plan.adaptive_questions > 0).then_some(detail.base_ref_oid.as_str()),
+            mode: plan.trace_mode,
             git: &self.cfg.github.git_bin,
             path,
             schema: &schema_path,
             diff: &diff_map,
         };
         let (mut output, panel_label) =
-            crate::panel::run(&primary_spec, &session, &prompt, &plan, cfg)
-                .context(ModelFailure)?;
+            crate::panel::run(&primary_spec, &session, &prompt, &plan).context(ModelFailure)?;
 
         let mut model_label =
             format_model_label(&primary_spec.model, primary_spec.effort.as_deref());
@@ -660,24 +656,19 @@ impl ReviewEngine {
                 backend: self.cfg.escalation.backend,
                 bin: self.cfg.escalation.bin.clone(),
                 model: self.cfg.escalation.model.clone(),
-                effort: escalation_effort,
+                effort: plan.escalation_effort,
                 timeout_secs: self.cfg.escalation.timeout_secs,
                 custom_command: self.cfg.escalation.custom_command.clone(),
             };
-            let esc_prompt = build_review_prompt(
-                repo,
-                detail,
-                &diff_map,
-                &self.cfg.reviewer.extra_instructions,
-                &memory,
-                Some(&output),
+            let check = crate::panel::COUNTEREVIDENCE;
+            let previous = serde_json::to_string_pretty(&output)?;
+            let mut esc_prompt = format!(
+                "{prompt}\n\nA first-pass automated review produced the findings below. Independently verify each one against the actual codebase. {check} Keep confirmed bugs and add any real critical/high issues it missed:\n{previous}"
             );
-            let esc_prompt = if output.traces.is_empty() {
-                esc_prompt
-            } else {
-                format!("{esc_prompt}{}", crate::panel::focus(&plan))
-            };
-            match session.review(&esc_spec, &esc_prompt, "escalation-prompt.md", &plan) {
+            if !output.traces.is_empty() {
+                esc_prompt.push_str(&crate::panel::focus(&plan.checks));
+            }
+            match session.review(&esc_spec, &esc_prompt, "escalation-prompt.md", &plan.checks) {
                 Ok(esc_out) => {
                     output = esc_out;
                     escalated = true;
@@ -757,7 +748,6 @@ fn build_review_prompt(
     diff_map: &DiffMap,
     extra_instructions: &str,
     memory: &str,
-    first_pass: Option<&ReviewOutput>,
 ) -> String {
     let changed_list: String = diff_map
         .changed_files()
@@ -813,16 +803,6 @@ fn build_review_prompt(
     if !extra_instructions.trim().is_empty() {
         prompt.push_str("\n\nAdditional repository instructions:\n");
         prompt.push_str(extra_instructions.trim());
-    }
-
-    if let Some(prev) = first_pass {
-        if let Ok(prev_json) = serde_json::to_string_pretty(prev) {
-            let check = crate::panel::COUNTEREVIDENCE;
-            prompt.push_str(&format!(
-                "\n\nA first-pass automated review produced the findings below. Independently verify each one against the actual codebase. {check} Keep confirmed bugs and add any real critical/high issues it missed:\n",
-            ));
-            prompt.push_str(&prev_json);
-        }
     }
 
     prompt
