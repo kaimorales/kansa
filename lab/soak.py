@@ -219,7 +219,7 @@ custom_command=[{json.dumps(str(stub))},"model","review"]
                   "commit_id": self.head, "state": "COMMENTED"}]]
 
     def start_daemon(self, log):
-        return subprocess.Popen([*self.cmd, "daemon"], cwd=self.path, env=self.env,
+        return subprocess.Popen([*self.cmd, "watch"], cwd=self.path, env=self.env,
                                 stdout=log, stderr=log)
 
 

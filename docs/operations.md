@@ -193,7 +193,7 @@ Leave `second_model` unset, keep adaptive investigations and specialists off and
 
 Each reviewer call logs its stage and elapsed milliseconds to stderr. The `parsed` field records whether the backend returned a valid response. Source checks and delivery still follow. These timings exclude checkout and indexing. Set `RUST_LOG=kansa=warn` to hide progress logs.
 
-Choose `--mode standard` (alias `fast`), `--mode verified`, or `--mode deep` on `check`, `review`, `once`, or `daemon`. A flag overrides `[reviewer].mode` for this invocation. It never edits your TOML. When you select a mode, the completed decision from `check --json` records it in `mode`. With no mode set, the field is absent and existing review routing is unchanged.
+Choose `--mode standard` (alias `fast`), `--mode verified`, or `--mode deep` on `check`, `review`, `once`, or `watch`. A flag overrides `[reviewer].mode` for this invocation. It never edits your TOML. When you select a mode, the completed decision from `check --json` records it in `mode`. With no mode set, the field is absent and existing review routing is unchanged.
 
 ```sh
 kansa check --base main --mode deep --explain --json
@@ -248,12 +248,14 @@ Specialists add parallel calls. Trace verification and specialists share this ve
 
 ## Polling safely
 
+Run `kansa watch` to keep checking your repositories until you stop the process. Existing scripts can still use `kansa daemon` as an alias.
+
 - Use one data directory per GitHub account. `kansa status` shows its location. Run one poller per directory. A lock prevents overlapping reviews sharing this store. Different machines do not share the lock.
-- Use a process supervisor to keep `kansa daemon` alive, or run `kansa once` from cron or Task Scheduler. Ensure the job has the same PATH, credentials, working directory and config as your tested command.
+- Use a process supervisor to keep `kansa watch` alive, or run `kansa once` from cron or Task Scheduler. Ensure the job has the same PATH, credentials, working directory and config as your tested command.
 - The first completed scan seeds existing PRs even if none are open. To review existing eligible heads immediately on a new store, set `seed_existing_on_first_run = false` before starting. Running `seed` again intentionally skips newly seen heads.
 - Owner discovery is cached for 15 minutes. `include_forks` concerns forked repositories. `allow_fork_prs` concerns incoming changes from forks. Both default to false. Drafts and common automation authors are excluded by default.
-- A preview does not consume a review decision. Running the daemon in dry-run mode can repeatedly invoke a model for an eligible PR. Prefer one-shot previews while configuring it.
-- If GitHub or the selected CLI is unavailable, look at stderr and `kansa status`. By default, two failed model runs on one head stop automatic inference for that head. GitHub read failures, Git transport failures and stale revisions leave this budget intact. A partial poll or an exhausted budget on an eligible PR makes `once` exit 1. A detected GitHub rate limit stops the scan. The daemon doubles its delay with a minimum of one minute and a maximum of 15 minutes, always respecting longer configured intervals. The first scan without throttling resets the delay. After fixing authentication or configuration, manually preview that PR before retrying it. `review --force` can post again and bypasses repeat filtering.
+- A preview does not consume a review decision. Running `kansa watch` in dry-run mode can repeatedly invoke a model for an eligible PR. Prefer one-shot previews while configuring it.
+- If GitHub or the selected CLI is unavailable, look at stderr and `kansa status`. By default, two failed model runs on one head stop automatic inference for that head. GitHub read failures, Git transport failures and stale revisions leave this budget intact. A partial poll or an exhausted budget on an eligible PR makes `once` exit 1. A detected GitHub rate limit stops the scan. Kansa doubles its delay with a minimum of one minute and a maximum of 15 minutes, always respecting longer configured intervals. The first scan without throttling resets the delay. After fixing authentication or configuration, manually preview that PR before retrying it. `review --force` can post again and bypasses repeat filtering.
 - `escalation.enabled` opts into a second reviewer. Set the second CLI, model, severities and path globs explicitly. Its result replaces the first pass. Use `fallback_to_primary = true` only if you want the primary findings to survive a verifier outage.
 
 ## Checking concrete examples

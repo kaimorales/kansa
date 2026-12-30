@@ -27,7 +27,7 @@ include_drafts = false
 # Skip PRs opened by bots.
 ignore_authors = ["dependabot[bot]", "renovate[bot]", "github-actions[bot]"]
 
-# Poll interval in seconds when running `kansa daemon`.
+# Poll interval in seconds when running `kansa watch`.
 poll_interval_secs = 60
 
 # Only review PRs updated within this window (prevents reviewing stale PRs).

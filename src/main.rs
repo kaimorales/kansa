@@ -105,8 +105,9 @@ enum Commands {
         #[arg(long, value_enum)]
         mode: Option<config::ReviewMode>,
     },
-    /// Poll continuously on github.poll_interval_secs
-    Daemon {
+    /// Watch GitHub repositories and review new PRs and pushes automatically
+    #[command(alias = "daemon")]
+    Watch {
         /// Choose a fixed review budget (one or two model calls)
         #[arg(long, value_enum)]
         mode: Option<config::ReviewMode>,
@@ -282,7 +283,7 @@ fn main() -> Result<()> {
             info!(reviewed = count, "poll cycle complete");
             Ok(())
         }
-        Commands::Daemon { mode } => {
+        Commands::Watch { mode } => {
             let (cfg, path) = Config::load_with_mode(cli.config.as_deref(), mode)?;
             let interval = Duration::from_secs(cfg.github.poll_interval_secs.max(15));
             info!(
@@ -290,7 +291,7 @@ fn main() -> Result<()> {
                 owners = ?cfg.github.owners,
                 interval_secs = interval.as_secs(),
                 model = %cfg.reviewer.model,
-                "starting kansa daemon"
+                "starting kansa watch"
             );
             let engine = ReviewEngine::new(cfg)?;
             let mut delay = interval;
@@ -477,7 +478,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn throttled_daemon_backs_off_and_resets() {
+    fn watch_and_legacy_daemon_accept_the_same_options() {
+        for command in ["watch", "daemon"] {
+            let cli = Cli::try_parse_from(["kansa", command]).unwrap();
+            assert!(matches!(cli.command, Commands::Watch { mode: None }));
+
+            let cli = Cli::try_parse_from([
+                "kansa",
+                command,
+                "--mode",
+                "verified",
+                "--config",
+                "custom.toml",
+            ])
+            .unwrap();
+            assert_eq!(cli.config, Some(PathBuf::from("custom.toml")));
+            assert!(matches!(
+                cli.command,
+                Commands::Watch {
+                    mode: Some(config::ReviewMode::Verified)
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn throttled_watch_backs_off_and_resets() {
         let seconds = Duration::from_secs;
         let base = seconds(15);
         let mut delay = base;

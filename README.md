@@ -38,7 +38,7 @@ cargo install --git https://github.com/kaimorales/kansa --locked
 kansa demo
 ```
 
-From a source checkout, use `cargo install --path . --locked` instead. Upgrading from Verdict? [Keep your existing review history](docs/operations.md#upgrade-from-verdict) before enabling the daemon.
+From a source checkout, use `cargo install --path . --locked` instead. Upgrading from Verdict? [Keep your existing review history](docs/operations.md#upgrade-from-verdict) before starting `kansa watch`.
 
 To inspect history and references without running a model, try a tracked file from your repository root.
 
@@ -96,18 +96,18 @@ Include new untracked files individually with `--include`. Your configured model
 
 ### Turn on automatic reviews
 
-Install [GitHub CLI](https://cli.github.com/) and sign in. Use the dry run to preview a trusted PR before starting the daemon.
+Install [GitHub CLI](https://cli.github.com/) and sign in. Use the dry run to preview a trusted PR before starting automatic reviews.
 
 ```sh
 gh auth login
 kansa doctor
 kansa review owner/project#42 --dry-run
-kansa daemon
+kansa watch
 ```
 
-**The daemon posts comments automatically under your active `gh` identity.** For a preview across polling cycles, set `reviewer.dry_run = true` in the generated config before starting it.
+**`kansa watch` posts comments automatically under your active `gh` identity.** For a preview across polling cycles, set `reviewer.dry_run = true` in the generated config before starting it.
 
-The first successful scan marks eligible open PR heads as seen. Kansa reviews new PRs and subsequent pushes. Its GitHub reviews are non-blocking and never approve, request changes or merge a PR.
+Leave the command running while you want reviews. The first successful scan marks eligible open PR heads as seen. Kansa reviews new PRs and subsequent pushes. Its GitHub reviews are non-blocking and never approve, request changes or merge a PR.
 
 Use `kansa init --owner your-org --backend claude` for every eligible repository under an owner. This includes newly discovered repositories. Scope automatic reviews with `github.only_repos` and `github.exclude_repos`. Manual `review` accepts an explicit target outside that scope.
 
@@ -131,7 +131,7 @@ Use `kansa init --owner your-org --backend claude` for every eligible repository
 | `kansa review owner/repo#42 --dry-run` | Preview an open GitHub PR |
 | `kansa feedback` | Save or inspect local feedback for later reviews |
 | `kansa seed` | Mark current eligible heads as seen |
-| `kansa once` / `kansa daemon` | Run one poll or stay running |
+| `kansa once` / `kansa watch` | Check once or watch for new pull requests and pushes |
 | `kansa status [--pending]` | Inspect counts, recent decisions and unresolved deliveries |
 | `kansa resolve owner/repo#42 --sha FULL_SHA` | Check GitHub for a pending review without sending another |
 
