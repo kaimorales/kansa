@@ -14,73 +14,44 @@ function showPage() {
   const target = document.getElementById(location.hash.slice(1));
   const method = target?.closest('#methodologies');
   document.title = method ? 'Methodologies | Kansa' : 'Kansa | Open-source AI code review';
+  const details = target?.closest('details');
+  if (details) details.open = true;
   target?.focus({preventScroll: true});
-  if (method && target.matches('h2')) target.scrollIntoView();
+  if (method && target.matches('h2,h3,summary,details')) target.scrollIntoView();
   else window.scrollTo(0, 0);
 }
 window.addEventListener('hashchange', showPage);
 showPage();
 
-// Saved outcomes from kansa check with a fixed review of examples/worker.sh.
-const citations = {
-  patch: {
-    cite: 'jobs.py:2', quote: 'return pending.pop(0) if pending else None',
-    match: 'Exact match on the changed line', destination: 'Inline · jobs.py:2',
-    reason: 'The return statement matches the committed source and appears on the new side of the diff. GitHub can attach the comment directly to the line that introduced the regression.',
-  },
-  caller: {
-    cite: 'worker.py:8', quote: 'return job.run()',
-    match: 'Exact match outside the diff', destination: 'Summary · worker.py:8',
-    reason: 'The worker crashes here, but the PR never edited this file. Kansa keeps the location and describes the failure in the review body.',
-  },
-  missing: {
-    cite: 'worker.py:8', quote: 'return job.start()',
-    match: 'No match in the file', destination: 'Withheld',
-    reason: 'The worker calls run(). Kansa found no call to start() anywhere in the file, so it withheld the finding despite the high confidence score.',
-  },
+const activity = document.querySelector('.sequence .options');
+activity.onclick = event => {
+  const choice = event.target.closest('button');
+  if (!choice) return;
+  activity.closest('figure').dataset.case = choice.dataset.choice;
+  for (const button of activity.children) button.setAttribute('aria-pressed', button === choice);
 };
-const citationFields = document.querySelectorAll('.citation [id]');
-citations.mismatch = Object.fromEntries([...citationFields].map(field => [field.id, field.textContent]));
+activity.hidden = false;
 
-for (const group of document.querySelectorAll('.options')) {
-  group.onclick = event => {
-    const choice = event.target.closest('button');
-    if (!choice) return;
-    const figure = group.closest('figure');
-    const selected = choice.dataset.choice;
-    figure.dataset.case = selected;
-    if (figure.classList.contains('citation')) {
-      for (const field of citationFields) field.textContent = citations[selected][field.id];
-    }
-    for (const button of group.children) button.setAttribute('aria-pressed', button === choice);
-  };
-  group.hidden = false;
-}
-
-// Replay the confidence check on the fixed findings from kansa demo.
+// The bars contain counts before citation checks and the per-PR cap.
 const threshold = document.querySelector('#threshold');
-const exampleRows = document.querySelectorAll('.example tbody tr');
-function filterExample() {
+const bars = document.querySelectorAll('.histogram > div');
+function filterScores() {
   const minimum = threshold.valueAsNumber;
   threshold.setAttribute('aria-valuetext', minimum + '%');
-  document.querySelector('.threshold-control output').value = minimum + '%';
-  let count = 0;
-  for (const row of exampleRows) {
-    const withheld = parseInt(row.cells[1].textContent, 10) < minimum;
-    row.cells[2].textContent = withheld ? 'Withheld' : 'Inline';
-    row.classList.toggle('withheld', withheld);
-    if (!withheld) count++;
+  document.querySelector('output[for="threshold"]').value = minimum + '%';
+  let total = 0;
+  let accepted = 0;
+  for (const bar of bars) {
+    const count = Number(bar.querySelector('b').textContent);
+    const passes = Number(bar.querySelector('span').textContent) >= minimum;
+    bar.classList.toggle('excluded', !passes);
+    total += count;
+    if (passes) accepted += count;
   }
-  const outcomes = [
-    'All three findings fall below the threshold. No comment would be posted.',
-    'Only the double charge qualifies. The retry failure falls below the threshold.',
-    'Both retry bugs qualify. The model was only 54% confident about the timeout.',
-    'All three qualify, including the timeout suggestion. The model had no evidence of the upstream time limit.',
-  ];
-  document.querySelector('.demo-caption').textContent = outcomes[count];
+  document.querySelector('#remaining').textContent = accepted + ' of ' + total + ' pass';
 }
-threshold.oninput = filterExample;
-filterExample();
+threshold.oninput = filterScores;
+filterScores();
 threshold.parentElement.hidden = false;
 
 // Kansa counts from the pinned internal report below the chart.
