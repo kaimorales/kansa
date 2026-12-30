@@ -521,8 +521,8 @@ mod tests {
     #[test]
     fn parses_pr_target() {
         assert_eq!(
-            parse_pr_target("harlen-ai/harlen#42").unwrap(),
-            ("harlen-ai/harlen".to_string(), 42)
+            parse_pr_target("example-org/widgets#42").unwrap(),
+            ("example-org/widgets".to_string(), 42)
         );
         assert!(parse_pr_target("badtarget").is_err());
     }

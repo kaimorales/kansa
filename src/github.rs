@@ -612,8 +612,8 @@ mod tests {
     #[test]
     fn extracts_repo_slug_from_api_url() {
         assert_eq!(
-            extract_repo_from_api_url("https://api.github.com/repos/harlen-ai/harlen"),
-            Some("harlen-ai/harlen".to_string())
+            extract_repo_from_api_url("https://api.github.com/repos/example-org/widgets"),
+            Some("example-org/widgets".to_string())
         );
         assert_eq!(extract_repo_from_api_url("https://example.com"), None);
     }

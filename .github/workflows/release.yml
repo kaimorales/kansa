@@ -98,12 +98,14 @@ jobs:
           fi
 
           help_out="$("./${ASSET}" --help)"
-          for cmd in check context demo doctor init seed once daemon review resolve status; do
+          for cmd in check feedback context demo doctor init seed once watch review resolve status; do
             if ! printf '%s\n' "$help_out" | grep -Eq "^[[:space:]]+${cmd}([[:space:]]|$)"; then
               echo "Missing expected subcommand '${cmd}' in --help output" >&2
               exit 1
             fi
           done
+          # Older installations may still invoke the hidden alias.
+          "./${ASSET}" daemon --help >/dev/null
 
           tmpdir=".kansa-smoke-$$"
           trap 'rm -rf "$tmpdir"' EXIT
