@@ -24,4 +24,17 @@ The grading script hashed each review output before loading reference labels. It
 
 For recall, sum the issues found and divide by the total number of labeled issues. For strict precision, each issue awards credit to its highest-scoring comment, breaking ties by review order. Count distinct credited comments and divide by all visible comments. One comment can cover multiple issues. A real finding missing from the labels earns no credit, so unmatched comments can include valid reports.
 
+### Judged precision
+
+Some comments identify issues absent from the labels. GPT-6.2 Sol and Gemini 4 Neon checked unmatched comments against the code. Both models had to classify the issue as real, on the diff and P0, P1 or P2. A split decision, a rejection, or a repeated report earns no additional credit. This is a model judgment, with no independent human adjudication.
+
+| Reviewer | Best label matches | Additional comments accepted by both models | Judged precision |
+| --- | ---: | ---: | ---: |
+| Stock Codex | 74 | 34 | 108/125 (86.4%) |
+| Standard | 79 | 30 | 109/118 (92.4%) |
+| Verified | 77 | 41 | 118/127 (92.9%) |
+| Deep | 75 | 53 | 128/142 (90.1%) |
+
+To reproduce judged precision from the CSV, sum the reviewer’s `best_matches` and `additional_accepted` columns and divide by its total `comments`. The additional comments do not count toward recall. For Standard, 79 of 118 comments (66.9%) matched the labels under strict precision. Both models accepted 30 of 36 unmatched comments. The remaining three comments repeated a labeled issue.
+
 The CSV allows readers to recompute the totals. It excludes raw model responses and individual judgments, so it cannot independently establish whether each match was correct. This is a small, single-run sample. Model variation or a different mix of repositories could change the ordering.
