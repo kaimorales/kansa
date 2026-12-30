@@ -35,20 +35,39 @@
   <main>
     <article id="methodologies" tabindex="-1">
       <h1 id="methodology" tabindex="-1">Methodologies</h1>
-      <p class="byline">Kai Morales <span>29 December 2026</span> <a href="https://github.com/kaimorales/kansa/tree/72a8f6399c487056e4ce22c78700cb9cb185ecc4">Revision 72a8f63</a></p>
+      <p class="intro">Astra found a bug in vLLM, quoted the right line and explained how to fix it. Kansa threw the comment away.</p>
+      <p>We found the missing comment while going through 25 saved reviews. Astra had pointed to line 7263 of <code>gpu_model_runner.py</code>. Kansa had stopped reading at line 2930.</p>
+      <p>Kansa makes two decisions that shape a review. It chooses which code to put in front of the model, then checks the findings before they reach GitHub. The first step can help uncover a bug in a file you never touched. The second can hide a bug the model already found.</p>
 
-      <p class="abstract"><strong>Abstract.</strong> A review can miss a defect because the model never identified it or because the system discarded the finding. We examined both stages in Kansa, an automated reviewer that combines repository history and source references with a language model.</p>
-      <p>Across 25 pull requests in 11 repositories, Kansa matched 79 of 167 labeled issues and stock Codex matched 74. For 27 issues, only one of the reviewers received credit. Two cases illustrate how an unchanged file can determine the outcome of a review, including one where Kansa rejected an accurate quotation.</p>
       <nav class="links" aria-label="On this page">
-        <a href="#evidence">Evidence</a><a href="#grading">Selection</a><a href="#cases">Case studies</a><a href="#results">Results</a><a href="#limits">Limitations</a>
+        <a href="#evidence">Review context</a><a href="#dotnet">.NET</a><a href="#grading">Filtering</a><a href="#vllm">vLLM</a><a href="#results">Results</a>
       </nav>
 
-      <h2 id="evidence" tabindex="-1">1. Evidence available to the reviewer</h2>
-      <p>A patch can change the behavior of a caller without changing its source code. Kansa starts with a checkout of the proposed revision and gives the reviewer two ways to locate that code.</p>
-      <p><strong>Change history.</strong> Kansa selects up to 20 paths and reads the last 32 non-merge commits that touched them on the base branch. It prioritizes commit subjects that suggest a fix or regression, then examines up to eight commits. It records files that changed together and checks whether the patch removes lines an earlier change introduced. <a class="ref" href="https://github.com/kaimorales/kansa/blob/72a8f6399c487056e4ce22c78700cb9cb185ecc4/src/context.rs#L212-L346">[1]</a></p>
-      <p><strong>Source references.</strong> A Tree-sitter index connects names in the patch to definitions and possible callers in the proposed revision. Kansa can follow a second call into another file. A name match can select the wrong implementation, so the reviewer still has to establish which definition the caller uses. <a class="ref" href="https://github.com/kaimorales/kansa/blob/72a8f6399c487056e4ce22c78700cb9cb185ecc4/src/index.rs">[2]</a></p>
-      <p>Kansa selects up to three questions based on the operations in the patch. When a change removes a branch, for example, Kansa can ask which inputs that branch handled. The model must connect that input to a failure in the proposed revision before reporting it. <a class="ref" href="https://github.com/kaimorales/kansa/blob/72a8f6399c487056e4ce22c78700cb9cb185ecc4/src/investigations.rs#L11-L68">[3]</a></p>
+      <h2 id="evidence" tabindex="-1">What the diff leaves out</h2>
+      <p>When you leave <code>kansa watch</code> running, it checks GitHub for new pull requests and follow-up pushes. For each review, Kansa checks out the proposed commit in a temporary Git worktree. The reviewer gets the patch, the PR description and a short list of places to look next.</p>
+      <p>One place to start is <a href="https://github.com/kaimorales/kansa/blob/7a9ec1e6dd0347c57a106678542442d32bc1cf46/src/context.rs#L320-L459">Git history</a>. If a PR deletes a guard, the commit that added it may explain which input used to break. Kansa looks through up to 32 commits on the base branch and inspects up to eight in detail, giving earlier fixes priority. It also looks for files that changed together.</p>
+      <p>The other place to look is the <a href="https://github.com/kaimorales/kansa/blob/7a9ec1e6dd0347c57a106678542442d32bc1cf46/src/index.rs">code that calls the changed function</a>. For languages it indexes, Kansa uses Tree-sitter to find direct callers and their callers. Several functions can share a name, so the reviewer still needs to check which one actually runs.</p>
+      <p>From the operations in the patch, Kansa <a href="https://github.com/kaimorales/kansa/blob/7a9ec1e6dd0347c57a106678542442d32bc1cf46/src/investigations.rs#L11-L68">picks up to three questions</a> for the model to investigate. When a branch disappears, for instance, which inputs used to reach it? The reviewer can inspect the checkout to trace one of those inputs through the new code.</p>
 
+      <div id="cases" tabindex="-1">
+        <h2 id="dotnet" tabindex="-1">A one-byte difference in .NET</h2>
+        <p>In <a href="https://github.com/dotnet/runtime/pull/135793">dotnet/runtime #135793</a>, the JIT started replacing certain <code>LEA</code> instructions with a shorter <code>MOV</code>. In the example below, both instructions restore the stack pointer to the same value. The stack unwinder also depends on how many bytes that takes.</p>
+        <p>When a thread pauses partway through a function's exit sequence, the unwinder uses the instruction offset to work out which registers the function has already restored.</p>
+        <p>Take an x86 method that uses <code>localloc</code> and saves only EBP among the callee-saved registers. The <a href="https://github.com/dotnet/runtime/blob/8b5f803dc669b3d124780ae57d5bb0a118d14d9f/src/coreclr/jit/codegenxarch.cpp#L10617-L10688">epilog generator</a> asks for a zero-offset <code>LEA</code>. The <a href="https://github.com/dotnet/runtime/blob/8b5f803dc669b3d124780ae57d5bb0a118d14d9f/src/coreclr/jit/emitxarch.cpp#L9468-L9484">emitter</a> protects that instruction from the rewrite only on AMD64. On x86 it emits the shorter move.</p>
+        <figure class="encoding">
+          <div class="bytes" role="img" aria-label="The unwinder expects POP at byte 3 after a three-byte LEA. The rewritten MOV takes two bytes, so POP starts at byte 2 and RET starts at byte 3.">
+            <div class="ticks"><span>Offset</span><span>+0</span><span>+1</span><span>+2</span><span>+3</span><span>+4</span></div>
+            <div><span>Expected</span><code class="lea">LEA<small>8d 65 00</small></code><code>POP<small>5d</small></code><code>RET<small>c3</small></code></div>
+            <div><span>Emitted</span><code class="mov">MOV<small>89 ec</small></code><code>POP<small>5d</small></code><code class="shift">RET<small>c3</small></code></div>
+          </div>
+          <figcaption>The shorter move brings the return instruction forward by one byte. Each column represents a byte, starting at the stack restore.</figcaption>
+        </figure>
+        <p>Pause at offset +3. The processor has already executed <code>POP</code> and reached <code>RET</code>. The <a href="https://github.com/dotnet/runtime/blob/8b5f803dc669b3d124780ae57d5bb0a118d14d9f/src/coreclr/vm/gc_unwind_x86.inl#L2495-L2504">unwinder</a> still allows <a href="https://github.com/dotnet/runtime/blob/8b5f803dc669b3d124780ae57d5bb0a118d14d9f/src/coreclr/vm/gc_unwind_x86.inl#L2082-L2102">three bytes for the stack restore</a>, so it can treat the pop as pending and read the return address from the wrong stack position.</p>
+        <p>We checked the instruction lengths with Clang. We didn't reproduce a runtime failure. Kansa caught the unwinding issue and missed a gap in APX test coverage. Stock Codex did the reverse. Both scored two out of three on this PR.</p>
+      </div>
+
+      <h2 id="grading" tabindex="-1">How Kansa decides what to post</h2>
+      <p>The default Codex preset starts with GPT-6.2 Astra at high effort. If Astra returns an empty list, Kansa asks GPT-6.2 Sol to review the PR. That happened once in our sample, on <a href="https://github.com/dotnet/runtime/pull/132807">dotnet/runtime #132807</a>.</p>
       <figure class="pipeline">
         <div class="flow">
           <div class="inputs">
@@ -65,138 +84,90 @@
           </div>
           <svg viewBox="0 0 600 32" preserveAspectRatio="none" aria-hidden="true"><path d="M150 0v10q0 6 6 6h288q6 0 6-6V0M300 16v16"/></svg>
           <div class="node">122 candidate findings</div>
-          <div class="filter">1 rejected citation · 3 over the comment limit</div>
-          <div class="node focus">118 visible findings</div>
+          <div class="filter">3 over the comment limit</div>
+          <div class="node focus">119 visible findings</div>
         </div>
-        <figcaption><b>Figure 1.</b> Review paths in the 25-PR run using Kansa's default review mode. The upper branches count pull requests. The lower stages count individual findings. Sol ran once, on <a href="https://github.com/dotnet/runtime/pull/132807">dotnet/runtime #132807</a>.</figcaption>
+        <figcaption>Replaying the saved reviews after the citation fix left 113 inline comments and six summary findings. The original run had five summary findings.</figcaption>
       </figure>
-
-      <h2 id="grading" tabindex="-1">2. Selection and publication</h2>
-      <p>With the default Codex preset, GPT-6.2 Astra reviews the patch at high effort. Kansa calls GPT-6.2 Sol only when Astra returns zero findings. The decision precedes all filtering. If Astra proposes a single finding and Kansa later rejects its citation, the PR receives no second review. In Verified and Deep, Sol reviews every PR and its response replaces the first pass. <a class="ref" href="https://github.com/kaimorales/kansa/blob/72a8f6399c487056e4ce22c78700cb9cb185ecc4/src/review.rs">[4]</a></p>
-      <p>Kansa sorts candidates by severity, then by the model's confidence within each severity. The default cutoff is 0.75. Verified and Deep use 0.50 after the second pass. Among the default reviews, the lowest reported confidence was 0.88. The cutoff therefore removed zero candidates. Of the 122 candidates, 91 received scores of 0.99 or 1.00.</p>
-      <figure class="distribution">
-        <div class="histogram" role="img" aria-label="Confidence scores and counts. 88 percent, 1. 93 percent, 1. 95 percent, 3. 96 percent, 9. 97 percent, 2. 98 percent, 15. 99 percent, 61. 100 percent, 30.">
-          <div style="--n:1"><b>1</b><span>88</span></div>
-          <div style="--n:1"><b>1</b><span>93</span></div>
-          <div style="--n:3"><b>3</b><span>95</span></div>
-          <div style="--n:9"><b>9</b><span>96</span></div>
-          <div style="--n:2"><b>2</b><span>97</span></div>
-          <div style="--n:15"><b>15</b><span>98</span></div>
-          <div style="--n:61"><b>61</b><span>99</span></div>
-          <div style="--n:30"><b>30</b><span>100</span></div>
-        </div>
-        <div class="axis">Reported confidence (%)</div>
-        <div class="threshold-control" hidden>
-          <label for="threshold">Cutoff</label>
-          <input id="threshold" type="range" min="0" max="100" value="75" step="1">
-          <output for="threshold">75%</output>
-          <span role="status" id="remaining">122 of 122 pass</span>
-        </div>
-        <figcaption><b>Figure 2.</b> Candidate counts at each observed confidence score. Moving the cutoff applies only the confidence rule to the saved responses. The resulting count cannot tell us how many of those findings are correct.</figcaption>
-      </figure>
-
-      <h3 id="citations" tabindex="-1">Source verification</h3>
-      <p>When a reviewer supplies a quotation, Kansa compares it with the cited line in the committed file after trimming whitespace. If the lines differ, Kansa can move the citation only when the quote spans at least eight bytes and occurs exactly once in a complete file. A valid citation establishes the location of the code. The model's account of its behavior can still be wrong. <a class="ref" href="https://github.com/kaimorales/kansa/blob/72a8f6399c487056e4ce22c78700cb9cb185ecc4/src/decision.rs#L105-L205">[5]</a></p>
-      <p>Kansa removes duplicates before enforcing the comment limit. The experiment allowed 12 findings per PR, compared with the default of 10. The final reviews contained 113 inline findings and five in the summary. We ran the reviews in dry-run mode, so GitHub received no comments.</p>
+      <p>Kansa decides whether to call Sol <em>before</em> it checks citations. If Astra returns one finding and Kansa rejects the quote, the PR gets no comment and no second pass. In <a href="https://github.com/kaimorales/kansa/blob/7a9ec1e6dd0347c57a106678542442d32bc1cf46/src/review.rs">Verified and Deep</a>, Sol reviews every PR and its response replaces the first pass.</p>
+      <p>Kansa puts the most severe findings first and uses the model's confidence to break ties. The default cutoff is 75%. The lowest score among the 122 candidates was 88%, so all of them passed this check.</p>
+      <p id="citations" tabindex="-1">If the reviewer quotes a line, Kansa <a href="https://github.com/kaimorales/kansa/blob/7a9ec1e6dd0347c57a106678542442d32bc1cf46/src/decision.rs#L103-L192">checks it against the committed file</a>. If the line number is wrong, Kansa can move the quote when it spans at least eight bytes and appears exactly once in a complete file. A comment on a line outside the diff goes in the review summary.</p>
+      <p>Kansa removes duplicates before applying the comment limit. We allowed 12 findings per PR in the experiment. The default is 10.</p>
       <details id="delivery" tabindex="-1">
-        <summary id="watch-cycle">Delivery protocol for unattended reviews</summary>
+        <summary id="watch-cycle">What happens if someone pushes during a review?</summary>
         <p>On the first complete scan, <code>kansa watch</code> records eligible PR heads in SQLite. Subsequent polls compare each open PR with its recorded commit. Before delivery, Kansa checks that the PR is still open and that both revisions still match.</p>
         <figure class="sequence" data-case="fresh">
-        <div class="options" role="group" aria-label="GitHub activity" hidden>
-          <button type="button" aria-pressed="true" data-choice="fresh">New push</button>
-          <button type="button" aria-pressed="false" data-choice="same">Same commit</button>
-          <button type="button" aria-pressed="false" data-choice="moved">Push during review</button>
-        </div>
-        <div class="lanes">
-          <div class="participants">
-            <span><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M5 7.5v9M19 16.5V9a4 4 0 0 0-4-4h-4m3-3-3 3 3 3"/></svg>GitHub</span>
-            <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>kansa watch</span>
-            <span><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m6 9 3 3-3 3m6 0h5"/></svg>AI CLI</span>
+          <div class="options" role="group" aria-label="GitHub activity" hidden>
+            <button type="button" aria-pressed="true" data-choice="fresh">New push</button>
+            <button type="button" aria-pressed="false" data-choice="same">Same commit</button>
+            <button type="button" aria-pressed="false" data-choice="moved">Push during review</button>
           </div>
-          <div class="messages">
-            <div class="message left" aria-label="Kansa asks GitHub for open PRs">List open PRs</div>
-            <div class="message reply" aria-label="GitHub returns the current PR head">PR #42 · head A</div>
-            <div class="local-step">Check review history in SQLite</div>
-            <div class="only-same local-step outcome">Already reviewed A</div>
-            <div class="review-path">
-              <div class="local-step">Check out A in a Git worktree</div>
-              <div class="message model-side">Patch + evidence</div>
-              <div class="message model-side left reply">Findings</div>
-              <div class="local-step">Verify citations and filter repeats</div>
-              <div class="message left">Recheck the PR</div>
-              <div class="only-fresh">
-                <div class="message reply">Still on A</div>
-                <div class="message left post">Post review on A</div>
-              </div>
-              <div class="only-moved">
-                <div class="message reply">Now on B</div>
-                <div class="local-step outcome">Discard the review of A</div>
+          <div class="lanes">
+            <div class="participants">
+              <span><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M5 7.5v9M19 16.5V9a4 4 0 0 0-4-4h-4m3-3-3 3 3 3"/></svg>GitHub</span>
+              <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>kansa watch</span>
+              <span><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m6 9 3 3-3 3m6 0h5"/></svg>AI CLI</span>
+            </div>
+            <div class="messages">
+              <div class="message left" aria-label="Kansa asks GitHub for open PRs">List open PRs</div>
+              <div class="message reply" aria-label="GitHub returns the current PR head">PR #42 · head A</div>
+              <div class="local-step">Check review history in SQLite</div>
+              <div class="only-same local-step outcome">Already reviewed A</div>
+              <div class="review-path">
+                <div class="local-step">Check out A in a Git worktree</div>
+                <div class="message model-side">Patch + evidence</div>
+                <div class="message model-side left reply">Findings</div>
+                <div class="local-step">Verify citations and filter repeats</div>
+                <div class="message left">Recheck the PR</div>
+                <div class="only-fresh">
+                  <div class="message reply">Still on A</div>
+                  <div class="message left post">Post review on A</div>
+                </div>
+                <div class="only-moved">
+                  <div class="message reply">Now on B</div>
+                  <div class="local-step outcome">Discard the review of A</div>
+                </div>
               </div>
             </div>
           </div>
-        </div>
-        <figcaption aria-live="polite">
-          <span class="only-fresh">Kansa found a new issue and confirmed that the PR still points to the commit it reviewed. It sends one non-blocking review under your GitHub account.</span>
-          <span class="only-same">SQLite already has a completed review for this PR and commit. Kansa skips the checkout and makes no model calls.</span>
-          <span class="only-moved">The head changed before Kansa could post. It leaves the old review unpublished and checks the new commit on a later poll. A change to the base commit also stops delivery.</span>
-        </figcaption>
-      </figure>
+          <figcaption aria-live="polite">
+            <span class="only-fresh">Kansa found a new issue and confirmed that the PR still points to the commit it reviewed. It sends one non-blocking review under your GitHub account.</span>
+            <span class="only-same">SQLite already has a completed review for this PR and commit. Kansa skips the checkout and makes no model calls.</span>
+            <span class="only-moved">The head changed before Kansa could post. It leaves the old review unpublished and checks the new commit on a later poll. A change to the base commit also stops delivery.</span>
+          </figcaption>
+        </figure>
         <p>Kansa records a pending delivery before posting. If the response is lost, the next poll looks for the matching receipt on GitHub. An unresolved delivery remains pending to prevent an automatic duplicate. <a href="https://github.com/kaimorales/kansa/blob/main/docs/operations.md">Operational details</a></p>
       </details>
 
-      <h2 id="cases" tabindex="-1">3. Two disagreements at source level</h2>
-      <p>We selected these cases after grading. The first isolates a dependency between two components that interpret the same instructions. The second separates a model's diagnosis from Kansa's decision to publish it. We examined the original revisions and saved review outputs in both cases.</p>
-
-      <h3 id="dotnet" tabindex="-1">3.1 An instruction width assumption in .NET</h3>
-      <p>In <a href="https://github.com/dotnet/runtime/pull/135793">dotnet/runtime #135793</a>, the JIT replaces a base-only <code>LEA</code> with a register move when the displacement is zero. The two instructions leave the same value in the destination register. Their encodings have different lengths.</p>
-      <p>Consider an x86 method that uses <code>localloc</code> and saves only EBP among the callee-saved registers. The <a href="https://github.com/dotnet/runtime/blob/8b5f803dc669b3d124780ae57d5bb0a118d14d9f/src/coreclr/jit/codegenxarch.cpp#L10617-L10688">epilog generator</a> requests a zero-offset <code>LEA</code> to restore the stack pointer. The <a href="https://github.com/dotnet/runtime/blob/8b5f803dc669b3d124780ae57d5bb0a118d14d9f/src/coreclr/jit/emitxarch.cpp#L9468-L9484">emitter</a> exempts that instruction from the rewrite only on AMD64.</p>
-      <figure class="encoding">
-        <div class="bytes" role="img" aria-label="The unwinder expects POP at byte 3 after a three-byte LEA. The rewritten MOV takes two bytes, so POP starts at byte 2 and RET starts at byte 3.">
-          <div class="ticks"><span>Offset</span><span>+0</span><span>+1</span><span>+2</span><span>+3</span><span>+4</span></div>
-          <div><span>Expected</span><code class="lea">LEA<small>8d 65 00</small></code><code>POP<small>5d</small></code><code>RET<small>c3</small></code></div>
-          <div><span>Emitted</span><code class="mov">MOV<small>89 ec</small></code><code>POP<small>5d</small></code><code class="shift">RET<small>c3</small></code></div>
-        </div>
-        <figcaption><b>Figure 3.</b> We assembled both x86 sequences with Clang. The offsets start at the stack restore. At offset +3 the unwinder expects the frame pointer pop. The processor has already executed it.</figcaption>
-      </figure>
-      <p>The <a href="https://github.com/dotnet/runtime/blob/8b5f803dc669b3d124780ae57d5bb0a118d14d9f/src/coreclr/vm/gc_unwind_x86.inl#L2495-L2504">unchanged unwinder</a> still <a href="https://github.com/dotnet/runtime/blob/8b5f803dc669b3d124780ae57d5bb0a118d14d9f/src/coreclr/vm/gc_unwind_x86.inl#L2082-L2102">advances three bytes</a>. If execution stops at the return instruction, the unwinder can infer the wrong stack position. This is a static analysis of the reviewed revision. We did not reproduce a runtime failure.</p>
-      <p>Both reviewers matched two of the three labels. Both identified a relocatable compilation problem. Only Kansa identified the unwinding issue, and only stock Codex identified a loss of APX test coverage. Equal totals concealed the disagreement.</p>
-
-      <h3 id="vllm" tabindex="-1">3.2 A rejected citation in vLLM</h3>
-      <p>In <a href="https://github.com/vllm-project/vllm/pull/47035">vLLM #47035</a>, the reviewer traced an initialization error in a mixed-layout key/value cache. A layer that shares storage with another layer <a href="https://github.com/vllm-project/vllm/blob/aa68d458ad9bbf30da6719a9eb8b0f40fe1c7800/vllm/v1/worker/gpu_model_runner.py#L7127-L7129">skips allocation</a>. A new path through the layout update <a href="https://github.com/vllm-project/vllm/blob/aa68d458ad9bbf30da6719a9eb8b0f40fe1c7800/vllm/v1/worker/gpu_model_runner.py#L7262-L7265">looks up the layer</a> before the runner <a href="https://github.com/vllm-project/vllm/blob/aa68d458ad9bbf30da6719a9eb8b0f40fe1c7800/vllm/v1/worker/gpu_model_runner.py#L7305-L7313">binds it to its owner</a>. The lookup can raise <code>KeyError</code>.</p>
-      <p>The reviewer assigned a confidence of 0.99 and quoted <code>kv_cache = kv_caches[layer_name]</code> at line 7263. Kansa recorded a source mismatch. We read the entire Git blob and found the exact quote at that line.</p>
+      <h2 id="vllm" tabindex="-1">Why Kansa dropped the vLLM finding</h2>
+      <p>In <a href="https://github.com/vllm-project/vllm/pull/47035">vLLM #47035</a>, a layer can share another layer's key/value cache. The runner <a href="https://github.com/vllm-project/vllm/blob/aa68d458ad9bbf30da6719a9eb8b0f40fe1c7800/vllm/v1/worker/gpu_model_runner.py#L7127-L7129">skips allocation</a> for that layer and <a href="https://github.com/vllm-project/vllm/blob/aa68d458ad9bbf30da6719a9eb8b0f40fe1c7800/vllm/v1/worker/gpu_model_runner.py#L7305-L7313">binds it to its owner's cache</a> later. The patch introduced a path that tries to look up the shared layer between those two steps.</p>
+      <p>Astra traced a possible <code>KeyError</code> to <a href="https://github.com/vllm-project/vllm/blob/aa68d458ad9bbf30da6719a9eb8b0f40fe1c7800/vllm/v1/worker/gpu_model_runner.py#L7262-L7265">line 7263</a> and quoted <code>kv_cache = kv_caches[layer_name]</code>. Kansa flagged the quote as a mismatch.</p>
       <figure class="window">
         <div class="file-label"><code>gpu_model_runner.py</code><span>338,995 bytes</span></div>
         <div class="extent" role="img" aria-label="The first 38.7 percent of the file fit within the read budget. The cited line starts 95.2 percent into the file."><span>128 KiB</span><i></i></div>
         <div class="boundaries"><span>Read through<br>line 2930</span><span>Cited<br>line 7263</span></div>
-        <figcaption><b>Figure 4.</b> Source coverage by byte offset. The verifier read the first 131,072 bytes. The cited line starts at offset 322,651 and lies outside the patch.</figcaption>
+        <figcaption>The original verifier stopped at line 2930. The marker shows where the quoted line starts, 322,651 bytes into the file.</figcaption>
       </figure>
-      <p>Kansa can verify a line beyond its read limit if the diff contains the line. We replayed the saved finding offline against the original file revisions. The verifier rejected line 7263 again. Changing only the citation to the <a href="https://github.com/vllm-project/vllm/blob/aa68d458ad9bbf30da6719a9eb8b0f40fe1c7800/vllm/v1/worker/gpu_model_runner.py#L7203-L7206">call at line 7206</a>, which appears in the diff, produced an inline finding.</p>
-      <p>The replay reproduced the publication decision. We did not run the GPU workload. The original score still counts the issue as a miss for Kansa and a match for stock Codex.</p>
+      <p>The old verifier kept the first 128 KiB of each file. It could still check a later line if that line appeared in the diff. The <a href="https://github.com/vllm-project/vllm/blob/aa68d458ad9bbf30da6719a9eb8b0f40fe1c7800/vllm/v1/worker/gpu_model_runner.py#L7203-L7206">call at line 7206</a> was in the diff. The lookup inside that call wasn't.</p>
+      <p>We replayed the same finding twice. The original verifier rejected the lookup. When we changed only the citation to the call site, it accepted the comment inline. Both quotations were accurate.</p>
+      <p>The <a href="https://github.com/kaimorales/kansa/blob/7a9ec1e6dd0347c57a106678542442d32bc1cf46/src/context.rs#L70-L175">fix</a> keeps the initial read small. For a later citation, Kansa streams through the committed file to the requested line and checks the quote there. It still needs the whole file to move a misplaced quotation. With the original citation intact, the finding now reaches the summary.</p>
 
-      <h2 id="results" tabindex="-1">4. Paired results</h2>
-      <p>We compared one completed review per system on each of 25 PRs. Both started with GPT-6.2 Astra at high effort. We excluded Home Assistant and cases used during development, then sampled across 11 repositories. Each observation in Table 1 represents one labeled issue. A reviewer receives credit once per issue even if several comments match it.</p>
+      <h2 id="results" tabindex="-1">What changed in the scores</h2>
+      <p>We replayed the saved model responses for all 25 PRs. In the default mode, only one decision changed. The recovered finding matches <a href="https://github.com/kaimorales/kansa/blob/8f889564fd5ef6237eda69466e82b66a9674d0fb/docs/benchmark.md#replaying-the-citation-fix">reference issue vb-1332</a>, a P2. We made that comparison after seeing the label. The original grader never saw the comment.</p>
       <table class="overlap">
-        <caption>Table 1. Overlap between Kansa and stock Codex</caption>
-        <thead><tr><th scope="col">Matched by</th><th scope="col">All issues</th><th scope="col">P0/P1 only</th></tr></thead>
+        <caption>Same 25 pull requests, same model responses</caption>
+        <thead><tr><th scope="col">Kansa</th><th scope="col">Original run</th><th scope="col">Replay estimate</th></tr></thead>
         <tbody>
-          <tr><th scope="row">Both reviewers</th><td>63</td><td>23</td></tr>
-          <tr><th scope="row">Kansa only</th><td>16</td><td>2</td></tr>
-          <tr><th scope="row">Stock Codex only</th><td>11</td><td>1</td></tr>
-          <tr><th scope="row">Neither reviewer</th><td>77</td><td>5</td></tr>
+          <tr><th scope="row">All issues found</th><td>79/167</td><td>80/167</td></tr>
+          <tr><th scope="row">P0/P1 found</th><td>25/31</td><td>25/31</td></tr>
+          <tr><th scope="row">Precision</th><td>92.37%</td><td>92.44%</td></tr>
+          <tr><th scope="row">F1</th><td>86.11%</td><td>86.14%</td></tr>
         </tbody>
-        <tfoot><tr><th scope="row">Total</th><td>167</td><td>31</td></tr></tfoot>
       </table>
-      <p>At the PR level, Kansa matched more labeled issues on six PRs, fewer on three and the same number on 16. Among P0/P1 issues the margin was one, with 25 matches for Kansa and 24 for stock Codex. Median review time was 118.2 seconds for Kansa and 93.4 seconds for stock Codex.</p>
-      <p>Of Kansa's 118 visible comments, 79 earned credit against a label. Two model judges, Sol and Gemini 4 Neon, agreed that 30 additional comments identified valid issues. Those judgments raise precision from 66.95% to 92.37% without changing recall. Across all severities, Kansa missed 88 of 167 labels.</p>
-
-      <h2 id="limits" tabindex="-1">5. Limitations</h2>
-      <p>The experiment changed the review instructions, available evidence and filtering rules together. It cannot establish which change accounts for an individual match. In the default mode, a second pass ran on only one PR. That leaves little evidence about its average effect.</p>
-      <p>The sample contains multiple issues from the same PR and multiple PRs from the same repository. We observed each configuration once per PR. The results give no estimate of run-to-run variation. Sol also participated in review and grading, and no independent human adjudicated the matches.</p>
-      <p>The comparison covers this local sample. It cannot establish a ranking against systems evaluated on the full <a href="https://validationbench.com/#leaderboard">Validation Bench</a> dataset.</p>
-
-      <h2 id="materials" tabindex="-1">Data and implementation</h2>
-      <p>The <a href="https://github.com/kaimorales/kansa/blob/2f21a1dcb579e87a097cbb95b2e4a71ad49e3237/docs/review-audit.md">audit notes</a> include the field definitions and Python checks for Table 1 and the vLLM citation. The <a href="https://github.com/kaimorales/kansa/blob/2f21a1dcb579e87a097cbb95b2e4a71ad49e3237/docs/review-audit.csv">per-PR audit</a> joins to the <a href="https://github.com/kaimorales/kansa/blob/2f21a1dcb579e87a097cbb95b2e4a71ad49e3237/docs/benchmark.csv">original counts</a> by task ID. The tables omit raw model responses and individual match decisions.</p>
-      <p class="links"><a href="https://github.com/kaimorales/kansa/blob/2f21a1dcb579e87a097cbb95b2e4a71ad49e3237/docs/benchmark.md">Experiment settings</a><a href="https://github.com/greptileai/validation-bench/tree/96e5d54709397244b9b21899fdb4e7fa8e823dd3">Benchmark repository</a><a href="https://github.com/kaimorales/kansa/blob/main/docs/operations.md">Setup guide</a><a href="#home">Home</a></p>
+      <p>That extra comment counts toward precision. It leaves P0/P1 recall unchanged, which is why F1 barely moved.</p>
+      <p id="limits" tabindex="-1">The original run shows how often the reviewers caught different things. Both matched 63 issues. Kansa alone matched 16 and stock Codex alone matched 11. Both missed 77. We ran each configuration once per PR and changed several things together, so we can't say how much of the difference came from the extra context.</p>
+      <p>We tested 11 repositories and excluded Home Assistant and PRs we'd used during development. The <a href="https://github.com/kaimorales/kansa/blob/8f889564fd5ef6237eda69466e82b66a9674d0fb/docs/benchmark.md">local report</a> includes the settings, original scores and replay calculation. The <a href="https://github.com/kaimorales/kansa/blob/8f889564fd5ef6237eda69466e82b66a9674d0fb/docs/review-audit.md">audit notes</a> show how to check the source offsets and the <a href="https://github.com/kaimorales/kansa/blob/8f889564fd5ef6237eda69466e82b66a9674d0fb/docs/review-audit.csv">per-PR overlap</a>.</p>
+      <p class="links" id="materials"><a href="https://validationbench.com/#leaderboard">Validation Bench</a><a href="https://github.com/greptileai/validation-bench">Benchmark repository</a><a href="https://github.com/kaimorales/kansa/blob/main/docs/operations.md">Setup guide</a><a href="#home">Home</a></p>
     </article>
     <div id="home" tabindex="-1">
       <h1>Open-source AI code review</h1>
@@ -220,10 +191,10 @@
             <button type="button" aria-pressed="false" data-score="precision">Precision</button>
           </div>
         </div>
-        <noscript>Kansa scored 86.11% F1 in our internal run. Enable JavaScript for the interactive chart.</noscript>
+        <noscript>Kansa scored 86.11% F1 in our internal run. The replay estimate is 86.14%. Enable JavaScript for the interactive chart.</noscript>
         <ul id="chart" aria-describedby="caveat" hidden></ul>
         <p class="metric-info" role="status"></p>
-        <p class="note" id="caveat">* We tested Kansa <a href="https://github.com/kaimorales/kansa/blob/2470f6d78771fa326aa1d138c81096a7339ffdf2/docs/benchmark.md">internally on 25 PRs</a>. The <a href="https://validationbench.com/#leaderboard">Validation Bench</a> scores use 168 PRs and different judges, so they aren't directly comparable. We've asked Greptile for an official run. <a href="https://github.com/greptileai/validation-bench">Benchmark repo</a></p>
+        <p class="note" id="caveat">* Kansa's <a href="https://github.com/kaimorales/kansa/blob/8f889564fd5ef6237eda69466e82b66a9674d0fb/docs/benchmark.md#replaying-the-citation-fix">25-PR replay estimate</a> includes one P2 match assessed after a citation fix. The original run scored 86.11% F1. The <a href="https://validationbench.com/#leaderboard">Validation Bench</a> scores use 168 PRs and different judges, so they aren't directly comparable. We've asked Greptile for an official run. <a href="https://github.com/greptileai/validation-bench">Benchmark repo</a></p>
       </section>
     </div>
   </main>

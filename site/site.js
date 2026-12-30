@@ -17,7 +17,7 @@ function showPage() {
   const details = target?.closest('details');
   if (details) details.open = true;
   target?.focus({preventScroll: true});
-  if (method && target.matches('h2,h3,summary,details')) target.scrollIntoView();
+  if (method && target.matches('h2,summary,details,p,div')) target.scrollIntoView();
   else window.scrollTo(0, 0);
 }
 window.addEventListener('hashchange', showPage);
@@ -32,31 +32,9 @@ activity.onclick = event => {
 };
 activity.hidden = false;
 
-// The bars contain counts before citation checks and the per-PR cap.
-const threshold = document.querySelector('#threshold');
-const bars = document.querySelectorAll('.histogram > div');
-function filterScores() {
-  const minimum = threshold.valueAsNumber;
-  threshold.setAttribute('aria-valuetext', minimum + '%');
-  document.querySelector('output[for="threshold"]').value = minimum + '%';
-  let total = 0;
-  let accepted = 0;
-  for (const bar of bars) {
-    const count = Number(bar.querySelector('b').textContent);
-    const passes = Number(bar.querySelector('span').textContent) >= minimum;
-    bar.classList.toggle('excluded', !passes);
-    total += count;
-    if (passes) accepted += count;
-  }
-  document.querySelector('#remaining').textContent = accepted + ' of ' + total + ' pass';
-}
-threshold.oninput = filterScores;
-filterScores();
-threshold.parentElement.hidden = false;
-
-// Kansa counts from the pinned internal report below the chart.
+// Replay of the original 25 PRs. One additional P2 match, assessed after the fix.
 const recall = 25 / 31;
-const precision = 109 / 118;
+const precision = (109 + 1) / (118 + 1);
 const kansa = {
   name: 'Kansa',
   f1: 100 * 2 * recall * precision / (recall + precision),
