@@ -21,7 +21,9 @@ GPT-6.2 Astra reviewed each change at high effort. When Astra returned no findin
 
 **Recall** counts each labeled issue once, even if several comments describe it. We use the two highest priorities, P0 and P1, for F1. Across all priorities, Kansa found 80 of 167 issues.
 
-**Judged precision** gives credit for comments that match a label or that both judges accept. Of the 119 comments, 80 matched labeled issues, including one P2 match we assessed after seeing the label. GPT-6.2 Sol and Gemini 4 Neon independently accepted another 30 comments after checking the code. Those 30 count toward precision only.
+**Judged precision** is the share of Kansa's 119 comments that earned credit. We removed reviewer names and shuffled the comments. GPT-6.2 Sol matched 79 comments to distinct labeled issues, including one comment it wrote during the fallback review. We credited one more P2 match after seeing its label. Three duplicate comments earned no credit.
+
+For the remaining 36 comments, Sol and Gemini 4 Neon independently checked the code. Both accepted 30, which counted toward precision only. Neon rejected three comments Sol accepted, Sol rejected two Neon accepted, and both rejected one. None of those six earned credit.
 
 ## Check the numbers
 

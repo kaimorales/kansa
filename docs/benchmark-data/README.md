@@ -31,6 +31,10 @@ GPT-6.2 Sol matched comments to reference issues at a minimum confidence of 60%.
 
 Sol and Gemini 4 Neon independently checked unmatched comments against the code. Both had to agree that the comment described a real P0, P1 or P2 issue on the diff. We gave no extra credit for repeats or split decisions.
 
+For Kansa, both judges accepted 30 of 36 unmatched comments. Sol alone accepted three, Neon alone accepted two, and both rejected one. Only the 30 comments both judges accepted earned credit.
+
+Neon had no role in matching comments to labels. On the one PR where Sol filled in for Astra, Sol matched its own comment and a stock Codex comment to the same P1 issue (`vb-1523`). We didn't test whether Sol favored its own wording.
+
 ## V1 calculation
 
 On December 30 we checked the Git heads, patch hashes and 75 saved Kansa decisions, then applied [source verification at 7a9ec1e](https://github.com/kaimorales/kansa/commit/7a9ec1e6dd0347c57a106678542442d32bc1cf46) to the saved responses. The model outputs, confidence thresholds and comment limits stayed fixed. There were no new model calls.

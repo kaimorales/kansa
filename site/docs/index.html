@@ -248,8 +248,12 @@ only_repos = ["acme/web", "acme/api"]</code></pre>
         </tbody>
       </table>
       <p>F1 combines judged precision and P0/P1 recall using their harmonic mean. P0 and P1 are the two highest priorities. The last row includes every labeled issue, regardless of priority.</p>
-      <p>Of 119 comments, 80 matched labeled issues. GPT-6.2 Sol and Gemini 4 Neon independently accepted another 30 after checking the code. Those 30 count toward precision only.</p>
-      <p>These estimates use saved reviews and include one P2 match assessed after we saw its label. The <a href="https://validationbench.com/#leaderboard">public leaderboard</a> uses 168 PRs and different judges, so the scores aren't directly comparable.</p>
+      <p>These estimates come from saved reviews. The <a href="https://validationbench.com/#leaderboard">public leaderboard</a> uses 168 PRs and different judges, so the scores aren't directly comparable.</p>
+
+      <h4 id="judging">Who graded the reviews?</h4>
+      <p>We removed reviewer names and shuffled the comments. GPT-6.2 Sol matched 79 comments to labeled issues, including one comment it wrote during a fallback review. We counted one more P2 match after seeing its label. Three repeat comments earned no credit.</p>
+      <p>Gemini 4 Neon joined Sol only for the 36 comments without a match. They checked the code independently and both accepted 30. Neon rejected three comments Sol accepted, Sol rejected two Neon accepted, and both rejected one.</p>
+      <p>The 30 comments both judges accepted brought precision to 110 of 119. They had no effect on recall. The <a href="https://github.com/kaimorales/kansa/blob/main/docs/benchmark-data/README.md#scoring">grading record</a> explains how we counted matches and handled disagreements.</p>
 
       <h4 id="replay">How 122 findings became 119 comments</h4>
       <p>Astra returned findings on 24 pull requests. Sol reviewed the one empty response and caught a high-priority issue. We then applied the same confidence cutoff and comment limit to each saved review.</p>
