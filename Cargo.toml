@@ -1,6 +1,6 @@
 [package]
 name = "kansa"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Review GitHub pull requests and local branches with your own AI CLI"
 license = "MIT"

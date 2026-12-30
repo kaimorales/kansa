@@ -72,7 +72,12 @@ pub(crate) fn capture_with<T: Send + 'static>(
     let started = Instant::now();
     let remaining = || timeout.saturating_sub(started.elapsed());
     let program = cmd.get_program().to_owned();
-    let timed_out = || anyhow::anyhow!("{program:?} timed out after {timeout:?}");
+    let timed_out = || {
+        anyhow::Error::from(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{program:?} timed out after {timeout:?}"),
+        ))
+    };
     // Supply stdin without a writer that could block forever if the child
     // never reads. Prompt and review payloads may exceed a pipe buffer.
     let stdin = match input {

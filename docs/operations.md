@@ -52,6 +52,12 @@ Kansa runs the argument array directly in a temporary checkout. Use absolute pat
 
 For schema-driven tools, include `source_line` and `suggestion`. Use JSON null for either value when unavailable. Kansa rejects malformed or ambiguous responses, more than 256 findings and stdout above 4 MiB.
 
+## Model timeouts
+
+Kansa allows five minutes per reviewer call by default. A call gets 15 minutes when Kansa requests `xhigh` effort, including when adaptive effort raises it for a large diff. In Deep mode, both the first review and verification get 15 minutes each. A call that finishes early returns immediately.
+
+For a slower model, set `timeout_secs = 900` under `[reviewer]` and restart `kansa watch`. An explicit value applies to all reviewer calls, even in Deep mode. Remove that line to restore automatic limits. Optional escalation has its own `[escalation]` timeout, which defaults to 360 seconds.
+
 If the command times out or exceeds the output limit, Kansa stops the private process group on Unix or the immediate CLI on Windows. Use a supervisor for detached services and Windows descendants.
 
 ## Inspect a review before running it
@@ -250,7 +256,7 @@ kansa check --base main --mode deep --explain --json
 kansa review owner/project#42 --mode verified --dry-run
 ```
 
-The first command previews the evidence and model along with the maximum call count. Look at `plan.stage_timeouts_secs` to see how long each stage may run. With a 300-second timeout, Verified and Deep show `[300, 300]`. Those limits exclude local work and tell you little about typical latency.
+The first command previews the evidence and model along with the maximum call count. Look at `plan.stage_timeouts_secs` to see how long each stage may run. With no override, Deep shows `[900, 900]`. Verified shows `[300, 300]` when both calls use high effort. These limits exclude local work such as fetching the repository.
 
 The second command previews a PR without posting. Automatic polls still apply the usual eligibility and delivery rules, including repeat suppression. Changing the mode alone won't trigger a new review of the same commit.
 
@@ -288,7 +294,7 @@ For two runs of the same model, give `model` and `second_model` the same explici
 
 Start with `kansa check --base main --explain`. With specialists and escalation disabled, this schedules two concurrent calls and one verification call. Each call has its own timeout, so the example can take up to 30 minutes plus local work. The primary model verifies by default when `judge_model` is omitted. To return to one call, remove both optional model fields and disable adaptive investigations, specialists, trace verification and escalation.
 
-The reviewers share a checkout, CLI and timeout. Each gets a separate prompt file and sees only its own response. Make sure both calls can run concurrently. This mode requires a named backend and explicit model names. Kansa rejects blank values, `default` and custom adapters.
+The two first-pass reviewers share a checkout, CLI and timeout. Each gets a separate prompt file and sees only its own response. Make sure both calls can run concurrently. This mode requires a named backend and explicit model names. Kansa rejects blank values, `default` and custom adapters.
 
 Codex and Antigravity receive the same configured effort on every call. Claude uses its own settings. For matching first-pass prompts, leave specialists and adaptive investigations off because only the primary can request those checks.
 

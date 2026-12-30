@@ -97,8 +97,8 @@ pub struct ReviewerConfig {
     pub effort: Option<String>,
     #[serde(default)]
     pub adaptive_effort: bool,
-    #[serde(default = "default_timeout_secs")]
-    pub timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
     #[serde(default = "default_min_confidence")]
     pub min_confidence: f64,
     #[serde(default = "default_max_comments")]
@@ -182,9 +182,6 @@ fn default_true() -> bool {
 fn default_agy_bin() -> String {
     "agy".into()
 }
-fn default_timeout_secs() -> u64 {
-    300
-}
 fn default_min_confidence() -> f64 {
     0.75
 }
@@ -207,7 +204,15 @@ pub fn default_data_dir() -> PathBuf {
         .join("kansa")
 }
 
+pub const EXTENDED_TIMEOUT_SECS: u64 = 900;
+
 impl ReviewerConfig {
+    pub fn call_timeout_secs(&self, effort: Option<&str>) -> u64 {
+        let extended = self.mode == Some(ReviewMode::Deep) || effort == Some("xhigh");
+        self.timeout_secs
+            .unwrap_or(if extended { EXTENDED_TIMEOUT_SECS } else { 300 })
+    }
+
     pub fn peer(&self) -> Option<&str> {
         self.second_model.as_deref()
     }
@@ -279,7 +284,7 @@ impl Config {
             crate::parse_pr_target(&format!("{}#1", repo.trim()))?;
         }
         anyhow::ensure!(
-            cfg.reviewer.timeout_secs > 0
+            cfg.reviewer.timeout_secs != Some(0)
                 && (!cfg.escalation.enabled || cfg.escalation.timeout_secs > 0),
             "Reviewer timeouts must be positive"
         );
@@ -445,6 +450,8 @@ bin = "{backend}"
 {model}
 
 {mode_comment}
+# Per call: 300 seconds by default, 900 for xhigh or Deep. Uncomment to override.
+# timeout_secs = 900
 # Set true to preview automatic reviews without posting to GitHub.
 dry_run = false
 suppress_repeats = true

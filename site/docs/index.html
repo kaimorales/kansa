@@ -122,6 +122,7 @@ kansa doctor</code></pre>
 min_confidence = 0.85
 max_comments = 5</code></pre>
       <p>This example keeps findings at 85% confidence or higher and shows up to five per review. The Codex preset normally uses 75% and a limit of ten. Kansa ranks findings by severity and uses confidence to break ties.</p>
+      <p>Starting in v1.0.1, Kansa allows five minutes per model call and 15 minutes for <code>xhigh</code> effort or Deep mode. For a slower model, set <code>timeout_secs = 900</code> under <code>[reviewer]</code> and restart <code>kansa watch</code>. An explicit timeout overrides both defaults.</p>
       <p>With <code>dry_run = true</code>, the same PR can trigger another model call on the next poll. For a single preview, use <code>review --dry-run</code>. To resume posting, set <code>dry_run = false</code> and restart <code>watch</code>.</p>
 
       <h3 id="permissions">GitHub permissions</h3>

@@ -162,7 +162,23 @@ impl Session<'_> {
             parsed = response.is_ok(),
             "reviewer call finished"
         );
-        let mut out = response?;
+        let mut out = response.map_err(|err| {
+            use crate::config::EXTENDED_TIMEOUT_SECS;
+            let timeout = err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut);
+            if !timeout {
+                return err;
+            }
+            let hint = if stage == "escalation" {
+                "Increase escalation.timeout_secs in your config.".to_owned()
+            } else if spec.timeout_secs < EXTENDED_TIMEOUT_SECS {
+                format!("Try lowering reasoning effort or setting timeout_secs = {EXTENDED_TIMEOUT_SECS} under [reviewer].")
+            } else {
+                "Try lowering reasoning effort or increasing reviewer.timeout_secs.".to_owned()
+            };
+            err.context(hint)
+        })?;
         ensure!(
             out.questions.is_some() == ask,
             "Missing or unexpected adaptive questions"

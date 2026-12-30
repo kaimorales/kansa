@@ -561,15 +561,6 @@ impl ReviewEngine {
             || verify_empty_only
             || specialists > 0
             || trace_mode == crate::trace::Mode::Verify;
-        // The primary, peer and specialists run concurrently. They share one
-        // timeout window, while the judge and escalation run sequentially.
-        let mut stage_timeouts_secs = vec![cfg.timeout_secs];
-        if verify {
-            stage_timeouts_secs.push(cfg.timeout_secs);
-        }
-        if self.cfg.escalation.enabled {
-            stage_timeouts_secs.push(self.cfg.escalation.timeout_secs);
-        }
         let escalation = &self.cfg.escalation;
         let escalation_backend = escalation.enabled.then_some(escalation.backend);
         let boost_for_size = cfg.adaptive_effort
@@ -582,6 +573,23 @@ impl ReviewEngine {
         } else {
             forwarded_effort(cfg.backend, cfg.effort.as_deref())
         };
+        let judge_effort = verify
+            .then(|| {
+                forwarded_effort(
+                    cfg.backend,
+                    cfg.judge_effort.as_deref().or(cfg.effort.as_deref()),
+                )
+            })
+            .flatten();
+        // The primary, peer and specialists run concurrently. They share one
+        // timeout window, while the judge and escalation run sequentially.
+        let mut stage_timeouts_secs = vec![cfg.call_timeout_secs(primary_effort.as_deref())];
+        if verify {
+            stage_timeouts_secs.push(cfg.call_timeout_secs(judge_effort.as_deref()));
+        }
+        if self.cfg.escalation.enabled {
+            stage_timeouts_secs.push(self.cfg.escalation.timeout_secs);
+        }
         ReviewPlan {
             primary: cfg.model.clone(),
             backend: cfg.backend,
@@ -601,14 +609,7 @@ impl ReviewEngine {
             verify_all,
             verify_empty_only,
             judge: verify.then(|| cfg.judge_model.clone().unwrap_or_else(|| cfg.model.clone())),
-            judge_effort: verify
-                .then(|| {
-                    forwarded_effort(
-                        cfg.backend,
-                        cfg.judge_effort.as_deref().or(cfg.effort.as_deref()),
-                    )
-                })
-                .flatten(),
+            judge_effort,
             escalation: escalation.enabled.then(|| escalation.model.clone()),
             escalation_backend,
             escalation_effort: escalation_backend
@@ -653,7 +654,7 @@ impl ReviewEngine {
             bin: cfg.bin.clone(),
             model: plan.primary.clone(),
             effort: plan.effort.clone(),
-            timeout_secs: cfg.timeout_secs,
+            timeout_secs: plan.stage_timeouts_secs[0],
             custom_command: cfg.custom_command.clone(),
         };
 

@@ -466,6 +466,7 @@ def verifier_timeout(f):
         ).fetchone()
     check(failures == 1 and "Verifying review evidence" in error and "timed out" in error,
           "Lost the failed stage, timeout reason or retry count")
+    check("timeout_secs = 900 under [reviewer]" in error, "Missing timeout configuration hint")
     check("primary reviewer failed" not in error and "Primary review failed" not in error,
           "A verifier timeout incorrectly blamed the primary review")
     gate.unlink()

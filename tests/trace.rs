@@ -916,6 +916,51 @@ fn review_mode(mode: &str) -> tempfile::TempDir {
 }
 
 #[test]
+fn planned_timeouts_match_the_limits_sent_to_antigravity() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = fixture(None);
+    let dir = tmp.path();
+    let cfg = dir.join("config.toml");
+    let bin = dir.join("agy");
+    fs::write(
+        &bin,
+        r#"#!/bin/sh
+set -eu
+while [ "$1" != "--print-timeout" ]; do shift; done
+echo "$2" >> "$FIX/limits"
+echo '{"summary":"OK","verdict":"approve","findings":[]}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let base = fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("backend='custom'", &format!("backend='agy'\nbin={bin:?}"));
+    for (mode, effort, judge, extra, limits) in [
+        ("verified", "high", "high", "", [300, 300]),
+        ("verified", "high", "xhigh", "", [300, 900]),
+        ("verified", "xhigh", "high", "", [900, 300]),
+        ("deep", "high", "high", "", [900, 900]),
+        ("deep", "high", "high", "timeout_secs=41", [41, 41]),
+    ] {
+        fs::write(
+            &cfg,
+            format!("{base}\neffort='{effort}'\njudge_effort='{judge}'\n{extra}\n"),
+        )
+        .unwrap();
+        let plan = success(check(dir, &["--mode", mode, "--explain"]));
+        assert_eq!(plan["plan"]["stage_timeouts_secs"], json!(limits));
+        let log = dir.join("limits");
+        fs::write(&log, "").unwrap();
+        success(check(dir, &["--mode", mode]));
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            format!("{}s\n{}s\n", limits[0], limits[1])
+        );
+    }
+}
+
+#[test]
 fn previews_report_only_effort_forwarded_to_each_backend() {
     let tmp = fixture(None);
     let dir = tmp.path();
@@ -989,9 +1034,9 @@ fn review_modes_plan_saved_settings_and_cli_overrides_without_persisting() {
         assert_eq!(plan["parallel_calls"], *parallel);
         assert_eq!(plan["max_calls"], *max);
         let stages = if *mode == "standard" {
-            json!([300])
+            json!([900])
         } else {
-            json!([300, 300])
+            json!([900, 900])
         };
         assert_eq!(plan["stage_timeouts_secs"], stages);
         assert_eq!(plan["judge"], *judge);
@@ -1282,6 +1327,7 @@ fn verified_mode_supports_separate_judge_model_and_effort() {
     let plan = success(check(dir, &["--explain"]))["plan"].clone();
     assert_eq!(plan["judge"], "sol-verifier");
     assert_eq!(plan["judge_effort"], "high");
+    assert_eq!(plan["stage_timeouts_secs"], json!([900, 300]));
 
     let out = success(check(dir, &[]));
     assert_eq!(
