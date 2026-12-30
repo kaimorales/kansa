@@ -1,4 +1,5 @@
 //! Review decisions shared by the daemon, one-shot reviews and the offline demo.
+use crate::context::Source;
 use crate::diff::{normalize_rel_path, DiffMap};
 use crate::github::{InlineComment, PrDetail};
 use crate::runner::{Finding, ReviewOutput};
@@ -103,10 +104,20 @@ impl Decision {
     /// Check evidence against committed blobs, without traversing checkout
     /// symlinks. Repair a misplaced citation only on a unique literal match.
     pub fn validate_sources(&mut self, bin: &str, dir: &std::path::Path, diff: &DiffMap) {
-        self.verify(diff, |path| crate::context::source(bin, dir, path).ok());
+        let mut locations =
+            std::collections::HashMap::<String, std::collections::BTreeSet<u32>>::new();
+        for item in self.items.iter().filter(|item| item.withheld.is_none()) {
+            locations
+                .entry(item.finding.path.clone())
+                .or_default()
+                .insert(item.finding.line);
+        }
+        self.verify(diff, |path| {
+            crate::context::source(bin, dir, path, locations.remove(path)?).ok()
+        });
     }
 
-    fn verify(&mut self, diff: &DiffMap, load: impl Fn(&str) -> Option<(String, bool)>) {
+    fn verify(&mut self, diff: &DiffMap, mut load: impl FnMut(&str) -> Option<Source>) {
         let mut files = std::collections::HashMap::new();
         let mut repairs = std::collections::BTreeMap::new();
         for item in self.items.iter_mut().filter(|i| i.withheld.is_none()) {
@@ -120,15 +131,16 @@ impl Decision {
                 continue;
             }
             let src = files.entry(f.path.clone()).or_insert_with(|| load(&f.path));
-            let Some((src, truncated)) = src else {
+            let Some(src) = src else {
                 item.withheld = Some("Source file unavailable".into());
                 continue;
             };
             let old = f.line;
-            let lines: Vec<_> = src.lines().collect();
+            let lines: Vec<_> = src.prefix.lines().collect();
             let stated = old
                 .checked_sub(1)
-                .and_then(|n| lines.get(n as usize).copied());
+                .and_then(|n| lines.get(n as usize).copied())
+                .or_else(|| src.cited.get(&old).map(String::as_str));
             let quote = f
                 .source_line
                 .as_deref()
@@ -137,7 +149,7 @@ impl Decision {
             // Beyond our bounded blob read we can still verify a complete,
             // exact quote at its given diff location. Never guess a new line
             // or suppress a repeat based on a partial file.
-            if *truncated && stated.is_none() {
+            if src.truncated && stated.is_none() {
                 if let Some(code) = diff
                     .code(&f.path, old)
                     .filter(|code| code.chars().count() < 240 && Some(code.trim()) == quote)
@@ -158,7 +170,7 @@ impl Decision {
                     .map(|(n, _)| n);
                 let index = hits.next();
                 let unique =
-                    index.filter(|_| !*truncated && text.len() >= 8 && hits.next().is_none());
+                    index.filter(|_| !src.truncated && text.len() >= 8 && hits.next().is_none());
                 if quote.is_some() && stated.map(str::trim) != quote {
                     at = unique.map(|n| n as u32 + 1);
                     if at.is_none() {
@@ -174,7 +186,9 @@ impl Decision {
                 }
             }
             item.line_verified = at.is_some();
-            item.code = at.map(|n| lines[n as usize - 1].chars().take(240).collect());
+            item.code = at
+                .and_then(|n| src.line(n))
+                .map(|s| s.chars().take(240).collect());
             if let Some(snippet) = at.and_then(|n| diff.code(&f.path, n)) {
                 if Some(&snippet) != item.code.as_ref() {
                     item.withheld = Some("Diff and source disagree".into());
@@ -575,6 +589,14 @@ mod tests {
         )
     }
 
+    fn fixture_source(text: &str, truncated: bool) -> Option<Source> {
+        Some(Source {
+            prefix: text.into(),
+            truncated,
+            ..Source::default()
+        })
+    }
+
     fn finding(line: u32, quote: &str) -> Finding {
         Finding {
             path: "jobs.rs".into(),
@@ -601,7 +623,9 @@ mod tests {
         other.title = "Unconditional cancellation".into();
         other.severity = "medium".into();
         let mut d = review(vec![other, duplicate, corrected, bad], &diff);
-        d.verify(&diff, |_| Some(("retry(job);\ncancel(job);".into(), false)));
+        d.verify(&diff, |_| {
+            fixture_source("retry(job);\ncancel(job);", false)
+        });
         d.filter(&HashSet::new(), 2);
         assert_eq!(
             d.items[0].withheld.as_deref(),
@@ -625,7 +649,7 @@ mod tests {
             vec![finding(100, "retry(job);"), finding(30000, "retry(job);")],
             &diff,
         );
-        d.verify(&diff, |_| Some(("retry(job);\n".into(), true)));
+        d.verify(&diff, |_| fixture_source("retry(job);\n", true));
         assert!(d.filter(&HashSet::new(), 1).is_empty());
         assert_eq!(d.count(), 1);
         assert!(!d.items[0].line_verified);
@@ -643,7 +667,7 @@ mod tests {
             ],
             &diff,
         );
-        d.verify(&diff, |_| Some(("retry(job);\nretry(job);".into(), false)));
+        d.verify(&diff, |_| fixture_source("retry(job);\nretry(job);", false));
         assert!(d.filter(&HashSet::new(), 2).is_empty());
         assert_eq!(d.count(), 2);
         assert!(d.items[0].withheld.is_some());
@@ -654,7 +678,7 @@ mod tests {
     fn rejects_mismatched_inline_source() {
         let diff = DiffMap::parse("+++ b/jobs.rs\n@@ -0,0 +1 @@\n+retry(job);");
         let mut d = review(vec![finding(1, "cancel(job);")], &diff);
-        d.verify(&diff, |_| Some(("cancel(job);".into(), false)));
+        d.verify(&diff, |_| fixture_source("cancel(job);", false));
         assert_eq!(d.count(), 0);
         assert_eq!(
             d.items[0].withheld.as_deref(),
@@ -678,7 +702,56 @@ mod tests {
             &diff,
         );
         d.summary = "Retry at jobs.rs:2 then cancel at jobs.rs:1.".into();
-        d.verify(&diff, |_| Some(("retry(job);\ncancel(job);".into(), false)));
+        d.verify(&diff, |_| {
+            fixture_source("retry(job);\ncancel(job);", false)
+        });
         assert_eq!(d.summary, "Retry at jobs.rs:1 then cancel at jobs.rs:2.");
+    }
+    #[test]
+    fn checks_late_quotes_in_the_commit_even_outside_the_patch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .current_dir(tmp.path())
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.org",
+                    "-c",
+                    "commit.gpgsign=false"
+                ])
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["init", "-q"]);
+        let file = tmp.path().join("jobs.rs");
+        let mut contents = "work();\n".repeat(30000);
+        contents.push_str("retry(job);\ncancel(job);\n");
+        std::fs::write(&file, contents).unwrap();
+        git(&["add", "jobs.rs"]);
+        git(&["commit", "-qm", "fixture"]);
+        std::fs::write(file, "edited();\n").unwrap();
+        let diff = DiffMap::parse("+++ b/jobs.rs\n@@ -0,0 +30002,1 @@\n+cancel(job);");
+        let mut d = review(
+            vec![
+                finding(30001, "retry(job);"),
+                finding(30002, "cancel(job);"),
+                finding(30002, "retry(job);"),
+                finding(30003, "retry(job);"),
+            ],
+            &diff,
+        );
+        d.validate_sources("git", tmp.path(), &diff);
+        assert!(d.filter(&HashSet::new(), 10).is_empty());
+        assert_eq!(d.count(), 2);
+        assert!(d.items[0].line_verified && !d.items[0].inline);
+        assert_eq!(d.items[0].code.as_deref(), Some("retry(job);"));
+        assert!(d.items[1].line_verified && d.items[1].inline);
+        for item in &d.items[2..] {
+            assert_eq!(item.withheld.as_deref(), Some("Source quote did not match"));
+        }
     }
 }

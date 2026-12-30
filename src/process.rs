@@ -1,7 +1,7 @@
 //! Bounded command execution for noninteractive CLI calls.
 use anyhow::{bail, ensure, Context, Result};
 use std::io::{self, Read, Seek, Write};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -30,8 +30,8 @@ pub fn prefix(cmd: &mut Command, timeout: Duration, max_bytes: u64) -> Result<(O
     capture(cmd, None, timeout, max_bytes)
 }
 
-enum Stream {
-    Stdout(Vec<u8>),
+enum Stream<T> {
+    Stdout(T, bool),
     Stderr(Vec<u8>),
 }
 
@@ -41,6 +41,34 @@ fn capture(
     timeout: Duration,
     max_bytes: u64,
 ) -> Result<(Output, bool)> {
+    let (status, stdout, stderr, truncated) = capture_with(cmd, input, timeout, move |out| {
+        let mut bytes = Vec::new();
+        out.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        let truncated = bytes.len() as u64 > max_bytes;
+        if truncated {
+            bytes.pop();
+        }
+        Ok((bytes, truncated))
+    })?;
+    Ok((
+        Output {
+            status,
+            stdout,
+            stderr,
+        },
+        truncated,
+    ))
+}
+
+/// Apply the same deadline and process-group cleanup to streaming readers.
+/// A reader returning true deliberately stopped before EOF.
+pub(crate) fn capture_with<T: Send + 'static>(
+    cmd: &mut Command,
+    input: Option<&[u8]>,
+    timeout: Duration,
+    read: impl FnOnce(ChildStdout) -> io::Result<(T, bool)> + Send + 'static,
+) -> Result<(ExitStatus, T, Vec<u8>, bool)> {
     let started = Instant::now();
     let remaining = || timeout.saturating_sub(started.elapsed());
     let program = cmd.get_program().to_owned();
@@ -76,14 +104,10 @@ fn capture(
     let result = (|| -> Result<_> {
         let out = child.stdout.take().context("missing stdout pipe")?;
         let err = child.stderr.take().context("missing stderr pipe")?;
-        let (tx, rx) = mpsc::channel::<io::Result<Stream>>();
+        let (tx, rx) = mpsc::channel::<io::Result<Stream<T>>>();
         let stdout_tx = tx.clone();
         std::thread::Builder::new().spawn(move || {
-            let mut bytes = Vec::new();
-            let read = out
-                .take(max_bytes.saturating_add(1))
-                .read_to_end(&mut bytes);
-            let _ = stdout_tx.send(read.map(|_| Stream::Stdout(bytes)));
+            let _ = stdout_tx.send(read(out).map(|(value, short)| Stream::Stdout(value, short)));
         })?;
         std::thread::Builder::new().spawn(move || {
             let mut bytes = Vec::new();
@@ -94,26 +118,15 @@ fn capture(
             let _ = tx.send(read.map(|_| Stream::Stderr(bytes)));
         })?;
 
-        let mut stdout = Vec::new();
+        let mut stdout = None;
         let mut stderr = Vec::new();
         for _ in 0..2 {
             match rx.recv_timeout(remaining()) {
                 Ok(stream) => match stream? {
-                    Stream::Stdout(bytes) => {
-                        stdout = bytes;
-                        if stdout.len() as u64 > max_bytes {
-                            stdout.pop();
-                            let status = terminate(&mut child)?;
-                            return Ok((
-                                Output {
-                                    status,
-                                    stdout,
-                                    stderr,
-                                },
-                                true,
-                            ));
-                        }
+                    Stream::Stdout(value, true) => {
+                        return Ok((terminate(&mut child)?, value, stderr, true));
                     }
+                    Stream::Stdout(value, false) => stdout = Some(value),
                     Stream::Stderr(bytes) => stderr = bytes,
                 },
                 Err(mpsc::RecvTimeoutError::Timeout) => return Err(timed_out()),
@@ -123,14 +136,7 @@ fn capture(
         // Closing stdout/stderr does not imply the process has exited.
         loop {
             if let Some(status) = child.try_wait()? {
-                return Ok((
-                    Output {
-                        status,
-                        stdout,
-                        stderr,
-                    },
-                    false,
-                ));
+                return Ok((status, stdout.context("missing stdout")?, stderr, false));
             }
             if remaining().is_zero() {
                 return Err(timed_out());

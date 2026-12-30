@@ -208,11 +208,8 @@ impl Session<'_> {
         {
             return true;
         }
-        crate::context::source(self.git, self.path, file).is_ok_and(|(s, _)| {
-            s.lines()
-                .nth(line as usize - 1)
-                .is_some_and(|s| !s.trim().is_empty())
-        })
+        crate::context::source(self.git, self.path, file, [line].into())
+            .is_ok_and(|s| s.line(line).is_some_and(|s| !s.trim().is_empty()))
     }
 }
 

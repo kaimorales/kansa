@@ -7,6 +7,7 @@ mod references;
 use anyhow::{ensure, Context, Result};
 use references::symbols;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -66,8 +67,115 @@ pub fn ownership_hint(bin: &str, dir: &Path, patch: &crate::diff::DiffMap) -> Op
     ownership::inspect(&Repo { bin, dir }, patch)
 }
 
-pub fn source(bin: &str, dir: &Path, path: &str) -> Result<(String, bool)> {
-    Repo { bin, dir }.read_prefix(&["cat-file", "blob", &format!("HEAD:{path}")])
+/// A contiguous prefix for relocation and a sparse set of exact locations.
+/// A sparse read never establishes that a quote is unique in the file.
+#[derive(Default)]
+pub struct Source {
+    pub prefix: String,
+    pub truncated: bool,
+    pub cited: BTreeMap<u32, String>,
+}
+
+impl Source {
+    pub fn line(&self, number: u32) -> Option<&str> {
+        self.cited
+            .get(&number)
+            .map(String::as_str)
+            .or_else(|| self.prefix.lines().nth(number.checked_sub(1)? as usize))
+    }
+}
+
+fn read_source(mut input: impl Read, requested: BTreeSet<u32>) -> io::Result<(Source, bool)> {
+    const LIMIT: usize = 128 * 1024;
+    let mut bytes = Vec::new();
+    input
+        .by_ref()
+        .take(LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() <= LIMIT {
+        return Ok((
+            Source {
+                prefix: String::from_utf8_lossy(&bytes).into_owned(),
+                ..Source::default()
+            },
+            false,
+        ));
+    }
+
+    // Start the stream at the last complete line boundary. The prefix may
+    // end in the middle of a multibyte character or a CRLF pair.
+    let end = bytes[..LIMIT]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    let mut source = Source {
+        prefix: String::from_utf8_lossy(&bytes[..end]).into_owned(),
+        truncated: true,
+        cited: BTreeMap::new(),
+    };
+    let mut current = source.prefix.lines().count() as u32;
+    let mut tail = BufReader::new(bytes[end..].chain(input));
+    for number in requested {
+        if number <= current {
+            continue;
+        }
+        while current < number - 1 {
+            if tail.skip_until(b'\n')? == 0 {
+                return Ok((source, false));
+            }
+            current += 1;
+        }
+        // Bound each retained line too. Never verify a partial quotation.
+        let mut line = Vec::new();
+        let len = tail
+            .by_ref()
+            .take(LIMIT as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        if len == 0 {
+            return Ok((source, false));
+        }
+        let terminated = line.ends_with(b"\n");
+        if len > LIMIT {
+            if !terminated {
+                tail.skip_until(b'\n')?;
+            }
+        } else {
+            if let Ok(text) = std::str::from_utf8(&line) {
+                if let Some(value) = text.lines().next() {
+                    source.cited.insert(number, value.to_owned());
+                }
+            }
+            // An unterminated line is only complete if Git exited successfully.
+            if !terminated {
+                return Ok((source, false));
+            }
+        }
+        current = number;
+    }
+    Ok((source, true))
+}
+
+pub fn source(bin: &str, dir: &Path, path: &str, lines: BTreeSet<u32>) -> Result<Source> {
+    let (status, source, _, stopped) = crate::process::capture_with(
+        Command::new(bin)
+            .current_dir(dir)
+            .args([
+                "--literal-pathspecs",
+                "cat-file",
+                "blob",
+                &format!("HEAD:{path}"),
+            ])
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0"),
+        None,
+        Duration::from_secs(20),
+        move |input| read_source(input, lines),
+    )?;
+    ensure!(
+        stopped || status.success(),
+        "git cat-file failed for {path}"
+    );
+    Ok(source)
 }
 
 fn clipped(line: &str, n: usize) -> String {
@@ -439,4 +547,31 @@ fn line_history_requires_the_exact_old_line_and_a_non_boundary_commit() {
     ] {
         assert!(check(&bad).is_none());
     }
+}
+
+#[test]
+fn reads_late_citations_without_retaining_intervening_source() {
+    let mut data = "a\n".repeat(65535);
+    data.push_str("aé\r\nline after split\r\n");
+    data.push_str(&"uncited\n".repeat(60000));
+    data.push_str("final line");
+    let (source, stopped) =
+        read_source(data.as_bytes(), [1, 65536, 65537, 125538, 125539].into()).unwrap();
+    assert!(source.truncated && !stopped);
+    assert_eq!(source.line(1), Some("a"));
+    assert_eq!(source.line(65536), Some("aé"));
+    assert_eq!(source.line(65537), Some("line after split"));
+    assert_eq!(source.line(125538), Some("final line"));
+    assert_eq!(source.line(125539), None);
+    assert_eq!(source.cited.len(), 3);
+}
+
+#[test]
+fn skips_oversize_lines_without_losing_the_next_location() {
+    let data = format!("{}\nnext line\nignore me\n", "x".repeat(300000));
+    let (source, stopped) = read_source(data.as_bytes(), [1, 2].into()).unwrap();
+    assert!(stopped && source.truncated);
+    assert_eq!(source.line(1), None);
+    assert_eq!(source.line(2), Some("next line"));
+    assert_eq!(source.line(3), None);
 }
