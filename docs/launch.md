@@ -27,15 +27,15 @@
 
 ## Updating the landing page
 
-Keep the internal run separate from the [Validation Bench leaderboard](https://validationbench.com/#leaderboard). When publishing new internal results, commit the report and per-PR counts first. Update the revision, report links, sample and counts in [Methodology](../site/index.html) and the inputs to `localScores` in [site.js](../site/site.js), including the P0/P1 total. The graphs calculate percentages and F1 from those counts.
+Keep the note below the chart explaining how the internal sample and judges differ from [Validation Bench](https://validationbench.com/#leaderboard). When publishing new internal results, commit the report and per-PR counts first. Update the revision, report links, sample and counts in [Methodology](../site/index.html) and the internal counts in [site.js](../site/site.js), including the P0/P1 total. Check both F1 scores in the table against the unrounded counts.
 
-To refresh the published scores, update the Greptile and base model rows in the same script. Group each model’s efforts from highest to lowest so the collapsed view shows the highest tested effort. Check the sample size, benchmark version and snapshot date on the page. Once Greptile publishes a Kansa result, replace the pending note with a direct link.
+To refresh the published scores, update the Greptile and base model rows in the same script. Use the highest tested effort for Astra 6.3, Fable 5.2 and Gemini 4 Neon and record each setting in Methodology. Check the sample size, benchmark version and snapshot date on the page. Once Greptile publishes a Kansa result, replace the pending note with a direct link.
 
 ## Suggested announcement
 
 I built Kansa, an open-source code reviewer that uses your existing AI CLI. It follows changes into callers and Git history to catch bugs outside the diff.
 
-In my local test on 25 PRs, Kansa Standard found 79 of 167 labeled issues. Stock Codex found 74. Kansa also took longer. I published the settings and per-PR counts so you can judge the difference.
+In my local test on 25 PRs, Kansa found 79 of 167 labeled issues. Stock Codex found 74. Kansa also took longer. I published the settings and per-PR counts so you can judge the difference.
 
 Try `kansa demo` without an account, then run it on a change you know well. I’d love to see what it misses.
 
