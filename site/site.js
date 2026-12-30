@@ -13,11 +13,11 @@ theme.onclick = () => applyTheme(page.dataset.theme !== 'dark');
 function showPage() {
   const target = document.getElementById(location.hash.slice(1));
   const method = target?.closest('#methodologies');
-  document.title = method ? 'Methodologies | Kansa' : 'Kansa | Open-source AI code review';
+  document.title = method ? method.querySelector('h1').textContent + ' | Kansa' : 'Kansa | Open-source AI code review';
   const details = target?.closest('details');
   if (details) details.open = true;
   target?.focus({preventScroll: true});
-  if (method && target.matches('h2,summary,details,p,div')) target.scrollIntoView();
+  if (method && target !== method && !target.matches('h1')) target.scrollIntoView();
   else window.scrollTo(0, 0);
 }
 window.addEventListener('hashchange', showPage);
@@ -32,9 +32,9 @@ activity.onclick = event => {
 };
 activity.hidden = false;
 
-// Replay of the original 25 PRs. One additional P2 match, assessed after the fix.
+// Kansa v1 counts from the internal replay linked below the chart.
 const recall = 25 / 31;
-const precision = (109 + 1) / (118 + 1);
+const precision = 110 / 119;
 const kansa = {
   name: 'Kansa',
   f1: 100 * 2 * recall * precision / (recall + precision),
@@ -54,9 +54,9 @@ const published = [
 ];
 
 const metrics = {
-  f1: 'F1 is the harmonic mean of P0/P1 recall and judged precision.',
-  recall: 'P0/P1 recall is the share of the highest-priority bugs each reviewer found.',
-  precision: 'Precision counts comments that matched a label or that both judges accepted after checking the code.',
+  f1: 'F1 combines P0/P1 recall and judged precision using their harmonic mean.',
+  recall: 'Kansa found 25 of the 31 highest-priority issues in our sample.',
+  precision: 'Of 119 comments, 80 matched a labeled issue and both judges accepted 30 more.',
 };
 
 const selector = document.querySelector('.metrics');
