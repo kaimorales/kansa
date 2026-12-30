@@ -131,14 +131,14 @@ thead { color: var(--dim); }
 .links { margin-top: 24px; flex-wrap: wrap; gap: 8px 20px; }
 @media (max-width: 600px) {
   .page { font-size: 15px; padding: 12px 20px 0; }
-  .brand img { width: 81px; height: auto; }
+  .brand img { width: 64px; height: auto; }
   main { padding: 46px 0 48px; }
   h1 { font-size: 26px; letter-spacing: -.026em; }
   .actions { gap: 18px; }
   .primary { font-size: 15px; padding-inline: 16px; }
   section { margin-top: 52px; }
   .section-title { display: block; padding-bottom: 10px; }
-  .metrics { justify-content: space-between; margin: 10px -6px 0; gap: 0; }
+  .metrics { margin: 10px -6px 0; gap: 8px; }
   .metrics button { font-size: 12px; padding-inline: 6px; }
   h2 { font-size: 20px; }
   article td small { display: block; font-size: 11px; }
@@ -149,7 +149,6 @@ thead { color: var(--dim); }
 }
 @media (max-width: 355px) {
   .page { padding-inline: 16px; }
-  .metrics button { font-size: 11px; padding-inline: 4px; }
   .actions { gap: 12px; }
   #chart li { grid-template-columns: 99px minmax(0, 1fr) 51px; font-size: 12px; }
   .actions a { font-size: 13px; gap: 5px; }
