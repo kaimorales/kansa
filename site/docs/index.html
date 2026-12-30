@@ -59,7 +59,7 @@
           <a href="#clickhouse">ClickHouse walkthrough</a>
         </div>
         <div>
-          <a class="group" href="#benchmarks">Benchmarks</a>
+          <a class="group" href="#benchmarks">Validation Bench</a>
           <a href="#results">Results and methodology</a>
           <a href="#reproduce">Reproduce the scores</a>
         </div>
@@ -234,7 +234,7 @@ only_repos = ["acme/web", "acme/api"]</code></pre>
       <p>Astra rated the ClickHouse finding high severity with 96% confidence. It pointed to <a href="https://github.com/ClickHouse/ClickHouse/blob/1b218cd4ac4d17f0052a5da375990a896f31fbf6/src/Processors/QueryPlan/ReadFromMergeTree.cpp#L5184-L5199">line 5195</a>, where the patch builds part of the cache key. One fix it proposed was to skip caching whenever a data part lacks the sort column.</p>
       <p>The next time you review a cache, try starting at the reader. What could change the value it sees while leaving the cache key alone?</p>
 
-      <h2 class="chapter" id="benchmarks">Benchmarks</h2>
+      <h2 class="chapter" id="benchmarks">Validation Bench</h2>
       <p>Kansa found 25 of 31 high-priority issues in our internal evaluation. We sampled 25 pull requests across 11 repositories from <a href="https://github.com/greptileai/validation-bench/tree/96e5d54709397244b9b21899fdb4e7fa8e823dd3">Validation Bench</a>.</p>
 
       <h3 id="results">Results and methodology</h3>
