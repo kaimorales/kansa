@@ -29,11 +29,7 @@ use std::time::Duration;
 use tracing::{error, info};
 
 #[derive(Parser)]
-#[command(
-    name = "kansa",
-    version,
-    about = "Self-hosted, local-checkout AI PR reviewer powered by your own CLI subscriptions"
-)]
+#[command(name = "kansa", version, about)]
 struct Cli {
     /// Path to config.toml (defaults to platform config dir)
     #[arg(short, long, global = true)]

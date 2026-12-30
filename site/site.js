@@ -34,7 +34,7 @@ const published = [
 ];
 
 const metrics = {
-  f1: 'F1 combines P0/P1 recall and judged precision using their harmonic mean.',
+  f1: 'F1 is the harmonic mean of P0/P1 recall and judged precision.',
   recall: 'Kansa found 25 of the 31 highest-priority issues in our sample.',
   precision: 'Of 119 comments, 80 matched a labeled issue and both judges accepted 30 more.',
 };

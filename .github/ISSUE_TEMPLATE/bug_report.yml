@@ -30,4 +30,4 @@ body:
     attributes:
       label: Environment
       description: OS, `kansa --version`, `git --version`, `gh --version`, and AI CLI backend/version if relevant.
-      placeholder: macOS 15, kansa 0.2.0, git 2.47, gh 2.63, codex x.y.z
+      placeholder: macOS 15, kansa 1.0.0, git 2.47, gh 2.63, codex x.y.z

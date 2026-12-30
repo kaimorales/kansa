@@ -1,5 +1,7 @@
 # Running Kansa
 
+[First run](#first-run) · [Commands](#commands) · [Local reviews](#inspect-a-review-before-running-it) · [CI](#continuous-integration) · [Agent setup](#review-staged-and-uncommitted-changes) · [Automatic reviews](#polling-safely) · [Recovery](#recover-a-pending-review)
+
 ## First run
 
 Run `kansa init --repo owner/project --backend codex` and open the config it writes. To use a different file, pass `--config`. Kansa leaves an existing file alone unless you pass `--force`.
@@ -13,6 +15,24 @@ Run `kansa init --repo owner/project --backend codex` and open the config it wri
 The `codex` preset runs `gpt-6.2-astra` at high effort in `standard` mode. If Astra finds nothing, Kansa asks `gpt-6.2-sol` to check the change at high effort. The `claude` preset uses your Claude Code default, while `agy` includes an example model.
 
 Run `kansa doctor` before polling, then preview a trusted PR with `review --dry-run`. A version check can succeed even when your account lacks access to the configured model.
+
+## Commands
+
+| Command | Use |
+| --- | --- |
+| `kansa demo [--json]` | Inspect an offline example and its filtering decisions |
+| `kansa init` | Generate a commented configuration and print its location |
+| `kansa doctor` | Check configured tools, owner settings, GitHub login and posting mode |
+| `kansa context FILE…` | Inspect history and reference matches from the repo root |
+| `kansa check --base REF` | Review committed local changes without publishing |
+| `kansa review owner/repo#42 --dry-run` | Preview an open GitHub PR |
+| `kansa feedback` | Save or inspect local feedback for later reviews |
+| `kansa seed` | Mark current eligible heads as seen |
+| `kansa once` / `kansa watch` | Check once or watch for new pull requests and pushes |
+| `kansa status [--pending]` | Inspect counts, recent decisions and unresolved deliveries |
+| `kansa resolve owner/repo#42 --sha FULL_SHA` | Check GitHub for a pending review without sending another |
+
+All commands accept `--config PATH`. Run `kansa COMMAND --help` for the options on a specific command.
 
 ## Configure a backend
 
@@ -46,6 +66,36 @@ kansa check --base main --repo owner/repo --explain --json
 The plan lists the selected questions and parallel calls, along with any verifier or escalation model. The maximum call count covers one attempt, so retries can increase the total. Keep exported plans private because they can contain source, commit subjects and your feedback.
 
 The reviewer gets the full patch in `.kansa/pr.diff`. The prompt also includes a short index of added lines for exact citations. Kansa samples across files and hunks in patch order, up to 50 lines and 3,200 bytes. Paths over 160 bytes and trimmed lines outside the range of 8 to 180 bytes are omitted from the index. Reviewers can still cite other lines in the patch.
+
+## Continuous integration
+
+For CI, fetch the base and full history first, then run `kansa check --base origin/main --json --fail-on high`. Check that you received a JSON report before interpreting exit code 2, since invalid command syntax can also return 2.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | No eligible finding met the threshold. |
+| 1 | The command failed at runtime. |
+| 2 with a report | At least one eligible finding met the threshold. |
+
+## Review staged and uncommitted changes
+
+Use the [Kansa Review skill](../skills/kansa-review/SKILL.md) to check exactly what you staged with `--base HEAD --staged`, or all tracked edits with `--base HEAD --worktree`. The helper runs in a private checkout and leaves your index alone.
+
+You'll need Python 3.9+ and Git 2.31+. Once you've set up the CLI, install the skill in Codex from the Kansa source checkout.
+
+```sh
+skills_dir="${CODEX_HOME:-$HOME/.codex}/skills"
+mkdir -p "$skills_dir"
+ln -s "$PWD/skills/kansa-review" "$skills_dir/kansa-review"
+```
+
+In a new session, open the project you want to review and try this prompt.
+
+> Use $kansa-review against main, including my working changes. Verify each finding against its callers and report the regressions. Leave my files alone.
+
+If you want the agent to fix a bug, authorize edits and ask for a regression test. The helper allows three attempts per session. It rejects repeated trees and discards results if the snapshot changes during review.
+
+Include new untracked files individually with `--include`. Your configured model provider may receive repository content.
 
 ## Replaying a pull request locally
 
@@ -248,8 +298,9 @@ Specialists add parallel calls. Trace verification and specialists share this ve
 
 ## Polling safely
 
-Run `kansa watch` to keep checking your repositories until you stop the process. Existing scripts can still use `kansa daemon` as an alias.
+Run `kansa watch` to keep checking your repositories until you stop the process. It posts non-blocking reviews under your active GitHub CLI account by default. Existing scripts can still use `kansa daemon` as an alias.
 
+- To follow an owner, initialize with `kansa init --owner your-org --backend claude`. Limit automatic reviews with `github.only_repos` and `github.exclude_repos`. Manual `review` accepts explicit targets outside that scope.
 - Use one data directory per GitHub account. `kansa status` shows its location. Run one poller per directory. A lock prevents overlapping reviews sharing this store. Different machines do not share the lock.
 - Use a process supervisor to keep `kansa watch` alive, or run `kansa once` from cron or Task Scheduler. Ensure the job has the same PATH, credentials, working directory and config as your tested command.
 - The first completed scan seeds existing PRs even if none are open. To review existing eligible heads immediately on a new store, set `seed_existing_on_first_run = false` before starting. Running `seed` again intentionally skips newly seen heads.
@@ -311,7 +362,7 @@ The recovery command never submits a review. `review --force` cannot bypass a pe
 1. Run `verdict status --pending` with the old configuration and record both paths it prints. Stop all old workers and back up the whole data directory, including SQLite sidecars.
 2. Copy the configuration to the Kansa config location listed under [First run](#first-run), or pass its path to `kansa --config PATH`. Set `data_dir` under `[storage]` to the **absolute path of the existing data directory**. An empty setting uses a fresh Kansa directory even with an old config file.
 3. Kansa reuses `verdict.db` in that directory and recognizes old GitHub delivery receipts. New stores use `kansa.db`. If both files exist, the command stops. Keep backups and select one store before resuming. Compare `kansa status --pending` with the earlier output and [resolve pending reviews](#recover-a-pending-review).
-4. Update scripts, service commands and log filters. Custom reviewers should read `.kansa/pr.diff` and `.kansa/candidates.json`. The JSON field `verdict` is unchanged. Rename `.verdict.md` to `.kansa.md` on the base branch. The old filename still works if the new one is absent. Reinstall the [agent skill](../README.md#give-your-coding-agent-a-second-review) if you use it.
+4. Update scripts, service commands and log filters. Custom reviewers should read `.kansa/pr.diff` and `.kansa/candidates.json`. The JSON field `verdict` is unchanged. Rename `.verdict.md` to `.kansa.md` on the base branch. The old filename still works if the new one is absent. Reinstall the [agent skill](#review-staged-and-uncommitted-changes) if you use it.
 5. Preview a trusted PR with `kansa review owner/project#42 --dry-run`. Run only one poller for each account and data directory.
 
 ## Upgrade and rollout

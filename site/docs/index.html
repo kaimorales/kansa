@@ -70,8 +70,8 @@
       <p class="intro">Try Kansa on a sample pull request, then review a branch on your machine. Both work without a GitHub login.</p>
 
       <h2 id="installation">Installation</h2>
-      <p>Download the <a href="https://github.com/kaimorales/kansa/releases/latest">latest release</a> for your platform and put <code>kansa</code> on your <code>PATH</code>. To build it yourself, install <a href="https://rustup.rs/">stable Rust</a> and run this from the root of the <a href="https://github.com/kaimorales/kansa">Kansa repository</a>.</p>
-      <pre><code>cargo install <span>--path</span> . <span>--locked</span></code></pre>
+      <p>Install <a href="https://rustup.rs/">stable Rust</a> and Git, then run this command to build Kansa from the <a href="https://github.com/kaimorales/kansa">public repository</a>.</p>
+      <pre><code>cargo install <span>--git</span> https://github.com/kaimorales/kansa <span>--locked</span></code></pre>
       <p>Run the offline demo. It uses a saved review, so you can try it without an AI account or an API key.</p>
       <pre><code>kansa demo</code></pre>
       <p>The demo flags a retry that could charge a customer twice. A suggestion to increase the timeout falls below the confidence cutoff. Look for this line at the end of the review.</p>
@@ -233,7 +233,7 @@ only_repos = ["acme/web", "acme/api"]</code></pre>
       <p>The next time you review a cache, try starting at the reader. What could change the value it sees while leaving the cache key alone?</p>
 
       <h2 class="chapter" id="benchmarks">Benchmarks</h2>
-      <p>Our v1 estimate comes from replaying 25 saved reviews across 11 repositories. We drew the sample from <a href="https://github.com/greptileai/validation-bench/tree/96e5d54709397244b9b21899fdb4e7fa8e823dd3">Validation Bench</a>, excluding Home Assistant and pull requests we'd already used in development.</p>
+      <p>Kansa found 25 of 31 high-priority issues in our internal evaluation. We sampled 25 pull requests across 11 repositories from <a href="https://github.com/greptileai/validation-bench/tree/96e5d54709397244b9b21899fdb4e7fa8e823dd3">Validation Bench</a>.</p>
 
       <h3 id="results">Results and methodology</h3>
       <table class="scores">
@@ -245,10 +245,9 @@ only_repos = ["acme/web", "acme/api"]</code></pre>
           <tr><th scope="row">All-issue recall</th><td>80 / 167</td><td>47.90%</td></tr>
         </tbody>
       </table>
-      <p>F1 is the harmonic mean of judged precision and recall on the two highest priorities, P0 and P1. Across all priorities, Kansa found 80 of 167 labeled issues.</p>
-      <p>The original grader matched 79 comments to known issues. In the replay we credited one more match after seeing its P2 label.</p>
-      <p>GPT-6.2 Sol and Gemini 4 Neon checked the remaining comments independently. Both accepted another 30. Those comments count toward precision only, bringing the total to 110 out of 119.</p>
-      <p>The <a href="https://validationbench.com/#leaderboard">public leaderboard</a> uses 168 PRs and different judges. Our sample can't tell us where Kansa would rank on that leaderboard.</p>
+      <p>F1 combines judged precision and P0/P1 recall using their harmonic mean. P0 and P1 are the two highest priorities. The last row includes every labeled issue, regardless of priority.</p>
+      <p>Of 119 comments, 80 matched labeled issues. GPT-6.2 Sol and Gemini 4 Neon independently accepted another 30 after checking the code. Those 30 count toward precision only.</p>
+      <p>These estimates use saved reviews and include one P2 match assessed after we saw its label. The <a href="https://validationbench.com/#leaderboard">public leaderboard</a> uses 168 PRs and different judges, so the scores aren't directly comparable.</p>
 
       <h4 id="replay">How 122 findings became 119 comments</h4>
       <p>Astra returned findings on 24 pull requests. Sol reviewed the one empty response and caught a high-priority issue. We then applied the same confidence cutoff and comment limit to each saved review.</p>
@@ -271,39 +270,15 @@ only_repos = ["acme/web", "acme/api"]</code></pre>
           <div class="filter">3 over the comment limit</div>
           <div class="node focus">119 visible findings</div>
         </div>
-        <figcaption>We replayed the saved reviews locally. Of 119 findings, 113 qualified for inline comments and six would appear in the summaries.</figcaption>
+        <figcaption>Of the 119 comments, 113 qualified for inline review. The other six pointed to code outside the diff and would appear in the review summaries.</figcaption>
       </figure>
-      <p>Astra estimates its own confidence. On <a href="https://github.com/kaimorales/kansa/blob/8fa03d4aae4e9e394049c26b400a781588c7d232/docs/review-audit.csv#L21">Paperclip #11237</a>, Astra gave nine findings 100% and the other six 99%. Even the lowest score across all 25 reviews was 88%. Raising the default cutoff from 75% to 85% would have changed nothing.</p>
-      <p>We raised the comment limit from the <a href="https://github.com/kaimorales/kansa/blob/7a9ec1e6dd0347c57a106678542442d32bc1cf46/src/config.rs#L188-L193">default of 10</a> to 12 for the benchmark. Kansa kept all nine high-severity findings on Paperclip and used confidence to pick three of the six medium-severity ones. That one review accounts for the entire drop from 122 to 119.</p>
+      <p>One pull request accounted for all three omitted findings. On <a href="https://github.com/paperclipai/paperclip/pull/11237">Paperclip #11237</a>, Astra returned 15 findings. We allowed 12 per PR for this evaluation. Kansa kept the nine high-severity findings, then used confidence to pick three of the six medium-severity ones.</p>
+      <p>The default limit is ten. To change it, set <code>max_comments</code> in your <a href="#settings">review settings</a>.</p>
 
       <h3 id="reproduce">Reproduce the scores</h3>
-      <p>You can check the arithmetic with Python 3 and a checkout of Kansa. The <a href="https://github.com/kaimorales/kansa/blob/8fa03d4aae4e9e394049c26b400a781588c7d232/docs/benchmark.csv">per-PR counts</a> cover the original run. The <a href="https://github.com/kaimorales/kansa/blob/8fa03d4aae4e9e394049c26b400a781588c7d232/docs/citation-replay.csv">replay changes</a> record which findings changed status.</p>
-      <p>From the repository root, run this in Python. It reads both files locally and uses the unrounded ratios to calculate F1.</p>
-      <pre class="python"><code>import csv
-
-def rows(name):
-    with open("docs/" + name) as file:
-        return list(csv.DictReader(file))
-
-reviews = rows("benchmark.csv")
-changes = [r for r in rows("citation-replay.csv")
-           if r["mode"] == "standard"]
-matches = sum(bool(r["reference_issue"]) for r in changes)
-
-def total(key):
-    return sum(int(r[key]) for r in reviews)
-
-found = total("standard_issues_hit") + matches
-recall = total("standard_p0_p1_hit") / total("p0_p1")
-accepted = (total("standard_best_matches") + matches
-            + total("standard_additional_accepted"))
-precision = accepted / (total("standard_comments") + len(changes))
-f1 = 2 * recall * precision / (recall + precision)
-
-print(f"F1 {f1:.2%}, P0/P1 recall {recall:.2%}")
-print(f"Precision {precision:.2%}")
-print(f"All-issue recall {found / total('issues'):.2%}")</code></pre>
-      <p>This reproduces the totals from the published counts. The counts alone can't verify individual grading decisions. The <a href="https://github.com/kaimorales/kansa/blob/8fa03d4aae4e9e394049c26b400a781588c7d232/docs/benchmark.md">full report</a> covers sample selection, reviewer settings and the original grading process.</p>
+      <p>From a checkout of <a href="https://github.com/kaimorales/kansa">Kansa</a>, run the following command with Python 3. It reads the published counts locally and makes no model calls.</p>
+      <pre><code>python3 scripts/benchmark.py</code></pre>
+      <p>The <a href="https://github.com/kaimorales/kansa/blob/main/docs/benchmark.md">benchmark report</a> explains how we selected and scored the pull requests. The <a href="https://github.com/kaimorales/kansa/tree/main/docs/benchmark-data">grading record</a> includes the per-PR counts, model settings and comparison with stock Codex.</p>
       <p class="links"><a href="#getting-started">Back to the top</a><a href="../#scores">Compare scores</a></p>
     </article>
   </main>

@@ -1,12 +1,12 @@
 [package]
 name = "kansa"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2021"
-description = "Self-hosted, local-checkout AI PR reviewer powered by your own CLI subscriptions (agy, codex, claude)"
+description = "Review GitHub pull requests and local branches with your own AI CLI"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/kaimorales/kansa"
-keywords = ["github", "code-review", "ai", "cli", "daemon"]
+keywords = ["github", "code-review", "ai", "cli", "pull-requests"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]

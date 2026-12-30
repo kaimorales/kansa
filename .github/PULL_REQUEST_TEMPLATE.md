@@ -1,15 +1,13 @@
-## Summary
+## What changed and why
 
-<!-- What changed, and what prompted it? -->
+<!-- Describe the behavior before and after. Link an issue if there is one. -->
 
-## Testing
+## How I tested it
 
-<!-- Which checks did you run, and what happened?
-- `cargo fmt --all -- --check`
-- `cargo clippy --locked --all-targets -- -D warnings`
-- `cargo test --locked`
--->
+<!-- Include the commands or examples you tried, the results and any gaps. -->
 
-## Notes
+## AI assistance
 
-<!-- Does anyone need to change a command or setting? Include any remaining risks or follow-ups. -->
+<!-- Name the tools and models you used, describe their role and say what you
+     verified yourself. If the tool hid the model name, mention that.
+     If you did not use AI, write "None" or remove this section. -->
