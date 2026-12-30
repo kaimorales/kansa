@@ -22,7 +22,12 @@
 - [ ] Tag the tested commit `v0.2.0` only when ready to publish. Pushing a version tag triggers a public GitHub Release.
 - [ ] Download the Linux x86-64, Windows x86-64 and macOS arm64 assets, `LICENSES.txt` and `SHA256SUMS.txt`. Verify checksums and smoke-test the downloads on their target systems.
 - [ ] If publishing on crates.io, recheck the package name, inspect `cargo package --list` and run `cargo publish --dry-run --locked`. Add a registry install command only after publication.
+- [ ] Confirm that `https://github.com/kaimorales/kansa/releases/latest` serves Kansa binaries, then publish the contents of [site](../site/) as static files at `https://kansa.sh`. No build or server runtime is required. Test both actions and the Methodology link on the public domain.
 - [ ] Share the offline demo, benchmark limitations and GitHub link. Ask for small reproducible reports of missed bugs and incorrect findings. Keep any future official results separate.
+
+## Updating the landing page
+
+Keep the public numbers tied to one dated run. Routine code contributions do not change that snapshot. When publishing new scores, commit the report and per-PR counts first. In [the page](../site/index.html), update the tested revision, report and CSV links, sample, score labels, counts, percentages and bar widths together. Replace the pending note once an official result is available and link directly to the published result.
 
 ## Suggested announcement
 

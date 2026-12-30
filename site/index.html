@@ -1,0 +1,111 @@
+<!doctype html>
+<!-- Workbench -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kansa — Open-source code review</title>
+  <meta name="description" content="Kansa reviews local branches and GitHub pull requests with your AI CLI. Trace changes through callers and Git history to catch regressions beyond the diff.">
+  <link rel="canonical" href="https://kansa.sh/">
+  <meta property="og:title" content="Kansa — Open-source code review">
+  <meta property="og:description" content="Find bugs beyond the diff with the AI CLI you already use.">
+  <meta property="og:image" content="https://kansa.sh/assets/social.png">
+  <meta property="og:url" content="https://kansa.sh/">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="favicon.ico" sizes="16x16 32x32 48x48">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="page">
+  <header>
+    <a href="#home" aria-label="Kansa home" class="brand">
+      <img src="assets/wordmark-light.svg" class="ink" width="92" height="26" alt="Kansa">
+      <img src="assets/wordmark-dark.svg" class="paper" width="92" height="26" alt="Kansa">
+    </a>
+    <nav aria-label="Main">
+      <a href="#methodology" class="to-method">Methodology</a>
+      <a href="#home" class="to-home">Home</a>
+      <button type="button" class="theme" aria-label="Toggle dark mode" hidden>
+        <svg class="ink" viewBox="0 0 20 20" aria-hidden="true"><path d="M16.9 12.4A7.5 7.5 0 0 1 7.6 3.1a7.3 7.3 0 1 0 9.3 9.3Z"/></svg>
+        <svg class="paper" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="3.6"/><path d="M10 1v2m0 14v2M1 10h2m14 0h2M3.6 3.6 5 5m10 10 1.4 1.4M16.4 3.6 15 5M5 15l-1.4 1.4"/></svg>
+      </button>
+    </nav>
+  </header>
+  <main>
+    <article id="methodology" tabindex="-1">
+      <h1>Methodology</h1>
+      <p class="intro">We tested Kansa and stock Codex on the same 25 pull requests across 11 repositories. This is an internal run from December 29, 2026.</p>
+      <h2>What we tested</h2>
+      <p>We chose pull requests from <a href="https://github.com/greptileai/validation-bench/tree/96e5d54709397244b9b21899fdb4e7fa8e823dd3">Validation Bench v0.1</a>, excluding Home Assistant and cases used in earlier experiments. We selected one case per repository in alphabetical order, cycling through the list until we had 25.</p>
+      <p>The homepage shows Standard mode at <a href="https://github.com/kaimorales/kansa/commit/72a8f6399c487056e4ce22c78700cb9cb185ecc4">revision <code>72a8f63</code></a>, before the rename to Kansa. It allowed 12 comments per review. The default is 10.</p>
+      <p>Both reviewers used GPT-6.2 Astra at high effort. Kansa added Git history and related code. It asked GPT-6.2 Sol for a second review on the one pull request where Astra returned no findings. Median review time was 118 seconds for Kansa and 93 seconds for stock Codex.</p>
+      <h2>How we scored the reviews</h2>
+      <p>We saved the outputs before loading the reference issues. GPT-6.2 Sol matched anonymized, shuffled comments to issues at a confidence threshold of 0.60. Each issue credited its best match. Repeat comments earned no extra credit.</p>
+      <table>
+        <thead><tr><th scope="col">Metric</th><th scope="col">Standard</th><th scope="col">Stock Codex</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Judged precision</th><td>109/118</td><td>108/125</td></tr>
+          <tr><th scope="row">Label precision</th><td>79/118</td><td>74/125</td></tr>
+          <tr><th scope="row">P0/P1 recall</th><td>25/31</td><td>24/31</td></tr>
+          <tr><th scope="row">Overall recall</th><td>79/167</td><td>74/167</td></tr>
+        </tbody>
+      </table>
+      <p>Label precision counts only comments credited against reference issues. For Kansa that was 79 of 118 comments (66.9%).</p>
+      <p>For judged precision, GPT-6.2 Sol and Gemini 4 Neon also checked unmatched comments against the code. Both had to agree the issue was real, on the diff and P0–P2. This added 30 comments for Kansa and 34 for stock Codex.</p>
+      <p>Recall measures the share of labeled issues found. The P0/P1 score covers the 31 highest-priority issues. Overall recall covers all 167. Additional judge approvals do not raise recall.</p>
+      <h2>Limits</h2>
+      <p>One issue separates the two P0/P1 scores. The sample is small, and Sol participated in both reviewing and grading. Different models, settings or repositories could change these results. We did not run Greptile in this comparison.</p>
+      <p class="links"><a href="https://github.com/kaimorales/kansa/blob/b66b36fdce834bf698238174da5c25dcfc18ee0a/docs/benchmark.md">Full report</a><a href="https://github.com/kaimorales/kansa/blob/b66b36fdce834bf698238174da5c25dcfc18ee0a/docs/benchmark.csv">Per-PR counts</a></p>
+    </article>
+    <div id="home" tabindex="-1">
+      <h1>Code review beyond the diff.</h1>
+      <p class="intro">Kansa is an open-source reviewer that uses your AI CLI to find bugs in files you didn’t change. Run it on a branch or a GitHub pull request.</p>
+      <div class="actions">
+        <a class="primary" href="https://github.com/kaimorales/kansa/releases/latest">
+          Download Kansa
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5v10m-4-4 4 4 4-4M3 13v2.5a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5V13"/></svg>
+        </a>
+        <a class="star" href="https://github.com/kaimorales/kansa">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m10 2.1 2.43 5.03 5.53.75-4.05 3.86.99 5.49L10 14.59l-4.9 2.64.99-5.49-4.05-3.86 5.53-.75Z"/></svg>
+          Star on GitHub
+        </a>
+      </div>
+      <section aria-labelledby="scores">
+        <div class="section-title">
+          <h2 id="scores">Benchmark</h2>
+          <span>25 pull requests · 11 repositories</span>
+        </div>
+        <dl>
+          <div>
+            <dt>Judged precision</dt>
+            <dd>92.4<span>%</span></dd>
+            <dd class="bar" aria-hidden="true" style="--value:92.4%"></dd>
+            <dd class="count">109 of 118 comments</dd>
+          </div>
+          <div>
+            <dt>P0/P1 recall</dt>
+            <dd>80.6<span>%</span></dd>
+            <dd class="bar" aria-hidden="true" style="--value:80.6%"></dd>
+            <dd class="count">25 of 31 priority issues</dd>
+          </div>
+          <div>
+            <dt>Overall recall</dt>
+            <dd>47.3<span>%</span></dd>
+            <dd class="bar" aria-hidden="true" style="--value:47.3%"></dd>
+            <dd class="count">79 of 167 issues</dd>
+          </div>
+        </dl>
+        <p class="note">Internal benchmark of Kansa Standard on a subset of Validation Bench. We’re awaiting an official score from Greptile. <a href="#methodology">How we scored it <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h12M9 3l5 5-5 5"/></svg></a></p>
+      </section>
+    </div>
+  </main>
+  <footer>
+    <a href="https://github.com/kaimorales">© 2026 Kai Morales</a>
+    <a href="https://github.com/kaimorales/kansa/blob/main/LICENSE">MIT License</a>
+    <a href="https://github.com/kaimorales/kansa/blob/main/CONTRIBUTING.md">Contribute</a>
+  </footer>
+</div>
+<script src="site.js"></script>
+</body>
+</html>
