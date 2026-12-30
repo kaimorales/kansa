@@ -16,10 +16,15 @@ Kansa checks how a change affects its callers and looks up earlier fixes in Git 
 
 ## Try it
 
-With [stable Rust](https://rustup.rs/) and Git installed, run the offline demo. It needs no account or API key.
+[Download Kansa](https://github.com/kaimorales/kansa/releases/latest) for macOS (Apple silicon), Linux (x86-64) or Windows (x86-64). You can also build it from source with [stable Rust](https://rustup.rs/) and Git.
 
 ```sh
 cargo install --git https://github.com/kaimorales/kansa --locked
+```
+
+Run the offline demo. It needs no account or API key.
+
+```sh
 kansa demo
 ```
 

@@ -70,7 +70,9 @@
       <p class="intro">Try Kansa on a sample pull request, then review a branch on your machine. Both work without a GitHub login.</p>
 
       <h2 id="installation">Installation</h2>
-      <p>Install <a href="https://rustup.rs/">stable Rust</a> and Git, then run this command to build Kansa from the <a href="https://github.com/kaimorales/kansa">public repository</a>.</p>
+      <p><a href="https://github.com/kaimorales/kansa/releases/latest">Download Kansa</a> for macOS (Apple silicon), Linux (x86-64) or Windows (x86-64). Check the download against <code>SHA256SUMS.txt</code> on the release page.</p>
+      <p>Rename the file to <code>kansa</code> or <code>kansa.exe</code> on Windows. On macOS and Linux, run <code>chmod +x kansa</code>. Move the file to a directory on your <code>PATH</code>.</p>
+      <p>To build from source instead, install <a href="https://rustup.rs/">stable Rust</a> and Git, then run the following command.</p>
       <pre><code>cargo install <span>--git</span> https://github.com/kaimorales/kansa <span>--locked</span></code></pre>
       <p>Run the offline demo. It uses a saved review, so you can try it without an AI account or an API key.</p>
       <pre><code>kansa demo</code></pre>
