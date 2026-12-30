@@ -27,7 +27,9 @@
 
 ## Updating the landing page
 
-Keep the public numbers tied to one dated run. Routine code contributions do not change that snapshot. When publishing new scores, commit the report and per-PR counts first. In [the page](../site/index.html), update the tested revision, report and CSV links, sample, score labels, counts, percentages and bar widths together. Replace the pending note once an official result is available and link directly to the published result.
+Keep the internal run separate from the [Validation Bench leaderboard](https://validationbench.com/#leaderboard). When publishing new internal results, commit the report and per-PR counts first. Update the revision, report links, sample and counts in [Methodology](../site/index.html) and the inputs to `localScores` in [site.js](../site/site.js), including the P0/P1 total. The graphs calculate percentages and F1 from those counts.
+
+To refresh the published scores, update the Greptile and base model rows in the same script. Group each model’s efforts from highest to lowest so the collapsed view shows the highest tested effort. Check the sample size, benchmark version and snapshot date on the page. Once Greptile publishes a Kansa result, replace the pending note with a direct link.
 
 ## Suggested announcement
 
