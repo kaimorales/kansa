@@ -72,7 +72,7 @@ For CI, fetch the base and full history first, then run `kansa check --base orig
 
 The Codex preset asks Astra to review the change once. If it returns no findings, Sol checks for a missed regression. Other backends can use `--mode standard` with an optional `judge_model`. See [review budgets](docs/operations.md#review-budgets) for Verified, Deep and custom routing.
 
-In a [local test on 25 pull requests](docs/benchmark.md#original-run), Kansa found 79 of 167 labeled issues and stock Codex found 74. Median review time was 118 seconds for Kansa and 93 seconds for stock Codex. [Replaying the saved reviews](docs/benchmark.md#replaying-the-citation-fix) after a citation fix recovered one more P2 finding, bringing the estimated count to 80.
+In our [v1 benchmark](docs/benchmark.md), Kansa found 25 of 31 high-priority issues and 80 of 167 across all severities. The 86.14% F1 estimate comes from replaying 25 saved reviews, with one additional match assessed against a known label.
 
 ### Give your coding agent a second review
 

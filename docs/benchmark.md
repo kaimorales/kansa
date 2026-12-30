@@ -1,4 +1,15 @@
-# Local review benchmark
+# Kansa v1 benchmark
+
+Our v1 baseline is an internal estimate from 25 pull requests across 11 repositories. We replayed the saved reviews and assessed one additional match against a known P2 label. The [original run](#original-run) and [replay calculation](#replaying-the-citation-fix) are both available below.
+
+| Metric | Basis | v1 estimate |
+| --- | ---: | ---: |
+| F1 | Harmonic mean of P0/P1 recall and judged precision | 86.14% |
+| P0/P1 recall | 25 of 31 issues | 80.65% |
+| Judged precision | 110 of 119 comments | 92.44% |
+| Recall across all severities | 80 of 167 issues | 47.90% |
+
+The [Validation Bench leaderboard](https://validationbench.com/#leaderboard) uses a different sample and different judges. This estimate cannot establish where Kansa would rank on that leaderboard.
 
 ## Replaying the citation fix
 
