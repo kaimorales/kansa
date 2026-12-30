@@ -240,16 +240,21 @@ only_repos = ["acme/web", "acme/api"]</code></pre>
 
       <h3 id="results">Results and methodology</h3>
       <table class="scores">
-        <thead><tr><th scope="col">Metric</th><th scope="col">Count</th><th scope="col">Kansa v1</th></tr></thead>
+        <thead><tr><th scope="col">Metric</th><th scope="col">Sample</th><th scope="col">Kansa v1</th></tr></thead>
         <tbody>
           <tr><th scope="row">F1</th><td></td><td>86.14%</td></tr>
           <tr><th scope="row">P0/P1 recall</th><td>25 / 31</td><td>80.65%</td></tr>
           <tr><th scope="row">Judged precision</th><td>110 / 119</td><td>92.44%</td></tr>
           <tr><th scope="row">All-issue recall</th><td>80 / 167</td><td>47.90%</td></tr>
+          <tr><th scope="row">Avg. API cost per run</th><td>25 PRs</td><td>$1.05</td></tr>
         </tbody>
       </table>
-      <p>F1 combines judged precision and P0/P1 recall using their harmonic mean. P0 and P1 are the two highest priorities. The last row includes every labeled issue, regardless of priority.</p>
+      <p>F1 combines judged precision and P0/P1 recall using their harmonic mean. P0 and P1 are the two highest priorities. All-issue recall includes every labeled issue, regardless of priority.</p>
       <p>These estimates come from saved reviews. The <a href="https://validationbench.com/#leaderboard">public leaderboard</a> uses 168 PRs and different judges, so the scores aren't directly comparable.</p>
+
+      <h4 id="cost">What does a review cost?</h4>
+      <p>Kansa has no per-review fee. We estimated $26.21 in API usage across 25 reviews, or $1.05 on average. The median was $0.82. Your cost depends on your model, plan and how much input the provider can reuse.</p>
+      <p>We counted all 25 Astra reviews and one Sol fallback. We excluded the separate calls used to grade the benchmark. The <a href="https://github.com/kaimorales/kansa/blob/main/docs/benchmark-data/README.md#cost-per-run">cost calculation</a> includes the token counts and rates.</p>
 
       <h4 id="judging">Who graded the reviews?</h4>
       <p>We removed reviewer names and shuffled the comments. GPT-6.2 Sol matched 79 comments to labeled issues, including one comment it wrote during a fallback review. We counted one more P2 match after seeing its label. Three repeat comments earned no credit.</p>

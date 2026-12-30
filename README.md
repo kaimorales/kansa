@@ -69,7 +69,7 @@ Use a dedicated environment for repositories you trust. The reviewer runs in a s
 
 ## Benchmark
 
-Kansa found **25 of 31 high-priority issues** across 25 pull requests in 11 repositories. Our [v1 benchmark](docs/benchmark.md) explains the 86.14% F1 estimate, the sample and how to reproduce the scores from the published counts.
+Kansa found **25 of 31 high-priority issues** across 25 pull requests in 11 repositories. Estimated API cost averaged **$1.05 per review**. Our [v1 benchmark](docs/benchmark.md) explains the 86.14% F1 estimate and how to reproduce the scores and costs.
 
 ## Contributing
 

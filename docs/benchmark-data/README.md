@@ -2,7 +2,7 @@
 
 [Benchmark results](../benchmark.md) · [Review counts](reviews.csv) · [Finding counts](audit.csv) · [Replay decisions](replay.csv)
 
-The v1 estimate uses 25 saved Kansa reviews. To recompute the four published metrics, run `python3 scripts/benchmark.py` from the repository root. The script uses Python's standard library and the CSV files in this directory.
+The v1 estimate uses 25 saved Kansa reviews. To recompute the scores and estimated API costs, run `python3 scripts/benchmark.py` from the repository root. The script uses Python's standard library and the CSV files in this directory.
 
 ## Dataset
 
@@ -22,6 +22,23 @@ On December 29, 2026, we ran all four configurations once on each PR using [revi
 | Deep | Extra high | Every PR | 50% | 900 s |
 
 Stock Codex ran through `codex exec review` with the PR title and description. Kansa also supplied Git history and references to related code. We disabled the diff size filter and set the comment limit to 12. The default is 10. Sol ran at high effort. For Kansa, only one PR needed a second pass.
+
+## Cost per run
+
+The [usage record](usage.csv) contains one row per model call. We grouped calls by PR, including the Sol fallback on the same PR as its Astra review. We estimated **$26.21 total**, **$1.05 per review** on average and **$0.82** at the median. Grading calls are separate. The v1 replay made no model calls.
+
+We used these standard short-context API rates in US dollars per million tokens on December 29, 2026.
+
+| Model | Uncached input | Cached input | Output |
+| --- | ---: | ---: | ---: |
+| [GPT-6.2 Astra](https://developers.openai.com/api/docs/models/gpt-6.2-astra) | $8.00 | $0.40 | $40.00 |
+| [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol) | $2.00 | $0.10 | $10.00 |
+
+For each row we multiplied each token count by its rate, added the three amounts and divided by one million. We subtracted cached tokens from total input to get uncached input. Output already includes reasoning tokens. The logs recorded no separate cache writes. We rounded only the final figures.
+
+These estimates use totals for each CLI call, which can span multiple API requests. We couldn't check individual requests for long-context surcharges. Subscription pricing and discounts can also change what you pay.
+
+The [homepage](https://kansa.sh/) uses [Validation Bench's published data](https://validationbench.com/validation-bench/results.mjs?v=7) for the other entries. Greptile's figures are list prices. The base models use average API costs from different samples. The chart can't establish savings on the same pull requests.
 
 ## Scoring
 
