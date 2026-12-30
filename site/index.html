@@ -24,7 +24,7 @@
       <img src="assets/wordmark-dark.svg" class="paper" width="74" height="21" alt="Kansa">
     </a>
     <nav aria-label="Main">
-      <a href="#methodology" class="to-method">How it works</a>
+      <a href="#methodologies" class="to-method">Methodologies</a>
       <a href="#home" class="to-home">Home</a>
       <button type="button" class="theme" aria-label="Toggle dark mode" hidden>
         <svg class="ink" viewBox="0 0 20 20" aria-hidden="true"><path d="M16.9 12.4A7.5 7.5 0 0 1 7.6 3.1a7.3 7.3 0 1 0 9.3 9.3Z"/></svg>
@@ -33,64 +33,128 @@
     </nav>
   </header>
   <main>
-    <article id="methodology" tabindex="-1">
-      <h1>How Kansa works</h1>
-      <p class="intro">Choose the GitHub repos you want Kansa to watch and leave <code>kansa daemon</code> running on your machine. It checks for new pull requests and new commits on open ones.</p>
+    <article id="methodologies" tabindex="-1">
+      <h1 id="methodology" tabindex="-1">Methodologies</h1>
+      <p class="intro">A one-line change in <code>jobs.py</code> crashes a worker in a file the pull request never touched. Follow the review from the first GitHub poll to the comment on the PR.</p>
+      <nav class="links" aria-label="On this page">
+        <a href="#watch-cycle">Watch cycle</a>
+        <a href="#queue-trace">Queue example</a>
+        <a href="#evidence">Evidence</a>
+        <a href="#grading">Grading</a>
+        <a href="#citations">Citations</a>
+        <a href="#delivery">Delivery</a>
+      </nav>
 
-      <figure class="diagram architecture" role="img" aria-label="The Kansa daemon checks GitHub for pull requests and stores review history in SQLite. It prepares a separate Git worktree for your AI CLI, then sends eligible comments back to GitHub.">
-        <div class="diagram-row">
-          <div class="node">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M5 7.5v9M19 16.5V9a4 4 0 0 0-4-4h-4m3-3-3 3 3 3"/></svg>
-            GitHub<small>Pull requests</small>
+      <h2 id="watch-cycle" tabindex="-1">Which pushes get a review</h2>
+      <p>Run <code>kansa watch</code> on a machine that has GitHub CLI and your AI CLI. On its first complete scan, Kansa records the latest commit of each eligible pull request in SQLite. That lets you start watching a busy repo without reviewing the entire backlog.</p>
+      <p>On later scans Kansa compares the PR's head commit with its local record. Try a new push, then see what happens if someone pushes again while the model is reading the code.</p>
+
+      <figure class="sequence" data-case="fresh">
+        <div class="options" role="group" aria-label="GitHub activity" hidden>
+          <button type="button" aria-pressed="true" data-choice="fresh">New push</button>
+          <button type="button" aria-pressed="false" data-choice="same">Same commit</button>
+          <button type="button" aria-pressed="false" data-choice="moved">Push during review</button>
+        </div>
+        <div class="lanes">
+          <div class="participants">
+            <span><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M5 7.5v9M19 16.5V9a4 4 0 0 0-4-4h-4m3-3-3 3 3 3"/></svg>GitHub</span>
+            <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>kansa watch</span>
+            <span><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m6 9 3 3-3 3m6 0h5"/></svg>AI CLI</span>
           </div>
-          <div class="node hub">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>
-            Kansa<small>Daemon</small>
-          </div>
-          <div class="node">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14a8 3 0 0 0 16 0V5M4 12a8 3 0 0 0 16 0"/></svg>
-            SQLite<small>Review history</small>
+          <div class="messages">
+            <div class="message left" aria-label="Kansa asks GitHub for open PRs">List open PRs</div>
+            <div class="message reply" aria-label="GitHub returns the current PR head">PR #42 · head A</div>
+            <div class="local-step">Check review history in SQLite</div>
+            <div class="only-same local-step outcome">Already reviewed A</div>
+            <div class="review-path">
+              <div class="local-step">Check out A in a Git worktree</div>
+              <div class="message model-side">Patch + evidence</div>
+              <div class="message model-side left reply">Findings</div>
+              <div class="local-step">Verify citations and filter repeats</div>
+              <div class="message left">Recheck the PR</div>
+              <div class="only-fresh">
+                <div class="message reply">Still on A</div>
+                <div class="message left post">Post review on A</div>
+              </div>
+              <div class="only-moved">
+                <div class="message reply">Now on B</div>
+                <div class="local-step outcome">Discard the review of A</div>
+              </div>
+            </div>
           </div>
         </div>
-        <div class="branches"></div>
-        <div class="diagram-row tools">
-          <div class="node">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18V6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M3 10h18"/></svg>
-            Git worktree<small>PR checkout</small>
-          </div>
-          <div class="node">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m6 9 3 3-3 3m6 0h5"/></svg>
-            Your AI CLI<small>Code review</small>
-          </div>
-        </div>
+        <figcaption aria-live="polite">
+          <span class="only-fresh">Kansa found a new issue and confirmed that the PR still points to the commit it reviewed. It sends one non-blocking review under your GitHub account.</span>
+          <span class="only-same">SQLite already has a completed review for this PR and commit. Kansa skips the checkout and makes no model calls.</span>
+          <span class="only-moved">The head changed before Kansa could post. It leaves the old review unpublished and checks the new commit on a later poll. A change to the base commit also stops delivery.</span>
+        </figcaption>
       </figure>
 
-      <h2>What starts a review</h2>
-      <p>On the first scan, Kansa records the current commit of each eligible PR in SQLite. That keeps it from commenting on your entire backlog. By default it waits 60 seconds between scans and skips drafts and PRs from forks.</p>
-      <p>When Kansa sees a new commit, it checks out that revision in a temporary Git worktree. Your working files stay where you left them. The reviewer gets the patch, related code and earlier commits that might explain why a line was there.</p>
+      <p>By default, Kansa waits 60 seconds between scans. It skips drafts and PRs from forks, considers PRs updated in the last 72 hours and starts at most three reviews per scan. You can change those limits in the <a href="https://github.com/kaimorales/kansa/blob/main/config.example.toml">configuration</a>.</p>
 
-      <h2>How it follows a change across files</h2>
-      <p>Consider a queue that now returns <code>None</code> when it's empty. The worker still waits for <code>IndexError</code> to tell it when to go idle. Without that exception it calls <code>job.run()</code> on <code>None</code> and crashes.</p>
-      <p>Kansa looks up the changed function's callers and checks Git history for earlier fixes. In this <a href="https://github.com/kaimorales/kansa/blob/main/examples/worker.sh">example</a>, the unchanged worker shows where the crash happens, and an earlier commit shows why the exception handler exists.</p>
-      <p>Your AI CLI checks whether the failure is reachable and proposes a fix. With the default Codex setup, Astra reviews the PR first. If it returns no findings, Sol takes a second look.</p>
+      <h2 id="queue-trace" tabindex="-1">How a one-line change breaks another file</h2>
+      <p>In the <a href="https://github.com/kaimorales/kansa/blob/main/examples/worker.sh">queue example</a>, a developer changes <code>take()</code> to return <code>None</code> when the queue is empty. That seems reasonable until you read <code>worker.py</code>. The worker relies on the old exception to decide when to go idle.</p>
 
-      <h2>How Kansa grades a finding</h2>
-      <p>The model assigns each finding a severity based on what could break. Kansa sorts findings from critical to low. Within each severity level, it puts the highest confidence first. That number comes from the model's own estimate of how likely it is to be right.</p>
-      <p>By default, the Codex preset filters out findings below 75% confidence. Kansa checks the remaining citations against the committed files. If a quote points to the wrong line, Kansa looks for a unique match. When it can't resolve the mismatch, it withholds the finding.</p>
-
-      <figure class="diagram routing" role="img" aria-label="Kansa checks confidence, source and repeats. Eligible findings on the diff go inline. Findings outside the diff go in the summary. Kansa withholds findings that fail the checks or exceed the limit.">
-        <div class="node hub">Finding<small>Confidence, source and repeats</small></div>
-        <div class="branches"></div>
-        <div class="diagram-row">
-          <div class="node">Inline<small>On the diff</small></div>
-          <div class="node">Summary<small>Outside the diff</small></div>
-          <div class="node">Withheld<small>Failed a check</small></div>
+      <figure class="trace" data-case="empty">
+        <div class="source">
+          <div class="filename"><code>jobs.py</code><small>Changed in the PR</small></div>
+          <pre><code>  def take(pending):
+<span class="removed">-     return pending.pop(0)</span>
+<span class="added">+     return pending.pop(0) if pending else None</span></code></pre>
+          <div class="binding">Called by <code>tick()</code> on line 5</div>
+          <div class="filename"><code>worker.py</code><small>Unchanged caller</small></div>
+          <pre><code><i>3</i>def tick(pending):
+<i>4</i>    try:
+<span class="call"><i>5</i>        job = take(pending)</span>
+<i>6</i>    except IndexError:
+<i>7</i>        return "idle"
+<span class="crash"><i>8</i>    return job.run()</span></code></pre>
         </div>
+        <div class="options" role="group" aria-label="Queue contents" hidden>
+          <button type="button" data-choice="empty" aria-pressed="true">Empty queue</button>
+          <button type="button" data-choice="full" aria-pressed="false">One job</button>
+        </div>
+        <div class="paths">
+          <div class="input"><code class="only-empty">tick([])</code><code class="only-full">tick([job])</code></div>
+          <svg viewBox="0 0 400 34" preserveAspectRatio="none" aria-hidden="true"><path d="M200 0v10q0 7-7 7h-86q-7 0-7 7v10M200 10q0 7 7 7h86q7 0 7 7v10"/></svg>
+          <div class="lane">
+            <strong>Before</strong>
+            <div class="only-empty"><code>IndexError</code><code>except</code><code>"idle"</code></div>
+            <div class="only-full"><code>job</code><code>job.run()</code><code>"done"</code></div>
+          </div>
+          <div class="lane">
+            <strong>After</strong>
+            <div class="only-empty fault"><code>None</code><code>None.run()</code><code>AttributeError</code></div>
+            <div class="only-full"><code>job</code><code>job.run()</code><code>"done"</code></div>
+          </div>
+        </div>
+        <figcaption aria-live="polite">
+          <span class="only-empty">The new return value bypasses the exception handler. On line 8, the worker tries to run a job that doesn't exist.</span>
+          <span class="only-full">With a job in the queue, both versions return the same object to the worker. A test that only processes jobs would miss the crash.</span>
+        </figcaption>
       </figure>
-      <p>Kansa removes duplicates and checks for repeat inline comments before applying the ten-comment default limit. If the bug shows up in an unchanged caller like the queue worker, Kansa can put it in the summary. A verified citation tells you where to look. You still need to check the model's reasoning.</p>
 
-      <h2>Try the confidence filter</h2>
-      <p>These findings come from <code>kansa demo</code>. The reviewer spotted a retry that can charge a customer twice. It also suggested a longer timeout without knowing the upstream limit.</p>
+      <h2 id="evidence" tabindex="-1">What Kansa gives the model</h2>
+      <p>Two lookups lead Kansa from <code>jobs.py</code> to the worker. Git shows that an earlier commit edited both files together. The syntax index connects the definition of <code>take</code> to a call inside <code>tick</code>.</p>
+      <p>Run <code>kansa check --base main --explain</code> in the example checkout to inspect the evidence before spending a model call. These excerpts come from that command.</p>
+      <div class="evidence">
+        <div><span>Git history</span><code>Fix idle workers crashing on empty queues</code></div>
+        <div><span>Removed line</span><code>jobs.py | return pending.pop(0)</code></div>
+        <div><span>Caller</span><code>worker.py:5:job = take(pending)</code></div>
+      </div>
+      <p>Kansa reads committed files with Tree-sitter and can follow callers up to two calls away. When it finds a direct call and a single matching definition, it can include both excerpts in the prompt. A name can refer to different functions, so the reviewer still has to check the import and the surrounding guards.</p>
+      <p>The reviewer gets a temporary checkout to inspect alongside the patch. It has to explain which input triggers the failure and suggest a fix. Here the worker could check for <code>None</code> before calling <code>run()</code>.</p>
+      <p>We ran both revisions to check the example. Kansa doesn't automatically run your project to test each claim.</p>
+
+      <h2>When Kansa asks for a second review</h2>
+      <p>The Codex preset starts with Astra at high effort. In the default mode, Sol takes a second look only if Astra returns zero findings. This happens before Kansa applies the confidence filter. A low-confidence finding still counts as a finding at this step.</p>
+      <p>With <code>--mode verified</code>, Sol checks every review against the source, including empty reviews. It sees the proposed locations and explanations without the first model's confidence or severity. Only the verifier's final response goes through the filters. <code>--mode deep</code> also raises Astra's first pass to xhigh effort.</p>
+
+      <h2 id="grading" tabindex="-1">How Kansa grades findings</h2>
+      <p>The model reports how serious the failure would be and how confident it is. Kansa uses severity to decide what comes first, from critical down to low. For findings at the same level, higher confidence wins.</p>
+      <p>Kansa filters findings below 75% confidence in standard mode. For Verified and Deep, the default drops to 50% after the second pass. These are the model's own estimates. A score of 98% doesn't mean 98 out of 100 similar reports are correct.</p>
+
+      <p>Try changing the threshold for the three findings in <code>kansa demo</code>. All three cite lines on the diff. The slider changes this example in your browser without calling a model or editing your settings.</p>
       <div class="example">
         <div class="threshold-control" hidden>
           <label for="threshold">Minimum confidence</label>
@@ -106,17 +170,44 @@
           </tbody>
         </table>
       </div>
-      <p>At 75%, the first two comments qualify. At 95%, only the double charge remains. This example runs in your browser and leaves your Kansa settings alone.</p>
+      <p class="demo-caption" role="status"></p>
 
-      <h2>What gets posted to GitHub</h2>
-      <p>Before posting, Kansa checks that the PR is still open and its base and head commits still match the review. It posts under your signed-in GitHub account as a non-blocking review. It never approves or merges a PR. If nothing qualifies, it stays quiet by default.</p>
-      <p>Kansa records the pending review in SQLite before sending it. If the connection drops, Kansa looks for a receipt on GitHub. It won't automatically resend a review when that receipt is missing. You can inspect unresolved reviews with <code>kansa status --pending</code>.</p>
-      <p>Use <code>kansa review owner/repo#42 --dry-run</code> to preview a trusted PR before turning on automatic posting. Your AI provider may receive code and charge for usage.</p>
-      <p class="links"><a href="https://github.com/kaimorales/kansa/blob/main/docs/operations.md">Setup guide</a><a href="https://github.com/kaimorales/kansa/blob/main/src/decision.rs">Review logic</a><a href="#home">Home</a></p>
+      <h2 id="citations" tabindex="-1">Where each finding goes</h2>
+      <p>Suppose the reviewer is 98% confident the empty queue crashes the worker. That clears the confidence threshold. Kansa still has to check the citation against the committed file before it can place the comment.</p>
+      <p>We passed the same finding to <code>kansa check</code> four times using a local test reviewer. Only the file, line number and source quote varied. Select a citation to see what Kansa did with it.</p>
+      <figure class="citation" data-case="mismatch">
+        <div class="options" role="group" aria-label="Citation supplied by the reviewer" hidden>
+          <button type="button" data-choice="patch" aria-pressed="false">Changed line</button>
+          <button type="button" data-choice="caller" aria-pressed="false">Caller</button>
+          <button type="button" data-choice="mismatch" aria-pressed="true">Wrong line</button>
+          <button type="button" data-choice="missing" aria-pressed="false">Missing quote</button>
+        </div>
+        <div class="steps" aria-live="polite">
+          <div><span>Reviewer cites</span><code id="cite">worker.py:5</code><code id="quote">return job.run()</code></div>
+          <div><span>Source check</span><strong id="match">One exact match on line 8</strong></div>
+          <div><span>Decision</span><strong id="destination">Summary · worker.py:8</strong></div>
+        </div>
+        <figcaption id="reason">Line 5 calls take(). The quoted line appears exactly once in the file, so Kansa corrects the citation to line 8. The worker is outside the diff, so the finding goes in the review body.</figcaption>
+      </figure>
+      <p>Kansa compares a quote with the cited line after trimming whitespace. To move a misplaced quote, it needs at least eight bytes of text, the complete file and exactly one match. If the reviewer supplies no quote and the line doesn't exist, Kansa can keep the explanation in the summary without a line number.</p>
+      <p>Two reports with the same path, line and normalized title count as one. Between pushes Kansa also checks for previously reported inline findings using the quoted source, nearby lines, title and severity. It removes repeats before applying the default limit of ten comments, so an old finding can't displace a new one.</p>
+
+      <h2 id="delivery" tabindex="-1">What happens after the review</h2>
+      <p>If nothing qualifies, Kansa stays quiet by default. It records a clean result only when the reviewer explicitly approves with no findings or unresolved checks. If a model call fails, Kansa records a failed attempt instead. By default it stops after two failures on that commit. A new push gets its own retry budget.</p>
+      <p>When there are comments to post, Kansa rechecks the PR and writes a pending delivery to SQLite before contacting GitHub. If the connection drops after GitHub accepts the review, the next poll looks for the matching delivery marker under your account. A missing receipt keeps the review pending and prevents an automatic resend.</p>
+      <p>Use <code>kansa status --pending</code> to inspect uncertain deliveries. Kansa posts comments under your account and never approves, requests changes or merges a PR.</p>
+
+      <h2>Try it on a trusted repository</h2>
+      <p>Sign in to GitHub CLI and Codex, then replace <code>owner/repo</code> and <code>42</code> with your repository and an open PR. The preview runs the reviewer without publishing. Your provider may receive code and charge for usage.</p>
+      <pre class="commands"><code>kansa init --repo owner/repo --backend codex
+kansa doctor
+kansa review owner/repo#42 --dry-run</code></pre>
+      <p>When you're ready for automatic comments, run <code>kansa watch</code> and leave the process running. To preview across polls, first set <code>dry_run = true</code> under <code>[reviewer]</code>. A preview leaves the commit eligible, so repeated polls can make additional model calls.</p>
+      <p class="links"><a href="https://github.com/kaimorales/kansa/blob/main/docs/operations.md">Setup guide</a><a href="https://github.com/kaimorales/kansa/blob/main/src/review.rs">Review code</a><a href="https://github.com/kaimorales/kansa/blob/main/src/decision.rs">Finding filters</a><a href="#home">Home</a></p>
     </article>
     <div id="home" tabindex="-1">
       <h1>Open-source AI code review</h1>
-      <p class="intro">Leave Kansa running to watch your GitHub repos. It uses your AI CLI to review new PRs and follow-up pushes, then posts findings automatically.</p>
+      <p class="intro">Leave <code>kansa watch</code> running on your machine. It uses your AI CLI to review new PRs and follow-up pushes, then posts findings on GitHub automatically.</p>
       <div class="actions">
         <a class="primary" href="https://github.com/kaimorales/kansa/releases/latest">
           Download Kansa
