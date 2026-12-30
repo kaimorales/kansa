@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kansa Docs</title>
+  <meta name="description" content="Install Kansa, review a branch locally, watch GitHub repositories and check the v1 benchmark scores.">
+  <link rel="canonical" href="https://kansa.sh/docs/">
+  <meta property="og:title" content="Kansa Docs">
+  <meta property="og:description" content="Install Kansa, review a branch locally, watch GitHub repositories and check the v1 benchmark scores.">
+  <meta property="og:image" content="https://kansa.sh/assets/social.png">
+  <meta property="og:url" content="https://kansa.sh/docs/">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="../favicon.ico" sizes="16x16 32x32 48x48">
+  <link rel="icon" type="image/svg+xml" href="../favicon.svg">
+  <link rel="stylesheet" href="../style.css">
+  <link rel="stylesheet" href="docs.css">
+</head>
+<body>
+<div class="page docs">
+  <header>
+    <a href="../" aria-label="Kansa home" class="brand">
+      <img src="../assets/wordmark-light.svg" class="ink" width="74" height="21" alt="Kansa">
+      <img src="../assets/wordmark-dark.svg" class="paper" width="74" height="21" alt="Kansa">
+    </a>
+    <a class="docs-name" href="./">Docs</a>
+    <nav aria-label="Main">
+      <a href="https://github.com/kaimorales/kansa">GitHub</a>
+      <button type="button" class="theme" aria-label="Toggle dark mode" hidden>
+        <svg class="ink" viewBox="0 0 20 20" aria-hidden="true"><path d="M16.9 12.4A7.5 7.5 0 0 1 7.6 3.1a7.3 7.3 0 1 0 9.3 9.3Z"/></svg>
+        <svg class="paper" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="3.6"/><path d="M10 1v2m0 14v2M1 10h2m14 0h2M3.6 3.6 5 5m10 10 1.4 1.4M16.4 3.6 15 5M5 15l-1.4 1.4"/></svg>
+      </button>
+    </nav>
+  </header>
+  <main>
+    <nav class="contents" aria-label="Documentation">
+      <button class="contents-toggle" type="button" aria-expanded="false" aria-controls="topics" hidden>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 5h16M2 10h16M2 15h16"/></svg>
+        Contents <span></span>
+      </button>
+      <div id="topics">
+        <div>
+          <a class="group" href="#getting-started">Getting started</a>
+          <a href="#installation">Installation</a>
+          <a href="#first-review">Your first review</a>
+          <a href="#watch">Watching repositories</a>
+        </div>
+        <div>
+          <a class="group" href="#configuration">Configuration</a>
+          <a href="#models">Models and providers</a>
+          <a href="#settings">Review settings</a>
+          <a href="#permissions">GitHub permissions</a>
+        </div>
+        <div>
+          <a class="group" href="#how-it-works">How it works</a>
+          <a href="#architecture">Review architecture</a>
+          <a href="#context">Context gathering</a>
+          <a href="#verification">Finding verification</a>
+          <a href="#clickhouse">ClickHouse walkthrough</a>
+        </div>
+        <div>
+          <a class="group" href="#benchmarks">Benchmarks</a>
+          <a href="#results">Results and methodology</a>
+          <a href="#reproduce">Reproduce the scores</a>
+        </div>
+      </div>
+    </nav>
+    <article aria-label="Kansa documentation">
+      <h1 id="getting-started">Getting started</h1>
+      <p class="intro">Try Kansa on a sample pull request, then review a branch on your machine. Both work without a GitHub login.</p>
+
+      <h2 id="installation">Installation</h2>
+      <p>Download the <a href="https://github.com/kaimorales/kansa/releases/latest">latest release</a> for your platform and put <code>kansa</code> on your <code>PATH</code>. To build it yourself, install <a href="https://rustup.rs/">stable Rust</a> and run this from the root of the <a href="https://github.com/kaimorales/kansa">Kansa repository</a>.</p>
+      <pre><code>cargo install <span>--path</span> . <span>--locked</span></code></pre>
+      <p>Run the offline demo. It uses a saved review, so you can try it without an AI account or an API key.</p>
+      <pre><code>kansa demo</code></pre>
+      <p>The demo flags a retry that could charge a customer twice. A suggestion to increase the timeout falls below the confidence cutoff. Look for this line at the end of the review.</p>
+      <samp>2 eligible  ·  1 withheld  ·  local only</samp>
+
+      <h2 id="first-review">Your first review</h2>
+      <p>Open a Git repository on a branch with committed changes. Kansa reviews commits since the branch split from its base. It leaves staged and unstaged edits out of the review.</p>
+      <p>Sign in to your <a href="#models">AI CLI</a>. This example uses Codex. Replace <code>owner/project</code> with your repository name, including the owner.</p>
+      <pre><code>kansa init <span>--repo</span> owner/project <span>--backend</span> codex</code></pre>
+      <p>Kansa prints the path to its new config file. Check that your account can use the models listed there. If you already have a config, edit that file and skip <code>init</code>.</p>
+      <p>Preview what the reviewer would see. Replace <code>main</code> if your branch has a different base.</p>
+      <pre><code>kansa check <span>--base</span> main <span>--explain</span></code></pre>
+      <p>Look for a caller that depends on the old behavior. The preview shows the evidence and the maximum number of model calls per attempt. It makes no model calls itself.</p>
+      <p>When you're ready to send the change to your provider, run the review. Your provider may receive code and charge for usage. The results stay in your terminal.</p>
+      <pre><code>kansa check <span>--base</span> main</code></pre>
+
+      <h2 id="watch">Watching repositories</h2>
+      <p>Install the <a href="https://cli.github.com/">GitHub CLI</a> and sign in with the account you want to post reviews. Run <code>doctor</code> to check the tools, repositories and posting mode.</p>
+      <pre><code>gh auth login
+kansa doctor</code></pre>
+      <p>Choose a trusted open pull request. Replace <code>owner/project#42</code> with its repository and number. This runs a real review and shows what Kansa would post on GitHub.</p>
+      <pre><code>kansa review owner/project#42 <span>--dry-run</span></code></pre>
+      <p>By default, <code>watch</code> posts reviews automatically under your GitHub account. Check the <a href="#permissions">repository scope and permissions</a> before you start it.</p>
+      <pre><code>kansa watch</code></pre>
+      <p>The first complete scan records the current commits of eligible open PRs. After that, Kansa reviews new PRs and follow-up pushes. It checks once a minute by default. A clean review usually leaves no comment.</p>
+      <p>Leave the command running. To check recent decisions, run <code>kansa status</code> in another terminal. Press <kbd>Ctrl</kbd> + <kbd>C</kbd> in the original terminal to stop watching.</p>
+
+      <h2 class="chapter" id="configuration">Configuration</h2>
+      <p>Use the file that <code>kansa init</code> created. To try a separate setup, pass a path before the command, as in <code>kansa --config trial.toml doctor</code>. The <a href="https://github.com/kaimorales/kansa/blob/main/config.example.toml">example config</a> lists every section.</p>
+
+      <h3 id="models">Models and providers</h3>
+      <p>Choose a preset with <code>--backend</code> when you run <code>kansa init</code>. Sign in through the corresponding CLI on the machine that runs Kansa.</p>
+      <dl>
+        <dt>Codex <code>codex</code></dt>
+        <dd>GPT-6.2 Astra reviews at high effort. If it returns an empty list, GPT-6.2 Sol takes a second look. Kansa makes this decision before filtering by confidence.</dd>
+        <dt>Claude Code <code>claude</code></dt>
+        <dd>Uses the default model configured in Claude Code.</dd>
+        <dt>Antigravity <code>agy</code></dt>
+        <dd>The starter file names an example model. Set <code>model</code> to one your account can run.</dd>
+      </dl>
+      <p>For a local model or another provider, configure a <a href="https://github.com/kaimorales/kansa/blob/main/docs/operations.md#configure-a-backend">custom command</a>. Kansa passes it a prompt, a JSON schema and a checkout. The command writes its review to standard output.</p>
+
+      <h3 id="settings">Review settings</h3>
+      <p>To preview shorter reviews, update these keys in the existing <code>[reviewer]</code> section. Keep the backend and model settings in place.</p>
+      <pre><code>dry_run = true
+min_confidence = 0.85
+max_comments = 5</code></pre>
+      <p>This example keeps findings at 85% confidence or higher and shows up to five per review. The Codex preset normally uses 75% and a limit of ten. Kansa ranks findings by severity and uses confidence to break ties.</p>
+      <p>With <code>dry_run = true</code>, the same PR can trigger another model call on the next poll. For a single preview, use <code>review --dry-run</code>. To resume posting, set <code>dry_run = false</code> and restart <code>watch</code>.</p>
+
+      <h3 id="permissions">GitHub permissions</h3>
+      <p>Kansa uses your active GitHub CLI account to read pull requests and submit reviews. Git also needs access to fetch the code. Check which account is active before you enable posting.</p>
+      <pre><code>gh auth status</code></pre>
+      <p>To watch two repositories, edit the existing <code>[github]</code> section. Replace the sample owner and both repository names.</p>
+      <pre><code>owners = ["acme"]
+only_repos = ["acme/web", "acme/api"]</code></pre>
+      <p>An empty <code>only_repos</code> list includes every eligible repository under the listed owners. This setting limits automatic polling. An explicit <code>kansa review</code> can target a different repository.</p>
+      <p>Kansa skips drafts and PRs from forks by default. Use a dedicated environment for trusted repositories. The reviewer runs in a separate checkout and can still use the files and tools available to its account.</p>
+      <p>GitHub receives a non-blocking review. Kansa never approves, requests changes or merges the PR.</p>
+
+      <h2 class="chapter" id="how-it-works">How it works</h2>
+      <p>Kansa reviews a specific commit. It gives the model a checkout, checks each finding against that revision and asks GitHub whether the pull request has moved before it posts.</p>
+
+      <h3 id="architecture">Review architecture</h3>
+      <p>Suppose a teammate pushes a fix while the model is reading commit A. By the time the comment is ready, it's asking for the fix that just landed in commit B.</p>
+      <p id="watch-cycle">Before it posts, Kansa <a href="https://github.com/kaimorales/kansa/blob/7a9ec1e6dd0347c57a106678542442d32bc1cf46/src/review.rs#L434-L461">asks GitHub for the current commits</a> on both sides of the pull request. If either has changed, it discards the review.</p>
+      <figure class="sequence" data-case="moved">
+        <div class="options" role="group" aria-label="GitHub activity" hidden>
+          <button type="button" aria-pressed="false" data-choice="fresh">New push</button>
+          <button type="button" aria-pressed="false" data-choice="same">Same commit</button>
+          <button type="button" aria-pressed="true" data-choice="moved">Push during review</button>
+        </div>
+        <div class="lanes">
+          <div class="participants">
+            <span><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M5 7.5v9M19 16.5V9a4 4 0 0 0-4-4h-4m3-3-3 3 3 3"/></svg>GitHub</span>
+            <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>kansa watch</span>
+            <span><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m6 9 3 3-3 3m6 0h5"/></svg>AI CLI</span>
+          </div>
+          <div class="messages">
+            <div class="message left" aria-label="Kansa asks GitHub for open PRs">List open PRs</div>
+            <div class="message reply" aria-label="GitHub returns the current PR head">PR #42 · head A</div>
+            <div class="local-step">Check review history in SQLite</div>
+            <div class="only-same local-step outcome">Already reviewed A</div>
+            <div class="review-path">
+              <div class="local-step">Check out A in a Git worktree</div>
+              <div class="message model-side">Patch + evidence</div>
+              <div class="message model-side left reply">Findings</div>
+              <div class="local-step">Verify citations and filter repeats</div>
+              <div class="message left">Recheck the PR</div>
+              <div class="only-fresh">
+                <div class="message reply">Still on A</div>
+                <div class="message left post">Post review on A</div>
+              </div>
+              <div class="only-moved">
+                <div class="message reply">Now on B</div>
+                <div class="local-step outcome">Discard the review of A</div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <figcaption aria-live="polite">
+          <span class="only-fresh">Kansa found a new issue and confirmed that the PR still points to the commit it reviewed. It sends one non-blocking review under your GitHub account.</span>
+          <span class="only-same">SQLite already has a completed review for this PR and commit. Kansa skips the checkout and makes no model calls.</span>
+          <span class="only-moved">Kansa reviewed commit A. GitHub now reports commit B, so Kansa leaves the old review unpublished and picks up B on a later scan.</span>
+        </figcaption>
+      </figure>
+      <p>On later pushes, Kansa checks new findings against the inline comments it already sent. A few lines added at the top of a file can move a bug from line 40 to line 43. Kansa uses the <a href="https://github.com/kaimorales/kansa/blob/7a9ec1e6dd0347c57a106678542442d32bc1cf46/src/decision.rs#L401-L418">code around the line</a> to recognize the same finding in its new position.</p>
+
+      <h3 id="context">Context gathering</h3>
+      <p>Kansa checks out the proposed commit in a temporary Git worktree. The model can search the entire checkout. It gets the patch in <code>.kansa/pr.diff</code> and any review instructions in <code>.kansa.md</code> from the base revision.</p>
+      <p>Kansa looks for <a href="https://github.com/kaimorales/kansa/blob/7a9ec1e6dd0347c57a106678542442d32bc1cf46/src/context.rs#L320-L458">earlier fixes</a> in Git history. For languages its <a href="https://github.com/kaimorales/kansa/blob/7a9ec1e6dd0347c57a106678542442d32bc1cf46/src/syntax.rs#L64-L78">syntax index</a> supports, it also traces <a href="https://github.com/kaimorales/kansa/blob/7a9ec1e6dd0347c57a106678542442d32bc1cf46/src/index.rs#L675-L759">possible callers</a> up to two calls away.</p>
+      <p>To inspect those leads for one file, run this from the repository root with a tracked path of your own.</p>
+      <pre><code>kansa context src/worker.py</code></pre>
+
+      <h3 id="verification">Finding verification</h3>
+      <p>The model explains what breaks, points to the line responsible and suggests a fix. Kansa <a href="https://github.com/kaimorales/kansa/blob/7a9ec1e6dd0347c57a106678542442d32bc1cf46/src/decision.rs#L103-L192">checks the quoted line</a> against the commit it reviewed.</p>
+      <p>If the line number is wrong, Kansa can move the comment when the quote spans at least eight bytes and matches exactly one line in the complete file. If the quote matches several lines, Kansa withholds the finding. Verified locations outside the diff go in the summary.</p>
+      <p>A matching quote tells you where to look. To check the diagnosis, follow the values through the caller or write a test for the failure the reviewer describes.</p>
+
+      <h3 id="clickhouse">ClickHouse walkthrough</h3>
+      <p>Run this query twice on the same 100,000 rows. The first time it should return 0. The second time it should return 99,999.</p>
+
+      <pre class="query"><code>SELECT id FROM t ORDER BY k LIMIT 1</code></pre>
+
+      <p>Between reads, add a minus sign to the default value of <code>k</code>. You can leave every row on disk untouched.</p>
+      <p>Kansa's reviewer, GPT-6.2 Astra, proposed this test for <a href="https://github.com/ClickHouse/ClickHouse/pull/114659">ClickHouse #114659</a>. The patch let ClickHouse remember which groups of rows it could skip on the next run. Changing the default could put the right answer in one of those groups.</p>
+
+      <h4 id="cases">How the last row becomes the first</h4>
+      <p>Start with a single ClickHouse data part containing the IDs 0 through 99,999 in order. Add a signed integer column <code>k</code> that defaults to <code>id</code>. Since the old rows have no stored value for <code>k</code>, ClickHouse computes it as it reads them.</p>
+      <p>The query asks for the ID with the smallest <code>k</code>. With one thread reading in order, ClickHouse finds 0 right away. It can record which groups of rows failed to beat 0 and skip them next time.</p>
+      <p>Now change the default to <code>-id</code>. The smallest value of <code>k</code> is −99,999, in the last group.</p>
+
+      <figure class="ordering">
+        <table aria-label="Smallest value of k before and after changing its default" aria-describedby="order-caption">
+          <thead>
+            <tr><th scope="col">ID on disk</th><th scope="col">0</th><th scope="col">1</th><th class="extra" scope="col">2</th><th scope="col">…</th><th class="extra" scope="col">99,997</th><th scope="col">99,998</th><th scope="col">99,999</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row"><code>k = id</code></th><td class="minimum">0</td><td>1</td><td class="extra">2</td><td>…</td><td class="extra">99,997</td><td>99,998</td><td>99,999</td></tr>
+            <tr><th scope="row"><code>k = -id</code></th><td>0</td><td>-1</td><td class="extra">-2</td><td>…</td><td class="extra">-99,997</td><td>-99,998</td><td class="minimum">-99,999</td></tr>
+          </tbody>
+        </table>
+        <figcaption id="order-caption">Each highlight marks the smallest value of k. The ID at the top of that column is the answer the query should return.</figcaption>
+      </figure>
+
+      <p>The <a href="https://github.com/ClickHouse/ClickHouse/blob/1b218cd4ac4d17f0052a5da375990a896f31fbf6/src/Processors/QueryPlan/ReadFromMergeTree.cpp#L6216-L6243">cache key</a> includes the names of the data parts. If you insert new rows in a new part, the key changes and ClickHouse has to look again. Changing a default leaves the part names alone.</p>
+      <p>In the revision Kansa reviewed, the key left out the default expression. The second query could reuse the first query's decision to skip the last group.</p>
+      <p>Astra traced this path in the source. It didn't run a ClickHouse server, so the numbers above are the expected results of a regression test.</p>
+
+      <h4 id="evidence">How the reviewer got there</h4>
+      <p>The patch touched 34 files. The code that computes <code>k</code> was in a 35th.</p>
+      <p>Kansa's syntax index doesn't cover C++, so Astra had to find the reader another way.</p>
+      <p>Kansa also scans the changed lines for patterns and <a href="https://github.com/kaimorales/kansa/blob/7a9ec1e6dd0347c57a106678542442d32bc1cf46/src/investigations.rs#L58-L68">picks up to three questions</a> to send with the patch. For this review, one of them came from a <a href="https://github.com/ClickHouse/ClickHouse/blob/1b218cd4ac4d17f0052a5da375990a896f31fbf6/src/Core/ProtocolDefines.h#L180-L184">version number in a protocol header</a>.</p>
+      <p>The constant had <code>CACHE</code> in its name and an <code>=</code> on the same line. That was enough to <a href="https://github.com/kaimorales/kansa/blob/7a9ec1e6dd0347c57a106678542442d32bc1cf46/src/investigations.rs#L309-L317">trigger this instruction</a>.</p>
+      <blockquote><p>Change the value twice and trace the second value from its owner to a real reader.</p></blockquote>
+      <p>The prompt mentioned the reader file twice, both times for its settings. It never named the function that mattered.</p>
+      <p>The review log shows Astra opening the code that <a href="https://github.com/ClickHouse/ClickHouse/blob/1b218cd4ac4d17f0052a5da375990a896f31fbf6/src/Storages/MergeTree/MergeTreeSelectProcessor.cpp#L454-L486">records which rows to skip</a>, then searching for <code>evaluateMissingDefaults</code>. That search led to the <a href="https://github.com/ClickHouse/ClickHouse/blob/1b218cd4ac4d17f0052a5da375990a896f31fbf6/src/Storages/MergeTree/IMergeTreeReader.cpp#L284-L337">code that fills in missing values</a> from the current table definition.</p>
+      <p>Astra rated the ClickHouse finding high severity with 96% confidence. It pointed to <a href="https://github.com/ClickHouse/ClickHouse/blob/1b218cd4ac4d17f0052a5da375990a896f31fbf6/src/Processors/QueryPlan/ReadFromMergeTree.cpp#L5184-L5199">line 5195</a>, where the patch builds part of the cache key. One fix it proposed was to skip caching whenever a data part lacks the sort column.</p>
+      <p>The next time you review a cache, try starting at the reader. What could change the value it sees while leaving the cache key alone?</p>
+
+      <h2 class="chapter" id="benchmarks">Benchmarks</h2>
+      <p>Our v1 estimate comes from replaying 25 saved reviews across 11 repositories. We drew the sample from <a href="https://github.com/greptileai/validation-bench/tree/96e5d54709397244b9b21899fdb4e7fa8e823dd3">Validation Bench</a>, excluding Home Assistant and pull requests we'd already used in development.</p>
+
+      <h3 id="results">Results and methodology</h3>
+      <table class="scores">
+        <thead><tr><th scope="col">Metric</th><th scope="col">Count</th><th scope="col">Kansa v1</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">F1</th><td></td><td>86.14%</td></tr>
+          <tr><th scope="row">P0/P1 recall</th><td>25 / 31</td><td>80.65%</td></tr>
+          <tr><th scope="row">Judged precision</th><td>110 / 119</td><td>92.44%</td></tr>
+          <tr><th scope="row">All-issue recall</th><td>80 / 167</td><td>47.90%</td></tr>
+        </tbody>
+      </table>
+      <p>F1 is the harmonic mean of judged precision and recall on the two highest priorities, P0 and P1. Across all priorities, Kansa found 80 of 167 labeled issues.</p>
+      <p>The original grader matched 79 comments to known issues. In the replay we credited one more match after seeing its P2 label.</p>
+      <p>GPT-6.2 Sol and Gemini 4 Neon checked the remaining comments independently. Both accepted another 30. Those comments count toward precision only, bringing the total to 110 out of 119.</p>
+      <p>The <a href="https://validationbench.com/#leaderboard">public leaderboard</a> uses 168 PRs and different judges. Our sample can't tell us where Kansa would rank on that leaderboard.</p>
+
+      <h4 id="replay">How 122 findings became 119 comments</h4>
+      <p>Astra returned findings on 24 pull requests. Sol reviewed the one empty response and caught a high-priority issue. We then applied the same confidence cutoff and comment limit to each saved review.</p>
+      <figure class="pipeline">
+        <div class="flow">
+          <div class="inputs">
+            <div>Base revision<small>History and prior fixes</small></div>
+            <div>Patch<small>Edits and questions</small></div>
+            <div>Head revision<small>Definitions and callers</small></div>
+          </div>
+          <svg viewBox="0 0 600 32" preserveAspectRatio="none" aria-hidden="true"><path d="M100 0v10q0 6 6 6h388q6 0 6-6V0M300 0v32"/></svg>
+          <div class="node">Astra reviews 25 pull requests</div>
+          <svg viewBox="0 0 600 32" preserveAspectRatio="none" aria-hidden="true"><path d="M300 0v16M150 32v-10q0-6 6-6h288q6 0 6 6v10"/></svg>
+          <div class="branches">
+            <div>24 with findings<small>121 findings from Astra</small></div>
+            <div>1 empty review<small>1 finding from Sol</small></div>
+          </div>
+          <svg viewBox="0 0 600 32" preserveAspectRatio="none" aria-hidden="true"><path d="M150 0v10q0 6 6 6h288q6 0 6-6V0M300 16v16"/></svg>
+          <div class="node">122 candidate findings</div>
+          <div class="filter">3 over the comment limit</div>
+          <div class="node focus">119 visible findings</div>
+        </div>
+        <figcaption>We replayed the saved reviews locally. Of 119 findings, 113 qualified for inline comments and six would appear in the summaries.</figcaption>
+      </figure>
+      <p>Astra estimates its own confidence. On <a href="https://github.com/kaimorales/kansa/blob/8fa03d4aae4e9e394049c26b400a781588c7d232/docs/review-audit.csv#L21">Paperclip #11237</a>, Astra gave nine findings 100% and the other six 99%. Even the lowest score across all 25 reviews was 88%. Raising the default cutoff from 75% to 85% would have changed nothing.</p>
+      <p>We raised the comment limit from the <a href="https://github.com/kaimorales/kansa/blob/7a9ec1e6dd0347c57a106678542442d32bc1cf46/src/config.rs#L188-L193">default of 10</a> to 12 for the benchmark. Kansa kept all nine high-severity findings on Paperclip and used confidence to pick three of the six medium-severity ones. That one review accounts for the entire drop from 122 to 119.</p>
+
+      <h3 id="reproduce">Reproduce the scores</h3>
+      <p>You can check the arithmetic with Python 3 and a checkout of Kansa. The <a href="https://github.com/kaimorales/kansa/blob/8fa03d4aae4e9e394049c26b400a781588c7d232/docs/benchmark.csv">per-PR counts</a> cover the original run. The <a href="https://github.com/kaimorales/kansa/blob/8fa03d4aae4e9e394049c26b400a781588c7d232/docs/citation-replay.csv">replay changes</a> record which findings changed status.</p>
+      <p>From the repository root, run this in Python. It reads both files locally and uses the unrounded ratios to calculate F1.</p>
+      <pre class="python"><code>import csv
+
+def rows(name):
+    with open("docs/" + name) as file:
+        return list(csv.DictReader(file))
+
+reviews = rows("benchmark.csv")
+changes = [r for r in rows("citation-replay.csv")
+           if r["mode"] == "standard"]
+matches = sum(bool(r["reference_issue"]) for r in changes)
+
+def total(key):
+    return sum(int(r[key]) for r in reviews)
+
+found = total("standard_issues_hit") + matches
+recall = total("standard_p0_p1_hit") / total("p0_p1")
+accepted = (total("standard_best_matches") + matches
+            + total("standard_additional_accepted"))
+precision = accepted / (total("standard_comments") + len(changes))
+f1 = 2 * recall * precision / (recall + precision)
+
+print(f"F1 {f1:.2%}, P0/P1 recall {recall:.2%}")
+print(f"Precision {precision:.2%}")
+print(f"All-issue recall {found / total('issues'):.2%}")</code></pre>
+      <p>This reproduces the totals from the published counts. The counts alone can't verify individual grading decisions. The <a href="https://github.com/kaimorales/kansa/blob/8fa03d4aae4e9e394049c26b400a781588c7d232/docs/benchmark.md">full report</a> covers sample selection, reviewer settings and the original grading process.</p>
+      <p class="links"><a href="#getting-started">Back to the top</a><a href="../#scores">Compare scores</a></p>
+    </article>
+  </main>
+  <footer>
+    <a href="https://github.com/kaimorales">© 2026 Kai Morales</a>
+    <a href="https://github.com/kaimorales/kansa/blob/main/LICENSE">MIT License</a>
+    <a href="https://github.com/kaimorales/kansa/blob/main/CONTRIBUTING.md">Contribute</a>
+  </footer>
+</div>
+<script src="../theme.js"></script>
+<script src="docs.js"></script>
+</body>
+</html>

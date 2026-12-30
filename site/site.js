@@ -1,36 +1,16 @@
-const theme = document.querySelector('.theme');
-const page = document.querySelector('.page');
-
-function applyTheme(dark) {
-  page.dataset.theme = dark ? 'dark' : 'light';
-  theme.setAttribute('aria-pressed', String(dark));
+// Preserve links shared before the walkthrough moved to Docs.
+const oldSections = new Map([
+  ['methodologies', 'how-it-works'], ['methodology', 'how-it-works'],
+  ['cases', 'clickhouse'], ['evidence', 'evidence'], ['citations', 'verification'],
+  ['grading', 'verification'], ['delivery', 'architecture'], ['watch-cycle', 'architecture'],
+  ['results', 'results'], ['limits', 'replay'], ['try', 'first-review'], ['materials', 'reproduce'],
+]);
+function redirectDocs() {
+  const topic = oldSections.get(location.hash.slice(1));
+  if (topic) location.replace('docs/#' + topic);
 }
-
-applyTheme(false);
-theme.hidden = false;
-theme.onclick = () => applyTheme(page.dataset.theme !== 'dark');
-
-function showPage() {
-  const target = document.getElementById(location.hash.slice(1));
-  const method = target?.closest('#methodologies');
-  document.title = method ? method.querySelector('h1').textContent + ' | Kansa' : 'Kansa | Open-source AI code review';
-  const details = target?.closest('details');
-  if (details) details.open = true;
-  target?.focus({preventScroll: true});
-  if (method && target !== method && !target.matches('h1')) target.scrollIntoView();
-  else window.scrollTo(0, 0);
-}
-window.addEventListener('hashchange', showPage);
-showPage();
-
-const activity = document.querySelector('.sequence .options');
-activity.onclick = event => {
-  const choice = event.target.closest('button');
-  if (!choice) return;
-  activity.closest('figure').dataset.case = choice.dataset.choice;
-  for (const button of activity.children) button.setAttribute('aria-pressed', button === choice);
-};
-activity.hidden = false;
+window.addEventListener('hashchange', redirectDocs);
+redirectDocs();
 
 // Kansa v1 counts from the internal replay linked below the chart.
 const recall = 25 / 31;
