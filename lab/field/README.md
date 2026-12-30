@@ -1,17 +1,19 @@
 # Kansa field trial
 
-The question is whether reviewers find concrete regressions in merged application changes. This is an enriched sample of public PRs. It cannot measure the prevalence of bugs or absolute recall on GitHub.
+This trial checks which regressions reviewers caught in merged pull requests. We deliberately included equal numbers of PRs with and without historical inline comments, so the sample can't measure how common bugs are on GitHub or what fraction reviewers find overall.
 
-## Frozen design
+## How we chose the patches
 
 [The manifest](cases.json) pins the reviewed revision, reconstructed diff base, patch SHA-256, PR number, review permalink, inline comment permalinks, and eventual head. No source code, comment bodies, credentials or provider responses are checked in.
 
-- 100 distinct patches from eight repositories, with reviews dated August–December 2026. The sample contains 50 cases with historical Greptile inline comments and 50 without. Repository mix varies sharply by group. For example, Arcane accounts for 27 of the quiet cases.
+- We selected 100 distinct patches from eight repositories with reviews dated August through December 2026. Half had historical Greptile inline comments. The mix of repositories differed by group. Arcane alone accounts for 27 of the 50 quiet cases.
 - Discovery used public merged PRs reviewed by greptile-apps. The reviewed commit came from a linked review summary or auto-approval metadata. We associated nearby top-level inline comments with a single review submission. Some earlier candidates used a ten-minute time window, later candidates two minutes. Public comments can be edited or deleted. Association by timestamp is imperfect.
 - The pool favors small patches with code, at most 22 changed paths and approximately 100 to 50,000 patch bytes before normalizing index lines. Sensitive subject areas and infrastructure-only patches were excluded during screening. Cases were sampled round-robin by repository within each stratum, ordered by seeded digest. This is a convenience sample.
 - A single-commit change at its final head uses its first parent. Other changes use the merge base of the recorded base and the reviewed commit. GitHub's original base at review time can differ. The digest pins the replay patch, not Greptile's internal input.
 - Each PR gets one Neon and one Helium check at medium effort. A preselected 10 cases per stratum also get both patch-only checks. Order is shuffled deterministically. The pilot used Kansa revision `2f38363830b4264343e35f811c330a9682fd530d`, 150 seconds per review, default confidence threshold 0.75, zero escalation, and up to six concurrent reviews.
-- Full checks receive Kansa's repository evidence, changed-line index and checkout, with shallow Git history. Patch-only checks run in a separate directory with just the patch, the same basic instructions, commit metadata, output schema and Kansa filtering. This measures the combined value of that extra context. It does **not** compare against a raw model or isolate Git history alone. The hosted product may have different context, prompts and runtime limits.
+- Full checks give the reviewer a checkout with shallow Git history, a changed-line index and repository evidence. For patch-only checks we use a separate directory with just the patch. Both checks use the same basic instructions, commit metadata, output schema and Kansa filters.
+
+The comparison measures the combined effect of the extra context. It can't isolate Git history or tell you how a raw model would score. The hosted product may also use different prompts, context and time limits.
 
 ## Replay
 
@@ -25,7 +27,9 @@ python3 lab/field/replay.py target/field --prepare --cases 1
 python3 -m unittest discover -s lab/field
 ```
 
-The next command **uses subscription quota**. Start small. Check the output directory is new for each configuration. The runner resumes valid decisions in place and leaves a separate log for each attempt. Record failures before retrying. A full 100-case run makes 240 calls.
+The next command uses subscription quota. Start with two cases in a new directory for each configuration. A full run of 100 cases takes 240 calls.
+
+If a run stops, record the failures before you retry. The runner resumes valid decisions in place and saves a separate log for each attempt.
 
 ```sh
 cargo build --locked --release
@@ -54,6 +58,12 @@ Use a JSON object keyed by opaque claim ID. Give each claim a `status` and a non
 | uncertain | Missing contract, intent or reproduction evidence prevents a decision. |
 | outside | Style, formatting, policy, test coverage alone, pre-existing behavior or other excluded topics. |
 
-Only unwithheld **inline** Kansa findings and historical **inline** comments enter the comparison. Summary-only feedback and withheld findings are counted separately where available. Missing decisions are never clean reviews. The primary comparison (`main`) uses cases with both full decisions. The control comparison (`controls`) requires all four decisions. Report `available` separately to disclose what each system delivered even when another timed out. These arms have different case mixes. The secondary `within_model` comparison uses each model's complete control pairs. Completion counts are unpaired, all other arm counts and medians are paired. Wall time includes local checkout and model calls. Historical review latency is unknown.
+Compare visible inline Kansa findings with historical inline comments. Count summary feedback and withheld findings separately where available. A missing decision leaves a gap in coverage.
 
-Quality totals appear only after every paired claim has a grade. Pairwise arrays mean left-only, shared and right-only distinct confirmed issues. The union excludes unknown misses by all reviewers. A subsequent edit can support an assessment but cannot prove a bug by itself. Never infer correctness, precision or superiority from raw comment volume.
+Use `main` for cases where both full reviews finished. The `controls` comparison requires all four decisions, while `within_model` uses each model's complete control pairs. Report `available` separately so a timeout on one side doesn't hide the other result. The sets can contain different PRs.
+
+Completion counts include unpaired runs. The other counts and medians use paired cases. Wall time includes local checkout and model calls. We don't know how long the historical reviews took.
+
+Quality totals appear once every paired claim has a grade. The three positions in a pairwise array count confirmed issues unique to the left reviewer, shared by both, and unique to the right reviewer. The union misses bugs that neither reviewer found.
+
+Check each claim against the code. A later edit can support a judgment but cannot prove the original behavior was wrong. Comment volume alone tells you how much feedback a reviewer left.

@@ -2,13 +2,21 @@
 
 ## First run
 
-Start with `kansa init --repo owner/project --backend codex` and inspect the file it writes. The default locations are `~/.config/kansa/config.toml` on Linux, `~/Library/Application Support/kansa/config.toml` on macOS and `%APPDATA%\kansa\config.toml` on Windows. Use `--config` to select another file. Initialization refuses overwrites unless you pass `--force`.
+Run `kansa init --repo owner/project --backend codex` and open the config it writes. To use a different file, pass `--config`. Kansa leaves an existing file alone unless you pass `--force`.
 
-The `codex` preset configures `gpt-6.2-astra` (`high`) in `standard` mode with `gpt-6.2-sol` (`high`) as an empty-review safety-net judge. The `claude` preset uses the configured default model of Claude Code. The `agy` preset includes an example model. Check access before polling. Run `kansa doctor`, then try an actual `review --dry-run`. A successful version check cannot guarantee model access.
+| System | Default config |
+| --- | --- |
+| Linux | `~/.config/kansa/config.toml` |
+| macOS | `~/Library/Application Support/kansa/config.toml` |
+| Windows | `%APPDATA%\kansa\config.toml` |
+
+The `codex` preset runs `gpt-6.2-astra` at high effort in `standard` mode. If Astra finds nothing, Kansa asks `gpt-6.2-sol` to check the change at high effort. The `claude` preset uses your Claude Code default, while `agy` includes an example model.
+
+Run `kansa doctor` before polling, then preview a trusted PR with `review --dry-run`. A version check can succeed even when your account lacks access to the configured model.
 
 ## Configure a backend
 
-The starter config shows the repository scope, backend and posting behavior. Omitted settings use the defaults in the [full reference](../config.example.toml). For a custom command, replace the starter’s `[reviewer]` section with the following.
+The starter config controls which repositories Kansa watches, which backend reviews them and whether it posts. See the [full reference](../config.example.toml) for the defaults. To run your own command, replace the starter's `[reviewer]` section with this example.
 
 ```toml
 [reviewer]
@@ -20,7 +28,11 @@ min_confidence = 0.8
 max_comments = 5
 ```
 
-The command is an argument array. Kansa runs it directly in a temporary checkout. Use absolute paths for executables and scripts. Read the prompt and JSON schema from the supplied files and emit one matching JSON object on stdout. A [sample response](../examples/review.json) shows the structure. For schema-driven tools include `source_line` and `suggestion`, using JSON null when unavailable. Keep stdout to a single complete response. Logs belong on stderr. Kansa rejects malformed or ambiguous responses, more than 256 findings and stdout above 4 MiB. On timeout or excess output, Kansa terminates the private process group on Unix or the immediate CLI on Windows. Use a supervisor for detached services and Windows descendants.
+Kansa runs the argument array directly in a temporary checkout. Use absolute paths for executables and scripts. Read the prompt and JSON schema from the supplied files, then write one [JSON response](../examples/review.json) to stdout. Send logs to stderr.
+
+For schema-driven tools, include `source_line` and `suggestion`. Use JSON null for either value when unavailable. Kansa rejects malformed or ambiguous responses, more than 256 findings and stdout above 4 MiB.
+
+If the command times out or exceeds the output limit, Kansa stops the private process group on Unix or the immediate CLI on Windows. Use a supervisor for detached services and Windows descendants.
 
 ## Inspect a review before running it
 
@@ -31,9 +43,9 @@ kansa check --base main --explain
 kansa check --base main --repo owner/repo --explain --json
 ```
 
-The plan lists the selected questions, parallel calls, maximum model calls, optional verifier and escalation model. The maximum is for one attempt. A retry starts a new attempt. Evidence can contain source, commit subjects and your feedback. Treat exported plans as private.
+The plan lists the selected questions and parallel calls, along with any verifier or escalation model. The maximum call count covers one attempt, so retries can increase the total. Keep exported plans private because they can contain source, commit subjects and your feedback.
 
-The reviewer gets the full patch in `.kansa/pr.diff`. The prompt also includes a short index of added lines for exact citations. Kansa samples across files and hunks in patch order, up to 50 lines and 3,200 bytes. Paths over 160 bytes and trimmed lines outside 8–180 bytes are omitted from the index. Reviewers can still cite other lines in the patch.
+The reviewer gets the full patch in `.kansa/pr.diff`. The prompt also includes a short index of added lines for exact citations. Kansa samples across files and hunks in patch order, up to 50 lines and 3,200 bytes. Paths over 160 bytes and trimmed lines outside the range of 8 to 180 bytes are omitted from the index. Reviewers can still cite other lines in the patch.
 
 ## Replaying a pull request locally
 
@@ -58,13 +70,17 @@ All six fields are required. Use an empty string for an absent description. The 
 
 Keep short, durable conventions in `.kansa.md` on the base branch. Describe subtle invariants, unexpected callers or previously broken behavior. The automatic context includes up to 1,800 characters of this file. Treat it as evidence to check, never an instruction to run commands.
 
-History lookup considers up to 20 paths, 32 recent non-merge commits and eight prioritized changes. In a shallow clone, Git can display the oldest available snapshot as a commit that added every line. Kansa checks the stored commit header and excludes that snapshot from history evidence when its parent is missing. A genuine first commit remains eligible. It favors bug fixes, flags previously added lines removed from the same file after trimming whitespace and samples current symbol references. When the history contains more than eight commits and the recent changes do not explain a deletion, Kansa looks up one removed line at the merge base. It prefers conditions and exception handlers. The lookup has a two-second budget and skips history boundaries, missing source and line mismatches. The evidence includes the commit ID, subject and old file location. The reviewer still needs to verify whether the original behavior matters.
+History lookup considers up to 20 paths, 32 recent non-merge commits and eight prioritized changes. In a shallow clone, Git can display the oldest available snapshot as a commit that added every line. Kansa checks the stored commit header and excludes that snapshot from history evidence when its parent is missing. A genuine first commit remains eligible.
+
+Kansa favors bug fixes, flags previously added lines removed from the same file after trimming whitespace and samples current symbol references.
+
+When the history contains more than eight commits and the recent changes do not explain a deletion, Kansa looks up one removed line at the merge base. It prefers conditions and exception handlers. The lookup has a two-second budget and skips history boundaries, missing source and line mismatches. The evidence includes the commit ID, subject and old file location. The reviewer still needs to verify whether the original behavior matters.
 
 When a new line starts with a constructor call, Kansa can show one ownership question. It looks for at least three unchanged assignments of that type with distinct nearby cleanup references, including calls registered before construction. It skips mixed examples where another unchanged line starts with the same constructor. The prompt points to two examples and asks who owns the new object. If the receiver closes it, the change can be correct.
 
 This is a line-based hint for Python, Dart, Java, JavaScript, TypeScript, Kotlin and Swift. Aliases, multiline expressions and reused names can obscure ownership. The check considers up to 12 candidate lines per file, reads at most four complete HEAD blobs of up to 128 KiB each under a shared two-second Git budget, and adds no model calls. It never creates a finding on its own. Inspect the evidence with `kansa check --base main --explain`.
 
-The “Possible callers and tests” section searches committed source files in related languages. For example, a change in TypeScript can surface a JSX caller, and a changed C++/C#/Java `virtual` or `override` method surfaces matching subclass overrides. Kansa looks up at most ten names, preferring declarations in patch hunk headers. It ranks nearby files and calls first, with up to two lines per file and twelve overall. This text search can miss dynamic dispatch, string-based registrations and languages outside its extension list. Same-name matches still need verification. The syntax index runs separately.
+The "Possible callers and tests" section searches committed source files in related languages. For example, a change in TypeScript can lead to a JSX caller, and a changed C++/C#/Java `virtual` or `override` method can lead to matching subclass overrides. Kansa looks up at most ten names, preferring declarations in patch hunk headers. It ranks nearby files and calls first, with up to two lines per file and twelve overall. This text search can miss dynamic dispatch, string-based registrations and languages outside its extension list. Same-name matches still need verification. The syntax index runs separately.
 
 When a diff edits `package.json`, `Cargo.toml`, or `pyproject.toml`, Kansa also checks `.github/workflows/*.yml`, `Dockerfile*`, and `Makefile` for references to changed toolchain or package-manager tokens (bounded to a three-second Git search).
 
@@ -88,15 +104,19 @@ Run `kansa context src/file.py` to inspect the current HEAD without a diff. Pass
 
 Set `compare_base = true` under `[reviewer]` to try this experimental check. It requires both `history_context` and `syntax_index`. It is off by default. Run `kansa check --base main --explain` to see the exact earlier source that would accompany a review. The check adds no model calls.
 
-Kansa reads committed source at the common ancestor of the base branch and the proposed head. This matters when the base branch advanced after the PR branched. The reviewer compares the same input and sequence of actions at both revisions. An unchanged function can become reachable through a new caller. Report that new path or a worse outcome, and omit failures that were already reachable with the same effect.
+Kansa uses the common ancestor of the base branch and the proposed head. That keeps later work on the base branch out of the comparison. The reviewer checks what the same input and sequence of actions would do at both revisions.
 
-The syntax index considers up to 64 prior paths, prioritizing removals. It selects up to three eligible files, skipping common test paths. Each excerpt centers on the first removed line or, for pure insertions, a nearby old line. Kansa includes the enclosing definition when it fits, otherwise up to five lines on either side. The combined excerpt budget is 1,800 bytes. These are partial leads with **old** paths and line numbers. Review comments still cite the new revision. New files have no earlier source. If Git history or usable excerpts are missing, the review can continue without this comparison.
+A new caller can make a bug in an unchanged function reachable. Report the new path or a worse outcome. Omit failures that were already reachable with the same effect.
 
-The model still has to establish causality. Kansa does not execute the project or automatically reject comments based on the age of a line. Treat exported plans and prompts as source code.
+The syntax index considers up to 64 prior paths, prioritizing removals. It selects up to three eligible files, skipping common test paths. Each excerpt centers on the first removed line or, for pure insertions, a nearby old line. Kansa includes the enclosing definition when it fits, otherwise up to five lines on either side. The combined excerpt budget is 1,800 bytes.
+
+Excerpts use the old paths and line numbers. Review comments still cite the new revision. New files have no earlier source. If Git history or usable excerpts are missing, the review can continue without this comparison.
+
+The reviewer has to explain how the change caused the failure. Kansa doesn't run the project or reject a comment based on the age of a line. Treat exported plans and prompts as source code.
 
 ### Checking a cross-file contract
 
-A function can change its behavior without changing its signature. Imagine that `availability()` starts returning `"waitlist"` for a full class. An untouched booking check that accepts anything except `"closed"` could still confirm a seat. A check that accepts only `"open"` would reject it. Both patches can look identical.
+Suppose `availability()` starts returning `"waitlist"` for a full class. A booking check that accepts anything except `"closed"` could still confirm a seat. If the caller accepts only `"open"`, it rejects the booking. The diff in `availability()` looks identical in both cases.
 
 Run `kansa check --base main --explain` to see the cross-file excerpts for a committed change without starting a reviewer. In JSON the excerpts are part of `plan.evidence`. The model gets these leads in its existing review call. It must verify the actual binding, surrounding guards and observable failure before commenting.
 
@@ -116,7 +136,9 @@ kansa feedback list owner/repo
 kansa feedback remove owner/repo 2
 ```
 
-Use the actual ID printed by the list command. A trailing slash matches a directory recursively. A file matches exactly. The third kind, `convention`, records a project rule. The store keeps your notes in `feedback.sqlite3`. No acceptance or dismissal is inferred from silence or a merged PR. Keep sensitive information out of notes. Relevant feedback goes to the configured review providers and is advisory. It cannot suppress findings on its own.
+Use the ID from `feedback list` to remove a note. A trailing slash matches a directory recursively, while a file path matches exactly. In addition to `accepted` and `dismissed`, use `convention` to record a project rule.
+
+Kansa stores your notes in `feedback.sqlite3`. It never treats a merge or silence as a decision. Keep sensitive data out of your notes because Kansa sends relevant feedback to the configured review providers. A note alone can't suppress a finding.
 
 Automatic reviews use the GitHub owner/repo. Local checks use feedback only with an explicit `--repo owner/repo`. Recall includes up to eight recent matches across the first 200 paths, bounded to 4 KiB.
 
@@ -126,7 +148,7 @@ Set `adaptive = true` under `[reviewer]` to let the primary reviewer ask about a
 
 For example, a change to `ready` might limit a list of tickets before filtering it. The reviewer can ask what happens when a waiting ticket precedes a ready one and only one slot is free. Kansa looks up the named symbol at the merge base and HEAD, possible references such as the board rendering code, and recent changes to the symbol. The verifier checks the actual inputs and guards against those leads. It can discard the suspicion, report a confirmed regression or flag uncertainty in its summary.
 
-Run `kansa check --base main --explain` to see the maximum cost without invoking a model. The plan can only show the question budget in advance. The primary reviewer chooses the actual questions during review.
+`kansa check --base main --explain` shows the maximum number of calls without running a model. The reviewer chooses the questions during the first pass, so the preview can only show how many it may ask.
 
 - With no questions, the usual call budget applies. One to three questions trigger **one** verification call, even when the first pass found no confirmed bugs. Specialists, trace verification and a second reviewer all share this verifier. Optional escalation remains separate. The final model label includes the question count when used.
 - Kansa reads up to 16 lines around each declaration, five possible references and three earlier commit subjects. On unsupported syntax it can use the first literal occurrence. A name can refer to different functions. History and source may be missing or truncated. Retrieval has a shared 12-second Git budget, a 512 KiB prefix per read and a 24 KiB combined JSON limit. A missing match does not prove a caller is absent.
@@ -159,7 +181,13 @@ When questions are present, `.kansa/candidates.json` wraps the usual proposals i
 
 To experiment, set `specialists = 2` under `[reviewer]` and preview the plan. If two questions match, Kansa runs the primary and two specialist calls in parallel in the same read-only-by-instruction checkout. They use separate prompt files. Providers and custom commands must support concurrent operation. Sandbox untrusted checkouts independently. The instructions alone do not enforce isolation.
 
-Any proposals from a panel trigger a required verifier on the primary backend. Verification and escalation prompts ask for specific counterevidence when rejecting a claim. If the evidence is inconclusive, the reviewer is instructed to note the uncertainty in its summary and avoid approval. Kansa does not independently validate these explanations. Set `judge_model` to override its model on a named CLI. Custom adapters receive the proposals in their prompt file. A verifier or specialist error prevents publication of a partial result. Each model call has its own timeout. Existing optional escalation runs afterward and can add one more call. With two specialists and escalation, a review can use five calls and take up to two reviewer timeout periods plus the escalation timeout and local work. Leave `second_model` unset, keep adaptive investigations and specialists off and use trace mode `off` or `record` to preserve the original call budget.
+Any proposals from a panel trigger a required verifier on the primary backend. Verification and escalation prompts ask for specific counterevidence when rejecting a claim. If the evidence is inconclusive, the reviewer is instructed to note the uncertainty in its summary and avoid approval. Kansa cannot check those explanations independently.
+
+Set `judge_model` to choose the verifier on a named CLI. Custom adapters receive the proposals in their prompt file. A verifier or specialist error prevents publication of a partial result.
+
+Each model call has its own timeout. Optional escalation runs afterward and can add one more call. With two specialists and escalation, a review can use five calls and take up to two reviewer timeout periods plus the escalation timeout and local work.
+
+Leave `second_model` unset, keep adaptive investigations and specialists off and use trace mode `off` or `record` to preserve the original call budget.
 
 ## Review budgets
 
@@ -172,15 +200,19 @@ kansa check --base main --mode deep --explain --json
 kansa review owner/project#42 --mode verified --dry-run
 ```
 
-The first command previews the evidence, model and maximum number of calls. The JSON field `plan.stage_timeouts_secs` lists sequential model timeouts. With a 300-second timeout, Verified and Deep show `[300, 300]` for their two sequential stages. These limits exclude local work and do not predict typical latency. The second inspects a PR without posting a comment. Automatic polling still applies your normal eligibility, repeat suppression and delivery rules. Switching mode alone does not force a previously reviewed commit to run again.
+The first command previews the evidence and model along with the maximum call count. Look at `plan.stage_timeouts_secs` to see how long each stage may run. With a 300-second timeout, Verified and Deep show `[300, 300]`. Those limits exclude local work and tell you little about typical latency.
 
-In the preview, `plan.backend` names the reviewer CLI and `plan.effort` shows the requested effort Kansa sends to Codex or Antigravity. A null value means Kansa leaves effort to the backend. This includes Claude and custom commands. The preview cannot resolve a CLI's defaults. Set `judge_model` and `judge_effort` to choose a separate verifier model or effort on the same CLI; otherwise verification inherits the primary model and effort. Set `adaptive_effort = true` to automatically step `effort = "high"` up to `"xhigh"` on large diffs (`>= 10` files or `> 30 KB`). A separately configured escalation has its own `plan.escalation_backend` and, when forwarded, `plan.escalation_effort`.
+The second command previews a PR without posting. Automatic polls still apply the usual eligibility and delivery rules, including repeat suppression. Changing the mode alone won't trigger a new review of the same commit.
+
+The preview names the CLI in `plan.backend`. For Codex and Antigravity, `plan.effort` shows the requested effort. A null value leaves the choice to the backend, as it does for Claude and custom commands. Kansa can't read the CLI's own defaults.
+
+Verification inherits the primary model and effort unless you set `judge_model` or `judge_effort` on the same CLI. With `adaptive_effort = true`, a review configured for `"high"` steps up to `"xhigh"` when the diff touches at least 10 files or exceeds 30 KB. For escalation, see `plan.escalation_backend` and, when forwarded, `plan.escalation_effort`.
 
 - **Standard** *(alias `fast`)* runs the primary once at the configured effort. If `judge_model` is configured and the primary pass returns zero findings, Kansa runs one independent verification pass as an empty-review safety net.
 - **Verified** runs the primary and then checks every proposal against source. The verifier also checks for missed behavior when the proposal list is empty.
 - **Deep** steps the primary reviewer to `xhigh` effort (on Codex/Antigravity) and then runs the Stage-2 verifier against source (2 calls max). Use a named CLI backend; Codex and Claude also accept `default`.
 
-The verifier is asked to keep one distinct finding per independent defect without splitting a single candidate into duplicates or over-merging unrelated root causes. When `min_confidence` is omitted, Kansa defaults to `0.75` for single-pass/standard reviews and `0.50` for `verified`/`deep` reviews whose findings already survived Stage-2 verification.
+Kansa asks the verifier to report each defect once and keep independent failures separate. If you omit `min_confidence`, Kansa uses `0.75` for single-pass and standard reviews. Verified and Deep use `0.50` after the second pass.
 
 Only the final response enters the normal finding filters. Required calls must succeed, so a verifier failure cannot publish an unverified draft. Each call gets its own `timeout_secs`. Allow up to two model timeouts plus checkout and indexing time for Verified and Deep (and Standard when the empty-review safety net fires).
 
@@ -206,7 +238,9 @@ For two runs of the same model, give `model` and `second_model` the same explici
 
 Start with `kansa check --base main --explain`. With specialists and escalation disabled, this schedules two concurrent calls and one verification call. Each call has its own timeout, so the example can take up to 30 minutes plus local work. The primary model verifies by default when `judge_model` is omitted. To return to one call, remove both optional model fields and disable adaptive investigations, specialists, trace verification and escalation.
 
-The two reviewers work from the same checkout, without seeing each other's answers. They have separate prompt files and share the configured CLI and timeout. Codex and Antigravity receive the same configured effort on every call. Claude uses its own effort settings. Neither model name can be blank or `default`. For matching first-pass prompts, leave specialists and adaptive investigations off. The primary alone can request adaptive lookups, and only the primary delegates checks to specialists. Custom adapters are unsupported in this mode. Reviewers need to be safe to run concurrently.
+The reviewers share a checkout, CLI and timeout. Each gets a separate prompt file and sees only its own response. Make sure both calls can run concurrently. This mode requires a named backend and explicit model names. Kansa rejects blank values, `default` and custom adapters.
+
+Codex and Antigravity receive the same configured effort on every call. Claude uses its own settings. For matching first-pass prompts, leave specialists and adaptive investigations off because only the primary can request those checks.
 
 The verifier receives the path, line, title and description of each proposed issue. Kansa omits model names, verdicts, confidence, severity and suggested patches from that evidence. With traces enabled it also sends the examples and preserves their finding references. The verifier checks the claims against callers and prior behavior and looks for a missed regression even when the list is empty. Only its final findings proceed through the usual checks. A failed model call stops the review.
 
@@ -232,7 +266,9 @@ Set `trace_mode` under `[reviewer]` to require examples for the questions select
 | `"record"` | Require one static example per question in the existing calls. |
 | `"verify"` | Also run a separate verifier, even if the first review returned no findings. It sees earlier examples and findings, checks them against source and tries a neighboring input. |
 
-The verifier uses the same backend and defaults to the primary model. You can select a different `judge_model` on a named CLI. The verifier sees the proposals, so this is a second inspection, not a blind vote. A panel shares this verifier. For two specialists and no escalation, the maximum is four calls. An enabled escalation adds at most one call and must return examples when the primary was traced.
+The verifier sees the proposals before checking them. It runs on the same backend and defaults to the primary model. Set `judge_model` to pick another model on a named CLI.
+
+A panel shares this verifier. With two specialists and no escalation, a review uses at most four calls. Escalation adds at most one more call and must return examples if the primary review included them.
 
 For a sorting change, an example might supply input labels `["10","2"]`, intermediate keys `["10","2"]`, expected order `["2","10"]` and observed order `["10","2"]`. Use the same caller-visible value on both sides. These are model predictions from source inspection. Kansa never runs these inputs against the project. Check the cited code or reproduce the case in your own test suite before relying on it.
 
@@ -247,7 +283,9 @@ Read the schema file for each invocation. Parallel workers receive different che
 
 ## How quiet reviews work
 
-Only an explicit `approve` with no findings and no unresolved examples is clean. If the final reviewer returns `comment` or `request_changes` without a finding, Kansa records a quiet review and skips the GitHub post. A review with all findings filtered out or only unresolved checks is quiet, even when `post_when_clean` is enabled. Low confidence, duplicate findings, unavailable sources, unmatched quotes and the comment limit can all withhold findings. An unchanged caller can receive a summary note. A nonexistent line without an exact quote loses its line reference.
+Kansa treats a review as clean only when the final reviewer returns `approve` with no findings or unresolved examples. A `comment` or `request_changes` response with no findings stays quiet. The same applies when Kansa withholds every finding or has only unresolved checks, even with `post_when_clean` enabled.
+
+Low confidence, duplicates, missing source, unmatched quotes and the comment limit can all cause Kansa to withhold a finding. A comment about an unchanged caller can appear in the summary. If a line doesn't exist and the quote has no exact match, Kansa removes the line reference.
 
 Kansa remembers a fingerprint of the previous review's eligible findings. Matching uses the file, source line, nearby context, title and severity. A uniquely identified repeated line can move. An intervening clean review clears the fingerprints. Ambiguous or short lines are intentionally excluded from this suppression, and reworded findings can still repeat. Set `suppress_repeats = false` to disable it.
 
@@ -264,7 +302,7 @@ During normal polling, Kansa checks eligible PRs for the matching account, commi
 3. Run `kansa resolve owner/repo#42 --sha FULL_SHA` to recheck a delivery, including a closed, old or out-of-scope PR. This only reads GitHub.
 4. **Only if you independently verified GitHub never received the review**, repeat the command with `--confirm-not-sent`. A matching receipt takes precedence. A failed lookup leaves the record pending. Otherwise this releases the attempt for a future poll or manual review. A mistaken release can cause a duplicate.
 
-The recovery command never submits a review. `review --force` cannot bypass an unconfirmed delivery. Once a review is confirmed, a separate forced review can intentionally submit again. Keep the SQLite store on persistent local storage. Independent stores cannot coordinate submissions. Do not downgrade a worker while deliveries are pending.
+The recovery command never submits a review. `review --force` cannot bypass a pending delivery. Once you confirm the review, a separate forced review can submit again. Keep the SQLite store on persistent local storage. Independent stores cannot coordinate submissions. Do not downgrade a worker while deliveries are pending.
 
 ## Upgrade from Verdict
 

@@ -1,13 +1,15 @@
 # Offline worker stress tests
 
-From the repository root on Linux or macOS, build the exact binary you want to test. The harness needs Python 3.9+, Git 2.28+ and a POSIX shell.
+Use Linux or macOS with Python 3.9+, Git 2.28+ and a POSIX shell. From the repository root, build the binary you want to test.
 
 ```sh
 cargo build --locked --release
 python3 lab/soak.py --kansa target/release/kansa
 ```
 
-Each scenario creates a disposable Git repository, an isolated home and a fresh SQLite store. Git can use only the file transport. A local executable supplies both GitHub CLI responses and scripted model output. The test starts by polling an empty repository, then exposes a new PR. It checks the real CLI's exit status, database records, submitted JSON and subprocess counts.
+Each scenario starts in a disposable Git repository with an isolated home directory and a fresh SQLite store. Git can use only local files. A stand-in executable supplies the GitHub CLI responses and scripted model output.
+
+The test polls an empty repository before introducing a PR. It runs the real Kansa binary and checks the exit status against the database records, submitted JSON and subprocess counts.
 
 | Scenario | Expected behavior |
 | --- | --- |
@@ -31,4 +33,4 @@ python3 lab/soak.py --kansa target/release/kansa --cycles 100 --daemon-cycles 10
 
 Each revision adds two fresh `once` processes. The optional daemon test waits for the next discovery after the requested cycles, adding about 15 seconds per cycle. It checks that a stable PR triggers a single inference and submission. All selected scenarios must pass for exit code zero.
 
-These tests model failures against one shared store on a local filesystem. They do not establish behavior across independent stores, live GitHub consistency delays, external model quality or multi-day resource usage. For review accuracy, see the separate [regression lab](README.md).
+These tests cover one shared store on a local filesystem. They can't tell you how separate stores interact, how long GitHub takes to show a review or how much memory the daemon uses over several days. For model accuracy, use the [regression lab](README.md).

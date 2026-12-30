@@ -27,16 +27,18 @@
 
 ## Updating the landing page
 
-Keep the note below the chart explaining how the internal sample and judges differ from [Validation Bench](https://validationbench.com/#leaderboard). When publishing new internal results, commit the report and per-PR counts first. Update the revision, report links, sample and counts in [Methodology](../site/index.html) and the internal counts in [site.js](../site/site.js), including the P0/P1 total. Check both F1 scores in the table against the unrounded counts.
+Keep the note below the chart explaining how our sample and judges differ from [Validation Bench](https://validationbench.com/#leaderboard). Before changing an internal score, commit the report and per-PR counts. Link [Methodology](../site/index.html) to that revision and update the sample and review settings.
 
-To refresh the published scores, update the Greptile and base model rows in the same script. Use the highest tested effort for Astra 6.3, Fable 5.2 and Gemini 4 Neon and record each setting in Methodology. Check the sample size, benchmark version and snapshot date on the page. Once Greptile publishes a Kansa result, replace the pending note with a direct link.
+Use the counts in [site.js](../site/site.js) to calculate Kansa's scores. Check both F1 values in the table against the unrounded counts and confirm that each chart metric sorts from highest to lowest.
+
+When refreshing the published rows, record the sample size, benchmark version and date. Use the highest tested effort for each base model and include the setting in Methodology. Once Greptile publishes an official Kansa result, replace the pending note with a direct link.
 
 ## Suggested announcement
 
-I built Kansa, an open-source code reviewer that uses your existing AI CLI. It follows changes into callers and Git history to catch bugs outside the diff.
+I built Kansa to catch bugs in files I didn't edit. It uses your AI CLI to follow a change into its callers and look up earlier fixes in Git history.
 
-In my local test on 25 PRs, Kansa found 79 of 167 labeled issues. Stock Codex found 74. Kansa also took longer. I published the settings and per-PR counts so you can judge the difference.
+I ran Kansa and stock Codex on the same 25 pull requests. Kansa found 79 of 167 labeled issues and Codex found 74. The median review took about 25 seconds longer with Kansa. I published the settings and counts for each PR.
 
-Try `kansa demo` without an account, then run it on a change you know well. I’d love to see what it misses.
+You can try `kansa demo` without an account. If you run it on a change you know well, I'd love to hear what it missed.
 
 https://github.com/kaimorales/kansa

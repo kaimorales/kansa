@@ -1,11 +1,11 @@
-# Example configuration for kansa
+# Example configuration for Kansa
 # Copy to:
 #   Windows: %APPDATA%\kansa\config.toml
 #   macOS:   ~/Library/Application Support/kansa/config.toml
 #   Linux:   ~/.config/kansa/config.toml
 
 [github]
-# GitHub users and/or organizations whose repositories you want reviewed.
+# Review repositories owned by these GitHub users or organizations.
 owners = ["your-username"]
 
 # Limit automatic review to these owner/repository names. Empty watches all eligible repos.
@@ -33,11 +33,11 @@ poll_interval_secs = 60
 # Only review PRs updated within this window (prevents reviewing stale PRs).
 max_pr_age_hours = 72
 
-# Cap reviews per poll cycle to keep bursts gentle on rate limits.
+# Limit the number of reviews a single poll can start.
 max_reviews_per_poll = 3
 
-# On a brand-new database, mark all currently-open PR head SHAs as seeded
-# so kansa only reviews NEW PRs and NEW pushes going forward.
+# On the first complete scan, record the heads of eligible open PRs.
+# Kansa then reviews new PRs and later pushes.
 seed_existing_on_first_run = true
 
 # Skip massive generated diffs above this byte threshold (0 disables this skip, 64 MiB process cap).
@@ -59,7 +59,7 @@ backend = "agy"
 # Path to the CLI binary (e.g. "agy" or full path on Windows).
 bin = "agy"
 
-# Primary model (fast, high-headroom model for every PR push).
+# Model to use for the first review.
 model = "gemini-helium"
 
 # Optional fixed per-PR budget:
@@ -84,7 +84,7 @@ timeout_secs = 300
 # Unset defaults to 0.75 in single-pass reviews and 0.50 in verified/deep modes.
 min_confidence = 0.75
 
-# Cap inline comments per review to avoid wall-of-text spam.
+# Limit the number of comments per review.
 max_comments = 10
 
 # Maximum failed model attempts per (repo, pr, head_sha). Transport errors do not count.
@@ -137,7 +137,7 @@ specialists = 0
 # judge_model = "gpt-6.2-sol"
 # judge_effort = "high"
 
-# Preview only. Print the review without posting it.
+# Set to true to print the review without posting it.
 dry_run = false
 
 # Optional extra repo-agnostic instructions appended to the review prompt.

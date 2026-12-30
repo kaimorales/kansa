@@ -1,12 +1,12 @@
 name: Bug report
-description: Report a bug or unexpected behavior in kansa
+description: Report a bug or unexpected behavior in Kansa
 labels: ["bug"]
 body:
   - type: textarea
     id: summary
     attributes:
       label: What happened
-      description: Describe the actual behavior and what you expected instead.
+      description: What did you expect Kansa to do, and what happened when you ran it?
     validations:
       required: true
 
@@ -14,7 +14,7 @@ body:
     id: repro
     attributes:
       label: Steps to reproduce
-      description: Include the exact command (for example `kansa once` or `kansa review owner/repo#123 --dry-run`) and any relevant config snippet with secrets/tokens removed.
+      description: Include the exact command you ran, such as `kansa review owner/repo#123 --dry-run`. Remove secrets from any config you share.
     validations:
       required: true
 
@@ -22,7 +22,7 @@ body:
     id: logs
     attributes:
       label: Logs or error output
-      description: Optional. Redact tokens, credentials, and private repository details.
+      description: Remove credentials and private repository details before pasting output.
       render: text
 
   - type: input

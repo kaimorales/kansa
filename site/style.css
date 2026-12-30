@@ -54,7 +54,7 @@ nav, footer, .note {
 nav { gap: 16px; font-size: 14px; color: var(--ink); }
 a, button { color: inherit; background: none; text-underline-offset: .22em; }
 a { text-decoration-thickness: 1px; }
-header a, footer a, .actions a, .note a { text-decoration: none; }
+header a, footer a, .actions a { text-decoration: none; }
 a:hover { text-decoration: underline; }
 :focus-visible { outline: 2px solid var(--ink); outline-offset: 4px; border-radius: 4px; }
 [tabindex="-1"]:focus { outline: none; }
@@ -112,12 +112,13 @@ h2 { font-size: 22px; line-height: 1.3; letter-spacing: -.012em; }
 .internal > :first-child::after { content: "*"; margin-left: 2px; }
 .metric-info { font: 400 12px/1.55 var(--ui); color: var(--dim); margin: 12px 0 16px; }
 .note { border-top: 1px solid var(--rule); padding-top: 16px; text-wrap: pretty; }
-.note a { display: inline-flex; align-items: center; gap: 5px; color: var(--ink); white-space: nowrap; }
-.note svg { width: 14px; height: 14px; color: var(--accent); transition: transform 150ms; }
-.note a:hover svg { transform: translateX(2px); }
+.note a { color: var(--ink); text-decoration-color: var(--dim); }
+.note a:hover { text-decoration-color: var(--ink); }
 footer { gap: 20px; margin-top: auto; padding: 20px 0 28px; }
 footer a:first-child { margin-right: auto; }
-article h2 { margin-top: 36px; }
+article h2 { margin-top: 40px; }
+article { overflow-wrap: anywhere; }
+article td small { color: var(--dim); font: 400 12px/1.6 var(--ui); }
 article p { max-width: 66ch; margin-top: 12px; }
 article a { text-decoration-color: var(--dim); }
 article a:hover { text-decoration-color: var(--accent); }
@@ -125,8 +126,9 @@ code, td { font: 400 12px/1.667 var(--mono); }
 table { width: 100%; margin-block: 20px; font: 400 13px/1.55 var(--ui); border-collapse: collapse; }
 td, th { border-bottom: 1px solid var(--rule); padding: 10px 0; font-weight: 400; text-align: right; }
 th:first-child { text-align: left; }
+th + th, td { padding-left: 8px; }
 thead { color: var(--dim); }
-.links { margin-top: 24px; gap: 20px; }
+.links { margin-top: 24px; flex-wrap: wrap; gap: 8px 20px; }
 @media (max-width: 600px) {
   .page { font-size: 15px; padding: 12px 20px 0; }
   .brand img { width: 81px; height: auto; }
@@ -139,6 +141,7 @@ thead { color: var(--dim); }
   .metrics { justify-content: space-between; margin: 10px -6px 0; gap: 0; }
   .metrics button { font-size: 12px; padding-inline: 6px; }
   h2 { font-size: 20px; }
+  article td small { display: block; font-size: 11px; }
   #chart li { grid-template-columns: 109px minmax(0, 1fr) 52px; gap: 9px; font-size: 13px; }
   #chart li > :last-child { font-size: 12px; }
   .track { height: 7px; }

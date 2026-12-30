@@ -1,20 +1,18 @@
 const theme = document.querySelector('.theme');
 const page = document.querySelector('.page');
-const system = matchMedia('(prefers-color-scheme: dark)');
 
 function applyTheme(dark) {
   page.dataset.theme = dark ? 'dark' : 'light';
   theme.setAttribute('aria-pressed', String(dark));
 }
 
-applyTheme(system.matches);
+applyTheme(false);
 theme.hidden = false;
 theme.onclick = () => applyTheme(page.dataset.theme !== 'dark');
-system.onchange = event => applyTheme(event.matches);
 
 function showPage() {
   const method = location.hash === '#methodology';
-  document.title = method ? 'Methodology — Kansa' : 'Kansa — Open-source code review';
+  document.title = method ? 'Methodology | Kansa' : 'Kansa | Open-source code review';
   if (location.hash) document.querySelector(method ? '#methodology' : '#home').focus({preventScroll: true});
   window.scrollTo(0, 0);
 }
@@ -45,9 +43,9 @@ const published = [
 
 const metrics = {
   f1: 'F1 is the harmonic mean of P0/P1 recall and judged precision.',
-  recall: 'P0/P1 recall measures the share of critical and high-priority issues found.',
-  precision: 'Judged precision credits comments that match labeled issues or pass both model judges.',
-  strict: 'Strict precision counts only comments credited against the reference issues.',
+  recall: 'P0/P1 recall is the share of the highest-priority bugs each reviewer found.',
+  precision: 'Precision counts comments that matched a label or that both judges accepted after checking the code.',
+  strict: 'Strict precision counts only comments that earned credit for a labeled bug.',
 };
 
 const selector = document.querySelector('.metrics');
@@ -56,7 +54,8 @@ function showMetric(button) {
   const metric = button.dataset.score;
   for (const option of selector.children) option.setAttribute('aria-pressed', option === button);
   chart.setAttribute('aria-label', button.textContent + ' scores');
-  const items = [kansa, ...published].map(row => {
+  const ranked = [kansa, ...published].sort((a, b) => b[metric] - a[metric]);
+  const items = ranked.map(row => {
     const item = document.createElement('li');
     const label = document.createElement('span');
     const track = document.createElement('span');

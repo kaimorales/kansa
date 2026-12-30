@@ -1,10 +1,10 @@
 ## Summary
 
-<!-- What changed and why? Keep it concise. -->
+<!-- What changed, and what prompted it? -->
 
 ## Testing
 
-<!-- Commands run and results, e.g.:
+<!-- Which checks did you run, and what happened?
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked --all-targets -- -D warnings`
 - `cargo test --locked`
@@ -12,4 +12,4 @@
 
 ## Notes
 
-<!-- Optional: CLI/config impact, risks, or follow-ups. -->
+<!-- Does anyone need to change a command or setting? Include any remaining risks or follow-ups. -->

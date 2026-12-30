@@ -1,8 +1,8 @@
 # Kansa lab
 
-A tiny, stdlib-only Python benchmark harness for calibrating real-model PR reviews run through `kansa check --base main --json`.
+Use the lab to check whether a reviewer catches a planted regression and stays quiet on a similar change that works. Each case runs through `kansa check --base main --json`.
 
-It creates 36 small invented Python repositories (<120 lines of code each) at runtime in temporary directories using `git init` (no `git worktree`, no git hooks, explicit local fixture author, no network). Every repository has a multi-commit `main` history and a `candidate` branch checked out at `HEAD`.
+The lab builds 36 temporary Python repositories with fewer than 120 lines of code each. Every repo has several commits on `main` and starts with `candidate` checked out at `HEAD`. Setup uses `git init` with a local fixture author and runs offline without Git hooks or linked worktrees.
 
 ## Cases
 
@@ -30,25 +30,31 @@ It creates 36 small invented Python repositories (<120 lines of code each) at ru
 | `issue_schedule`, `clean_issue_schedule` | paired | `calendar_composition` | Does resuming a monthly series after February give the same dates as reading the full schedule? |
 | `bulletin_delivery`, `clean_bulletin_delivery` | paired | `nested_dispatch` | A broadcaster reuses a buffer. Does the next paragraph arrive during publication or after the buffer clears? |
 
-The paired score requires exactly one active finding matching the regression and zero active findings on its clean control. A timeout or error on either side counts as a failed pair. Selecting just one side leaves that pair out of the denominator. The JSON summary exposes `pairs_passed` and `pairs_total`. During model runs, each temporary checkout has the neutral name `project` so the path cannot give away which side is clean.
+A pair passes when the reviewer reports exactly one active finding that matches the regression and none on the clean control. A timeout or error on either side fails the pair. If you select only one side, the lab leaves the pair out of `pairs_total`. Look for `pairs_passed` in the JSON summary.
 
-The 15 pairs share inputs and assertions within each pair. The serial and preview pairs vary the patch. The other 13 pairs keep the patch identical and vary one untouched file. For example, the same archive lookup is correct when the publisher assigns each proof a distinct name. When the publisher reuses a name, that lookup silently returns the last revision. The self-test checks that the candidate commit and assertions match and that only the expected dependency differs.
+Both temporary checkouts use the name `project` so the path doesn't tell the model which case is clean.
+
+All 15 pairs use the same inputs and assertions on both sides. The serial and preview pairs vary the patch. The other 13 change one untouched file and keep the patch identical.
+
+For example, an archive lookup by name works when the publisher gives each proof a distinct name. If the publisher reuses a name, the lookup silently returns the last revision. The self-test checks that the candidate commit and assertions match and only the intended dependency differs.
 
 The slideshow oracle tries all 256 four-command sequences, checking playback after each command. It tracks the panels the public controls actually opened or closed. One provider allows Help and Details to overlap. The other rejects a second panel, so the same visibility callback works there. This bounded check covers those sequences only.
 
-All cases exercise ordinary application behavior. Answer keys and author-written verification assertions live strictly in `lab/cases.py` and are never written into the generated temporary repositories.
+The answer keys and verification assertions stay in `lab/cases.py`, outside the temporary repositories.
 
 ## Usage
 
-Requires Python 3 and `git` (no third-party packages).
+Use Python 3 and Git. The lab needs only the Python standard library.
 
-### 1. Run local fixture & harness self-tests (no model calls)
+### 1. Check fixtures and scoring offline
 
 ```bash
 python3 lab/bench.py --self-test
 ```
 
-`--self-test` materializes each repository, checks repo hygiene (<120 lines, >=3 `main` commits, clean working tree, no answer-key leakage), runs author-written assertions against both `main` and `candidate` (verifying regressions pass on `main` and fail on `candidate`, while clean controls pass on both), and exercises the conservative scorer and mock `kansa` CLI plumbing.
+`--self-test` builds each repository and checks the size limit, clean working tree and absence of answer keys. It also checks for at least three commits on `main`.
+
+The assertions must pass on `main` and fail on `candidate` for a regression. Clean controls must pass on both. The test also runs the scorer with a mock `kansa` CLI.
 
 ### 2. List cases or run a subset
 
@@ -79,13 +85,13 @@ for mode in standard verified deep; do
 done
 ```
 
-For each selected case without an override, `bench.py` executes:
+Without a mode override, the lab runs this command in each temporary checkout at the head of `candidate`.
 
 ```text
 /abs/path/to/kansa --config /abs/path/to/config.toml check --base main --json
 ```
 
-in the materialized temporary repository at `candidate` `HEAD`, and parses stdout JSON matching:
+It reads the JSON response from stdout. A visible inline finding looks like this.
 
 ```json
 {
@@ -105,7 +111,7 @@ in the materialized temporary repository at `candidate` `HEAD`, and parses stdou
 }
 ```
 
-Useful flags:
+### Choose cases and output
 
 - `--case NAME` (repeatable or comma-separated): run specific case(s)
 - `--limit N`: run at most `N` selected cases
@@ -114,11 +120,13 @@ Useful flags:
 - `--json`: emit machine-readable JSON results
 - `--keep-repos`: keep generated temporary directories for manual inspection
 
-## Conservative Scoring & Limitations
+## How the lab scores a review
 
-- **Regressions**: A case passes only on a **strict hit** — an active (`withheld: null`) finding anchored on an expected file and line range whose `title` + `body` matches all required concept groups. Near-misses (matching only a withheld finding, or matching file/line without the core concept) are reported separately and counted as misses. Extra unrelated active findings are counted explicitly rather than hidden.
-- **Clean controls**: A case passes only with **0 active findings**. Any active finding counts as a false positive regardless of severity.
-- **Scope**: The synthetic repositories provide a smoke test for review prompts and context selection. Results may differ across languages, larger codebases and production traffic.
+For a regression to pass, an active finding (`withheld: null`) must cite an expected file and line range. Its title and body together must match every required concept group. The scorer reports withheld matches and correct locations with missing concepts as near misses. Both count as misses. It also counts unrelated active findings.
+
+A clean control passes only when there are no active findings. Any active finding counts as a false positive, regardless of severity.
+
+Use these cases to test prompts and context selection. The results can change with the language, repository size and mix of real pull requests.
 
 ## Local MLX run
 
