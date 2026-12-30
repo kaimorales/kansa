@@ -9,7 +9,9 @@
 [![MIT](https://img.shields.io/badge/license-MIT-222e29)](LICENSE)
 [Review lab](lab/README.md) · [Configuration](config.example.toml) · [Contributing](CONTRIBUTING.md)
 
-Kansa uses your AI CLI to review a branch before you push or a GitHub pull request as it changes. It looks up callers and tests, then checks Git history for earlier fixes the patch might undo.
+Leave Kansa running to watch your GitHub repos. It uses your AI CLI to review new pull requests and follow-up pushes, then posts findings on the PR. You can also check a branch locally before you push.
+
+Kansa looks up callers and tests, then checks Git history for earlier fixes the patch might undo.
 
 You choose the checkout and reviewer. Kansa works with Codex, Claude Code, Antigravity or a custom command. Your provider may receive code and charge for usage.
 

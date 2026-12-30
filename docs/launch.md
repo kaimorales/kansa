@@ -22,16 +22,16 @@
 - [ ] Tag the tested commit `v0.2.0` only when ready to publish. Pushing a version tag triggers a public GitHub Release.
 - [ ] Download the Linux x86-64, Windows x86-64 and macOS arm64 assets, `LICENSES.txt` and `SHA256SUMS.txt`. Verify checksums and smoke-test the downloads on their target systems.
 - [ ] If publishing on crates.io, recheck the package name, inspect `cargo package --list` and run `cargo publish --dry-run --locked`. Add a registry install command only after publication.
-- [ ] Confirm that `https://github.com/kaimorales/kansa/releases/latest` serves Kansa binaries, then publish the contents of [site](../site/) as static files at `https://kansa.sh`. No build or server runtime is required. Test both actions and the Methodology link on the public domain.
+- [ ] Confirm that `https://github.com/kaimorales/kansa/releases/latest` serves Kansa binaries, then publish the contents of [site](../site/) as static files at `https://kansa.sh`. No build or server runtime is required. Test both actions, the How it works link and the confidence slider on the public domain.
 - [ ] Share the offline demo, benchmark limitations and GitHub link. Ask for small reproducible reports of missed bugs and incorrect findings. Keep any future official results separate.
 
 ## Updating the landing page
 
-Keep the note below the chart explaining how our sample and judges differ from [Validation Bench](https://validationbench.com/#leaderboard). Before changing an internal score, commit the report and per-PR counts. Link [Methodology](../site/index.html) to that revision and update the sample and review settings.
+Keep the note below the chart explaining how our sample and judges differ from [Validation Bench](https://validationbench.com/#leaderboard). Before changing an internal score, commit the report and per-PR counts. Link the [chart note](../site/index.html) to that report revision and update the sample size.
 
-Use the counts in [site.js](../site/site.js) to calculate Kansa's scores. Check both F1 values in the table against the unrounded counts and confirm that each chart metric sorts from highest to lowest.
+Use the counts in [site.js](../site/site.js) to calculate Kansa's scores. Check F1 against the unrounded counts in the report and confirm that each chart metric sorts from highest to lowest.
 
-When refreshing the published rows, record the sample size, benchmark version and date. Use the highest tested effort for each base model and include the setting in Methodology. Once Greptile publishes an official Kansa result, replace the pending note with a direct link.
+When refreshing the published rows, record the sample size, benchmark version and date. Use the highest tested effort for each base model. Keep the [leaderboard](https://validationbench.com/#leaderboard) and [benchmark repository](https://github.com/greptileai/validation-bench) linked under the chart. Once Greptile publishes an official Kansa result, replace the pending note with a direct link.
 
 ## Suggested announcement
 

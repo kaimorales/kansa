@@ -118,7 +118,6 @@ footer { gap: 20px; margin-top: auto; padding: 20px 0 28px; }
 footer a:first-child { margin-right: auto; }
 article h2 { margin-top: 40px; }
 article { overflow-wrap: anywhere; }
-article td small { color: var(--dim); font: 400 12px/1.6 var(--ui); }
 article p { max-width: 66ch; margin-top: 12px; }
 article a { text-decoration-color: var(--dim); }
 article a:hover { text-decoration-color: var(--accent); }
@@ -129,6 +128,75 @@ th:first-child { text-align: left; }
 th + th, td { padding-left: 8px; }
 thead { color: var(--dim); }
 .links { margin-top: 24px; flex-wrap: wrap; gap: 8px 20px; }
+/* Keep the connectors centered on the nodes as labels wrap. */
+.diagram {
+  --gap: clamp(12px, 5vw, 48px);
+  --wire: color-mix(in srgb, var(--ink) 42%, var(--canvas));
+  margin: 26px 0;
+  padding: 24px 16px;
+  background: radial-gradient(var(--rule) .75px, transparent 1px) center / 14px 14px;
+}
+.diagram-row { display: flex; gap: var(--gap); }
+.node {
+  flex: 1 1 0;
+  position: relative;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  min-width: 0;
+  padding: 13px 8px;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  background: var(--canvas);
+  font: 500 14px/1.4 var(--ui);
+  text-align: center;
+}
+.node svg { width: 20px; height: 20px; margin-bottom: 6px; }
+.node small, .example small {
+  display: block;
+  color: var(--dim);
+  font: 400 12px/1.5 var(--ui);
+  margin-top: 2px;
+}
+.hub { border-color: var(--ink); }
+.hub svg { color: var(--accent); }
+.architecture .diagram-row:first-child .node + .node::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  right: calc(100% + 1px);
+  width: var(--gap);
+  border-top: 1px solid var(--wire);
+}
+.branches { position: relative; height: 46px; margin-inline: calc((100% - 2 * var(--gap)) / 6); }
+.branches::before, .branches::after {
+  content: "";
+  position: absolute;
+  bottom: 0;
+  height: 50%;
+  inset-inline: 0;
+  border: 1px solid var(--wire);
+  border-bottom: 0;
+  border-radius: 6px 6px 0 0;
+}
+.branches::after {
+  top: 0;
+  left: 50%;
+  border: 0;
+  border-left: 1px solid var(--wire);
+  border-radius: 0;
+}
+.tools { max-width: calc((200% + var(--gap)) / 3); margin: auto; }
+.architecture .branches { margin-inline: calc((100% - var(--gap)) / 3); }
+.routing .hub { width: max-content; padding-inline: 24px; margin: auto; }
+.routing .branches::after { height: 100%; }
+.example { margin-top: 24px; font: 400 13px/1.5 var(--ui); }
+.threshold-control:not([hidden]) { display: flex; align-items: center; gap: 16px; }
+.threshold-control input { flex: 1; min-width: 0; margin: 0; height: 28px; accent-color: var(--accent); cursor: pointer; }
+.threshold-control output { width: 4ch; text-align: right; font: 13px var(--mono); }
+.example .withheld { color: var(--dim); }
+.example td:last-child { width: 14%; font-family: var(--ui); }
+.example th:first-child { width: 62%; }
 @media (max-width: 600px) {
   .page { font-size: 15px; padding: 12px 20px 0; }
   .brand img { width: 64px; height: auto; }
@@ -141,7 +209,15 @@ thead { color: var(--dim); }
   .metrics { margin: 10px -6px 0; gap: 8px; }
   .metrics button { font-size: 12px; padding-inline: 6px; }
   h2 { font-size: 20px; }
-  article td small { display: block; font-size: 11px; }
+  .diagram { padding: 16px 0; --gap: 12px; }
+  .node { font-size: 12px; text-wrap: balance; }
+  .node small, .example small { font-size: 11px; }
+  .tools { max-width: 84%; }
+  .architecture .branches { margin-inline: calc(29% - var(--gap) / 4); }
+  .example th:first-child { width: auto; }
+  .example td, .example thead th { white-space: nowrap; }
+  .example td:last-child { width: 9ch; }
+  .threshold-control:not([hidden]) { gap: 8px; }
   #chart li { grid-template-columns: 109px minmax(0, 1fr) 52px; gap: 9px; font-size: 13px; }
   #chart li > :last-child { font-size: 12px; }
   .track { height: 7px; }

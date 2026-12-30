@@ -12,14 +12,31 @@ theme.onclick = () => applyTheme(page.dataset.theme !== 'dark');
 
 function showPage() {
   const method = location.hash === '#methodology';
-  document.title = method ? 'Methodology | Kansa' : 'Kansa | Open-source AI code review';
+  document.title = method ? 'How Kansa works' : 'Kansa | Open-source AI code review';
   if (location.hash) document.querySelector(method ? '#methodology' : '#home').focus({preventScroll: true});
   window.scrollTo(0, 0);
 }
 window.addEventListener('hashchange', showPage);
 showPage();
 
-// Kansa counts from the pinned internal report in Methodology.
+// Replay the confidence check on the fixed findings from kansa demo.
+const threshold = document.querySelector('#threshold');
+const exampleRows = document.querySelectorAll('.example tbody tr');
+function filterExample() {
+  const minimum = threshold.valueAsNumber;
+  threshold.setAttribute('aria-valuetext', minimum + '%');
+  document.querySelector('.threshold-control output').value = minimum + '%';
+  for (const row of exampleRows) {
+    const withheld = parseInt(row.cells[1].textContent, 10) < minimum;
+    row.cells[2].textContent = withheld ? 'Withheld' : 'Inline';
+    row.classList.toggle('withheld', withheld);
+  }
+}
+threshold.oninput = filterExample;
+filterExample();
+threshold.parentElement.hidden = false;
+
+// Kansa counts from the pinned internal report below the chart.
 const recall = 25 / 31;
 const precision = 109 / 118;
 const kansa = {

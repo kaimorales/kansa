@@ -5,10 +5,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Kansa | Open-source AI code review</title>
-  <meta name="description" content="Kansa reviews local branches and GitHub pull requests with your AI CLI. Trace changes through callers and Git history to catch regressions beyond the diff.">
+  <meta name="description" content="Kansa watches your GitHub repos and uses your AI CLI to review new pull requests and follow-up pushes automatically.">
   <link rel="canonical" href="https://kansa.sh/">
   <meta property="og:title" content="Kansa | Open-source AI code review">
-  <meta property="og:description" content="Find bugs beyond the diff with the AI CLI you already use.">
+  <meta property="og:description" content="Leave Kansa running to review new pull requests and follow-up pushes with your AI CLI.">
   <meta property="og:image" content="https://kansa.sh/assets/social.png">
   <meta property="og:url" content="https://kansa.sh/">
   <meta name="twitter:card" content="summary_large_image">
@@ -24,7 +24,7 @@
       <img src="assets/wordmark-dark.svg" class="paper" width="74" height="21" alt="Kansa">
     </a>
     <nav aria-label="Main">
-      <a href="#methodology" class="to-method">Methodology</a>
+      <a href="#methodology" class="to-method">How it works</a>
       <a href="#home" class="to-home">Home</a>
       <button type="button" class="theme" aria-label="Toggle dark mode" hidden>
         <svg class="ink" viewBox="0 0 20 20" aria-hidden="true"><path d="M16.9 12.4A7.5 7.5 0 0 1 7.6 3.1a7.3 7.3 0 1 0 9.3 9.3Z"/></svg>
@@ -34,86 +34,89 @@
   </header>
   <main>
     <article id="methodology" tabindex="-1">
-      <h1>Methodology</h1>
-      <p class="intro">We ran Kansa and stock Codex on the same 25 pull requests. Both started with GPT-6.2 Astra at high effort. Kansa found five more labeled issues overall, including one more among the 31 highest-priority bugs.</p>
-      <p>The chart uses this run for Kansa. The other six scores come from <a href="https://validationbench.com/#leaderboard">Validation Bench</a>, which used a larger sample and different graders. We asked Greptile to run Kansa on the full benchmark.</p>
+      <h1>How Kansa works</h1>
+      <p class="intro">Choose the GitHub repos you want Kansa to watch and leave <code>kansa daemon</code> running on your machine. It checks for new pull requests and new commits on open ones.</p>
 
-      <h2>Results on the same pull requests</h2>
-      <table aria-label="Internal results on 25 pull requests">
-        <thead><tr><th scope="col">Metric</th><th scope="col">Kansa</th><th scope="col">Stock Codex</th></tr></thead>
-        <tbody>
-          <tr><th scope="row">F1</th><td>86.11%</td><td>81.66%</td></tr>
-          <tr><th scope="row">P0/P1 recall</th><td>80.65% <small>25/31</small></td><td>77.42% <small>24/31</small></td></tr>
-          <tr><th scope="row">Overall recall</th><td>47.31% <small>79/167</small></td><td>44.31% <small>74/167</small></td></tr>
-          <tr><th scope="row">Judged precision</th><td>92.37% <small>109/118</small></td><td>86.40% <small>108/125</small></td></tr>
-          <tr><th scope="row">Strict precision</th><td>66.95% <small>79/118</small></td><td>59.20% <small>74/125</small></td></tr>
-          <tr><th scope="row">Median time</th><td>118.2 s</td><td>93.4 s</td></tr>
-        </tbody>
-      </table>
-      <p>Across all severities, Kansa found more issues on six PRs and fewer on three. On the other 16, both reviewers found the same number.</p>
-      <p>Only three PRs had different P0/P1 counts. Kansa found one more on <a href="https://github.com/dotnet/runtime/pull/135793">dotnet/runtime#135793</a> and one more on <a href="https://github.com/microsoft/vscode/pull/339074">microsoft/vscode#339074</a>. Stock Codex found one more on <a href="https://github.com/grafana/grafana/pull/130512">grafana/grafana#130512</a>. A single issue moves recall by 3.23 percentage points on this sample.</p>
+      <figure class="diagram architecture" role="img" aria-label="The Kansa daemon checks GitHub for pull requests and stores review history in SQLite. It prepares a separate Git worktree for your AI CLI, then sends eligible comments back to GitHub.">
+        <div class="diagram-row">
+          <div class="node">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M5 7.5v9M19 16.5V9a4 4 0 0 0-4-4h-4m3-3-3 3 3 3"/></svg>
+            GitHub<small>Pull requests</small>
+          </div>
+          <div class="node hub">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>
+            Kansa<small>Daemon</small>
+          </div>
+          <div class="node">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14a8 3 0 0 0 16 0V5M4 12a8 3 0 0 0 16 0"/></svg>
+            SQLite<small>Review history</small>
+          </div>
+        </div>
+        <div class="branches"></div>
+        <div class="diagram-row tools">
+          <div class="node">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18V6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M3 10h18"/></svg>
+            Git worktree<small>PR checkout</small>
+          </div>
+          <div class="node">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m6 9 3 3-3 3m6 0h5"/></svg>
+            Your AI CLI<small>Code review</small>
+          </div>
+        </div>
+      </figure>
 
-      <h2>How we chose the 25 PRs</h2>
-      <p>We started with <a href="https://github.com/greptileai/validation-bench/tree/96e5d54709397244b9b21899fdb4e7fa8e823dd3">Validation Bench v0.1</a>. We excluded Home Assistant and any case we had used in earlier experiments. That left 48 eligible PRs across 11 repositories.</p>
-      <p>We visited the repositories in alphabetical order and took the first unused PR in benchmark order from each one. We kept cycling through the list until we had 25. Each repository contributed between one and three cases.</p>
-      <p>The <a href="https://github.com/kaimorales/kansa/blob/2470f6d78771fa326aa1d138c81096a7339ffdf2/docs/benchmark.csv">case list</a> records the base and head commits so you can check the exact change we reviewed, even if the author pushed more commits later.</p>
+      <h2>What starts a review</h2>
+      <p>On the first scan, Kansa records the current commit of each eligible PR in SQLite. That keeps it from commenting on your entire backlog. By default it waits 60 seconds between scans and skips drafts and PRs from forks.</p>
+      <p>When Kansa sees a new commit, it checks out that revision in a temporary Git worktree. Your working files stay where you left them. The reviewer gets the patch, related code and earlier commits that might explain why a line was there.</p>
 
-      <h2>What the reviewers saw</h2>
-      <p>We ran the test on December 29, 2026, using <a href="https://github.com/kaimorales/kansa/commit/72a8f6399c487056e4ce22c78700cb9cb185ecc4">revision <code>72a8f63</code></a>. The project was still called Verdict then. The Kansa row on the chart uses the <code>standard</code> configuration in the CSV.</p>
-      <p>Stock Codex ran <code>codex exec review</code> against the recorded base with the PR title and description. Kansa gave Astra the PR context along with Git history and references to related code, including callers outside the diff.</p>
-      <p>When Astra returned no findings, Kansa asked GPT-6.2 Sol to review the change at high effort. That happened once, on <a href="https://github.com/dotnet/runtime/pull/132807">dotnet/runtime#132807</a>. Sol found the P1 issue there. Stock Codex also caught it.</p>
+      <h2>How it follows a change across files</h2>
+      <p>Consider a queue that now returns <code>None</code> when it's empty. The worker still waits for <code>IndexError</code> to tell it when to go idle. Without that exception it calls <code>job.run()</code> on <code>None</code> and crashes.</p>
+      <p>Kansa looks up the changed function's callers and checks Git history for earlier fixes. In this <a href="https://github.com/kaimorales/kansa/blob/main/examples/worker.sh">example</a>, the unchanged worker shows where the crash happens, and an earlier commit shows why the exception handler exists.</p>
+      <p>Your AI CLI checks whether the failure is reachable and proposes a fix. With the default Codex setup, Astra reviews the PR first. If it returns no findings, Sol takes a second look.</p>
 
-      <h2>Review settings and time limits</h2>
-      <p>We set Kansa's comment limit to 12 and turned off the diff size filter. The current default is 10 comments, so you may see fewer findings if you run the same patch today.</p>
-      <p>Kansa kept findings with confidence of at least 0.75. We allowed 750 seconds per model call and gave stock Codex 900 seconds per review.</p>
-      <p>We also tested two options that ask Sol to verify every review. Verified used Astra at high effort. Deep used xhigh and allowed 900 seconds per call. Both used a 0.50 confidence threshold after verification.</p>
-      <p>All four configurations finished all 25 PRs. The <a href="https://github.com/kaimorales/kansa/blob/2470f6d78771fa326aa1d138c81096a7339ffdf2/docs/benchmark.md">full report</a> includes those extra runs. Each row uses one completed review per PR.</p>
+      <h2>How Kansa grades a finding</h2>
+      <p>The model assigns each finding a severity based on what could break. Kansa sorts findings from critical to low. Within each severity level, it puts the highest confidence first. That number comes from the model's own estimate of how likely it is to be right.</p>
+      <p>By default, the Codex preset filters out findings below 75% confidence. Kansa checks the remaining citations against the committed files. If a quote points to the wrong line, Kansa looks for a unique match. When it can't resolve the mismatch, it withholds the finding.</p>
 
-      <h2>How we matched comments to bugs</h2>
-      <p>We saved and hashed the outputs before loading the reference issues. For each PR the grader removed reviewer names, grouped identical comments and shuffled the list. We counted every visible Kansa finding, including those in the summary, and every finding in the stock Codex response.</p>
-      <p>GPT-6.2 Sol compared the comments with each labeled bug. We accepted a match when Sol gave it at least 0.60 confidence. That score describes how closely the comment matches the label. Kansa applies the reviewer's confidence threshold earlier, when it decides which findings to show.</p>
-      <p>For recall, we count a bug once even if several comments describe it. For strict precision, we credit the comment with the strongest match. If two matches tie, the earlier comment in that review gets credit. One comment can cover more than one bug.</p>
+      <figure class="diagram routing" role="img" aria-label="Kansa checks confidence, source and repeats. Eligible findings on the diff go inline. Findings outside the diff go in the summary. Kansa withholds findings that fail the checks or exceed the limit.">
+        <div class="node hub">Finding<small>Confidence, source and repeats</small></div>
+        <div class="branches"></div>
+        <div class="diagram-row">
+          <div class="node">Inline<small>On the diff</small></div>
+          <div class="node">Summary<small>Outside the diff</small></div>
+          <div class="node">Withheld<small>Failed a check</small></div>
+        </div>
+      </figure>
+      <p>Kansa removes duplicates and checks for repeat inline comments before applying the ten-comment default limit. If the bug shows up in an unchanged caller like the queue worker, Kansa can put it in the summary. A verified citation tells you where to look. You still need to check the model's reasoning.</p>
 
-      <h2>Why the two precision scores differ</h2>
-      <p>Of Kansa's 118 comments, 79 earned credit for a labeled issue. Three more repeated a matched issue. The grader couldn't match the remaining 36 to the reference list.</p>
-      <p>We asked Sol and Gemini 4 Neon to check each of those 36 comments independently against the code. Both had to agree that the comment identified a real bug on the diff with priority P0, P1 or P2.</p>
-      <table aria-label="How the judges classified each comment">
-        <thead><tr><th scope="col">Comment</th><th scope="col">Kansa</th><th scope="col">Stock Codex</th></tr></thead>
-        <tbody>
-          <tr><th scope="row">Best match for a label</th><td>79</td><td>74</td></tr>
-          <tr><th scope="row">Repeated a match</th><td>3</td><td>2</td></tr>
-          <tr><th scope="row">Both judges accepted</th><td>30</td><td>34</td></tr>
-          <tr><th scope="row">Judges disagreed</th><td>5</td><td>10</td></tr>
-          <tr><th scope="row">Both rejected</th><td>1</td><td>5</td></tr>
-          <tr><th scope="row">Total comments</th><td>118</td><td>125</td></tr>
-        </tbody>
-      </table>
-      <p>Those 30 additional comments bring Kansa's judged precision to 109/118, or 92.37%. Strict precision stays at 79/118, or 66.95%. We kept the original list of issues fixed when calculating recall.</p>
+      <h2>Try the confidence filter</h2>
+      <p>These findings come from <code>kansa demo</code>. The reviewer spotted a retry that can charge a customer twice. It also suggested a longer timeout without knowing the upstream limit.</p>
+      <div class="example">
+        <div class="threshold-control" hidden>
+          <label for="threshold">Minimum confidence</label>
+          <input id="threshold" type="range" min="0" max="100" value="75" step="1">
+          <output for="threshold">75%</output>
+        </div>
+        <table aria-label="Example review of a checkout retry">
+          <thead><tr><th scope="col">Finding</th><th scope="col">Confidence</th><th scope="col">Decision</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">A retry can charge the customer twice<small>High severity</small></th><td>98%</td><td>Inline</td></tr>
+            <tr><th scope="row">Failed payments stop retrying<small>Medium severity</small></th><td>91%</td><td>Inline</td></tr>
+            <tr><th scope="row">The request may need a longer timeout<small>Low severity</small></th><td>54%</td><td>Withheld</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>At 75%, the first two comments qualify. At 95%, only the double charge remains. This example runs in your browser and leaves your Kansa settings alone.</p>
 
-      <h2>How to reproduce the F1 score</h2>
-      <p>Sum the counts across all PRs before dividing. A PR with ten labeled issues contributes ten times as much to overall recall as one with a single issue.</p>
-      <p>The chart uses P0/P1 recall, so only the 31 highest-priority bugs go into that calculation. Overall recall includes all 167. Kansa missed 88 of those, including six in the P0/P1 group.</p>
-      <p>F1 is the harmonic mean of judged precision and P0/P1 recall. For Kansa, use <code>P = 109/118</code> and <code>R = 25/31</code>. Calculate <code>2 × P × R / (P + R)</code> before rounding to get 86.11%. Using strict precision instead gives 73.16%.</p>
-      <p>The report includes a Python example that reads the CSV and calculates each score. The public data omits raw reviews and individual judgments, so you can check the arithmetic but can't independently grade every match.</p>
-
-      <h2>How the published results differ</h2>
-      <p>We copied the six published rows from the <a href="https://validationbench.com/#leaderboard">Validation Bench leaderboard</a> on December 29, 2026. Version 0.1.0 covers 168 PRs in 36 repositories. We used all three Greptile v6 tiers and the highest effort tested for each of the three base models shown.</p>
-      <table aria-label="Published configurations on Validation Bench">
-        <thead><tr><th scope="col">Reviewer</th><th scope="col">Setting</th><th scope="col">Runs per PR</th></tr></thead>
-        <tbody>
-          <tr><th scope="row">Greptile v6</th><td>Base, Plus, Apex</td><td>3 each</td></tr>
-          <tr><th scope="row">Astra 6.3</th><td>Codex xhigh</td><td>3</td></tr>
-          <tr><th scope="row">Fable 5.2</th><td>Claude Code xhigh</td><td>3</td></tr>
-          <tr><th scope="row">Gemini 4 Neon</th><td>high</td><td>1</td></tr>
-        </tbody>
-      </table>
-      <p>Validation Bench used Sonnet 5.5 to match comments to labels. Opus 5.5 and GPT-6.2 Sol judged unmatched comments. In our run, Sol helped review some PRs and graded all of them. That overlap could favor findings it tends to make. No human adjudicated the split decisions.</p>
-      <p>We didn't run Greptile on our 25 PRs. The chart sorts by score, but the different samples and judges mean it can't tell you where Kansa would rank in an official run. Even in the comparison with stock Codex, the extra model call and different review settings make it hard to isolate the effect of Git history.</p>
-      <p class="links"><a href="https://github.com/kaimorales/kansa/blob/2470f6d78771fa326aa1d138c81096a7339ffdf2/docs/benchmark.md">Full report</a><a href="https://github.com/kaimorales/kansa/blob/2470f6d78771fa326aa1d138c81096a7339ffdf2/docs/benchmark.csv">Per-PR counts</a><a href="#home">Home</a></p>
+      <h2>What gets posted to GitHub</h2>
+      <p>Before posting, Kansa checks that the PR is still open and its base and head commits still match the review. It posts under your signed-in GitHub account as a non-blocking review. It never approves or merges a PR. If nothing qualifies, it stays quiet by default.</p>
+      <p>Kansa records the pending review in SQLite before sending it. If the connection drops, Kansa looks for a receipt on GitHub. It won't automatically resend a review when that receipt is missing. You can inspect unresolved reviews with <code>kansa status --pending</code>.</p>
+      <p>Use <code>kansa review owner/repo#42 --dry-run</code> to preview a trusted PR before turning on automatic posting. Your AI provider may receive code and charge for usage.</p>
+      <p class="links"><a href="https://github.com/kaimorales/kansa/blob/main/docs/operations.md">Setup guide</a><a href="https://github.com/kaimorales/kansa/blob/main/src/decision.rs">Review logic</a><a href="#home">Home</a></p>
     </article>
     <div id="home" tabindex="-1">
       <h1>Open-source AI code review</h1>
-      <p class="intro">Kansa uses your AI CLI to find bugs in files you didn't change. Run it on a branch or a GitHub pull request.</p>
+      <p class="intro">Leave Kansa running to watch your GitHub repos. It uses your AI CLI to review new PRs and follow-up pushes, then posts findings automatically.</p>
       <div class="actions">
         <a class="primary" href="https://github.com/kaimorales/kansa/releases/latest">
           Download Kansa
@@ -136,7 +139,7 @@
         <noscript>Kansa scored 86.11% F1 in our internal run. Enable JavaScript for the interactive chart.</noscript>
         <ul id="chart" aria-describedby="caveat" hidden></ul>
         <p class="metric-info" role="status"></p>
-        <p class="note" id="caveat">* We tested Kansa on 25 PRs. The other scores come from <a href="https://validationbench.com/#leaderboard">Validation Bench</a>, which used 168 PRs and different judges. The scores aren't directly comparable. We've asked Greptile for an official run. <a href="#methodology">Methodology</a></p>
+        <p class="note" id="caveat">* We tested Kansa <a href="https://github.com/kaimorales/kansa/blob/2470f6d78771fa326aa1d138c81096a7339ffdf2/docs/benchmark.md">internally on 25 PRs</a>. The <a href="https://validationbench.com/#leaderboard">Validation Bench</a> scores use 168 PRs and different judges, so they aren't directly comparable. We've asked Greptile for an official run. <a href="https://github.com/greptileai/validation-bench">Benchmark repo</a></p>
       </section>
     </div>
   </main>
