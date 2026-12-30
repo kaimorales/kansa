@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Kansa" viewBox="0 0 64 64" fill="#EDECEC">
+<rect width="64" height="64" fill="#14120B"/>
+<g transform="translate(12 12) scale(.625)">
+<g transform="translate(10 0)">
+<path fill-rule="evenodd" d="M0 9L12 3V35L29 18H44L24 38L44 60H29L16 45L12 49V60H0Z"/>
+</g>
+</g>
+</svg>

@@ -1,4 +1,9 @@
-# Kansa
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/wordmark-dark.svg">
+    <img src="docs/brand/wordmark-light.svg" width="226" height="64" alt="Kansa">
+  </picture>
+</h1>
 
 [![CI](https://github.com/kaimorales/kansa/actions/workflows/ci.yml/badge.svg)](https://github.com/kaimorales/kansa/actions/workflows/ci.yml)
 [![MIT](https://img.shields.io/badge/license-MIT-222e29)](LICENSE)

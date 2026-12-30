@@ -7,12 +7,13 @@
 - [x] Run formatting, Clippy, Rust tests, lab fixtures, agent snapshot tests, export tests and the offline worker stress suite locally.
 - [x] Recalculate the [local benchmark](benchmark.md) from the archived matches. Keep the sample, tested revision and configuration differences visible.
 - [x] Generate license notices for all release targets. Include the notices and checksums in the release workflow.
+- [x] Reserve `kansa.sh` and prepare [wordmarks, favicons, profile pictures and a social preview](brand/README.md).
 
 ## Before publishing
 
-- [ ] Confirm the GitHub name, check existing software names and decide whether to reserve a domain. The GitHub repository is sufficient for launch.
+- [ ] Confirm the GitHub name and check for conflicting software names.
 - [ ] Review the outgoing commits. Keep personal configs, generated reviews and local experiment directories out of the release.
-- [ ] Rename the existing GitHub repository to `kaimorales/kansa`, update the Git remote and push the reviewed commit. Check the README links, CI badge and repository description.
+- [ ] Rename the existing GitHub repository to `kaimorales/kansa`, update the Git remote and push the reviewed commit. Check the README links, light and dark wordmarks, CI badge and repository description. Upload the [social preview](brand/social.png) to the repository settings.
 - [ ] Wait for CI on Linux, macOS and Windows. Install from the public Git URL in the README and run `kansa --version` and `kansa demo`.
 - [ ] On a trusted branch with an authenticated backend, run `kansa check --base main --explain` and `kansa check --base main`. Preview one trusted GitHub PR with `--dry-run`. Check the citations, model settings and absence of posted comments.
 
