@@ -122,7 +122,7 @@ impl Session<'_> {
         checks: &[Investigation],
         ask: bool,
     ) -> Result<ReviewOutput> {
-        let prompt_file = self.path.join(".verdict").join(file);
+        let prompt_file = self.path.join(".kansa").join(file);
         let tracing = self.mode != Mode::Off && !checks.is_empty();
         let names: Vec<_> = checks.iter().map(|c| c.name).collect();
         let mut request = prompt.to_owned();

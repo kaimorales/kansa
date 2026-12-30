@@ -60,23 +60,29 @@ jobs:
         run: python3 lab/test_validation.py
       - name: Exercise delivery recovery and polling on the release executable
         if: runner.os == 'Linux'
-        run: python3 lab/soak.py --verdict target/release/verdict --cycles 8 --daemon-cycles 2
+        run: python3 lab/soak.py --kansa target/release/kansa --cycles 8 --daemon-cycles 2
       - name: Smoke check release binary
         shell: bash
         run: |
           set -euo pipefail
-          bin="target/release/verdict"
+          bin="target/release/kansa"
           if [ "${{ runner.os }}" = "Windows" ]; then
-            bin="target/release/verdict.exe"
+            bin="target/release/kansa.exe"
           fi
           "$bin" --version
           "$bin" --help >/dev/null
           "$bin" demo --json >/dev/null
+      - name: Check release license notices
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        shell: bash
+        run: python -X utf8 scripts/release_licenses.py > target/release/LICENSES.txt
       - name: Upload Windows binary artifact
         if: matrix.os == 'windows-latest'
         uses: actions/upload-artifact@v4
         with:
-          name: verdict-windows-x86_64
-          path: target/release/verdict.exe
+          name: kansa-windows-x86_64
+          path: |
+            target/release/kansa.exe
+            target/release/LICENSES.txt
           if-no-files-found: error
           retention-days: 7

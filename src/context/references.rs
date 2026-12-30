@@ -28,7 +28,10 @@ fn declaration(code: &str) -> Option<&str> {
     if words(code).any(|(w, _)| matches!(w, "virtual" | "override")) {
         if let Some((name, _)) = words(code).find(|(w, tail)| {
             tail.trim_start().starts_with('(')
-                && !matches!(*w, "if" | "for" | "while" | "switch" | "catch" | "return" | "sizeof")
+                && !matches!(
+                    *w,
+                    "if" | "for" | "while" | "switch" | "catch" | "return" | "sizeof"
+                )
         }) {
             return Some(name);
         }

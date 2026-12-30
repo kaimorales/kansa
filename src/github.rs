@@ -370,17 +370,22 @@ impl GithubClient {
         let pages: Vec<Vec<ReviewRow>> =
             serde_json::from_str(&out).context("reading previous reviews")?;
         ensure!(!pages.is_empty(), "missing previous review pages");
-        let marker = format!("<!-- verdict-review sha={sha} -->");
+        // An upgrade can happen while a previous submission is still pending.
+        let marker = format!("<!-- kansa-review sha={sha} -->");
+        let legacy_marker = format!("<!-- verdict-review sha={sha} -->");
         let mut login = None;
         for row in pages.into_iter().flatten() {
             let (Some(body), Some(user)) = (row.body, row.user) else {
                 continue;
             };
             let mut lines = body.trim_end().lines().rev();
-            if lines.next() != Some(&marker)
-                || token.is_some_and(|t| {
-                    lines.next() != Some(&format!("<!-- verdict-delivery {t} -->"))
-                })
+            let prefix = match lines.next() {
+                Some(line) if line == marker => "kansa",
+                Some(line) if line == legacy_marker => "verdict",
+                _ => continue,
+            };
+            if token
+                .is_some_and(|t| lines.next() != Some(&format!("<!-- {prefix}-delivery {t} -->")))
             {
                 continue;
             }
@@ -726,11 +731,13 @@ mod tests {
             r#"#!/bin/sh
 case "$*" in
     "api --paginate --slurp repos/owner/repo/pulls/1/reviews?per_page=100")
-        printf '%s\n' '[[{"body":"ignore <!-- verdict-review sha=abc -->","user":{"login":"BOT"}},{"body":"<!-- verdict-review sha=abc -->\ntrailing","user":{"login":"BOT"}}]]' ;;
+        printf '%s\n' '[[{"body":"ignore <!-- kansa-review sha=abc -->","user":{"login":"BOT"}},{"body":"<!-- kansa-review sha=abc -->\ntrailing","user":{"login":"BOT"}}]]' ;;
     "api --paginate --slurp repos/owner/repo/pulls/2/reviews?per_page=100")
-        echo '[[{"id":42,"commit_id":"abc","state":"COMMENTED","body":"<!-- verdict-review sha=abc -->","user":{"login":"other"}}]]' ;;
+        echo '[[{"id":42,"commit_id":"abc","state":"COMMENTED","body":"<!-- kansa-review sha=abc -->","user":{"login":"other"}}]]' ;;
     "api --paginate --slurp repos/owner/repo/pulls/3/reviews?per_page=100")
-        echo '[[{"id":42,"commit_id":"abc","state":"COMMENTED","body":"<!-- verdict-review sha=abc -->","user":{"login":"BOT"}}]]' ;;
+        echo '[[{"id":42,"commit_id":"abc","state":"COMMENTED","body":"<!-- kansa-review sha=abc -->","user":{"login":"BOT"}}]]' ;;
+    "api --paginate --slurp repos/owner/repo/pulls/4/reviews?per_page=100")
+        printf '%s\n' '[[{"id":43,"commit_id":"abc","state":"COMMENTED","body":"<!-- verdict-delivery old -->\n<!-- verdict-review sha=abc -->","user":{"login":"BOT"}}]]' ;;
     "api user --jq .login")
         echo identity >> "$0.calls"
         echo bot ;;
@@ -760,6 +767,22 @@ esac
         assert_eq!(
             std::fs::read_to_string(calls).unwrap(),
             "identity\nidentity\n"
+        );
+        assert_eq!(
+            client
+                .remote_review("owner/repo", 4, marker, Some("old"))
+                .unwrap(),
+            Some(43)
+        );
+        assert_eq!(
+            client
+                .remote_review("owner/repo", 4, marker, Some("other"))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            client.remote_review("owner/repo", 4, marker, None).unwrap(),
+            Some(43)
         );
     }
 }

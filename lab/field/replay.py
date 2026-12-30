@@ -1,4 +1,4 @@
-"""Run pinned local Verdict checks. Always dry-run, never submit to GitHub."""
+"""Run pinned local Kansa checks. Always dry-run, never submit to GitHub."""
 
 import argparse
 import hashlib
@@ -47,8 +47,8 @@ def checkout(folder, mirror, row):
     if (mirror / "shallow").exists():
         shutil.copyfile(mirror / "shallow", dot / "shallow")
     git(folder, "checkout", "-q", "--detach", row["sha"])
-    if (folder / ".verdict").exists() or (folder / ".verdict").is_symlink():
-        raise ValueError("unexpected .verdict")
+    if (folder / ".kansa").exists() or (folder / ".kansa").is_symlink():
+        raise ValueError("unexpected .kansa")
     patch = git(
         folder,
         "diff",
@@ -108,7 +108,7 @@ def trial(root, mirrors, args, configs, pair):
                 raise ValueError("changed patch")
             out = subprocess.check_output(
                 [
-                    args.verdict,
+                    args.kansa,
                     "--config",
                     configs[arm],
                     "check",
@@ -121,7 +121,7 @@ def trial(root, mirrors, args, configs, pair):
                 timeout=220,
                 env={
                     **os.environ,
-                    "VERDICT_AGY": args.agy,
+                    "KANSA_AGY": args.agy,
                     "PATCH_ONLY": "yes" if arm.endswith("-patch") else "no",
                 },
             )
@@ -165,7 +165,7 @@ def main():
         "--prepare", action="store_true", help="download pinned public snapshots"
     )
     parser.add_argument("--agy", default="agy")
-    parser.add_argument("--verdict", default="verdict")
+    parser.add_argument("--kansa", default="kansa")
     parser.add_argument("--jobs", type=int, choices=range(1, 7), default=1)
     parser.add_argument(
         "--cases", type=int, default=1, help="number of PRs in shuffled order, 1 to 100"
@@ -180,7 +180,7 @@ def main():
     if not (args.run or args.prepare):
         return
     if args.run:
-        for name in ("verdict", "agy"):
+        for name in ("kansa", "agy"):
             binary = shutil.which(getattr(args, name))
             if not binary:
                 parser.error(f"provide an executable --{name}")

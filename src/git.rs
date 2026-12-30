@@ -82,7 +82,7 @@ impl GitWorkspace {
         })
     }
 
-    // Only remove Verdict-created, Git-registered worktrees while holding
+    // Only remove Kansa-created, Git-registered worktrees while holding
     // the worker lock. Never recursively sweep arbitrary data directories.
     pub fn clean_interrupted(&self) -> Result<()> {
         for entry in fs::read_dir(&self.worktrees_dir)? {
@@ -91,8 +91,7 @@ impl GitWorkspace {
                 continue;
             }
             let name = entry.file_name();
-            let Some((slug, _)) = name.to_str().and_then(|n| n.rsplit_once("__verdict_tmp_"))
-            else {
+            let Some((slug, _)) = name.to_str().and_then(|n| n.rsplit_once("__kansa_tmp_")) else {
                 continue;
             };
             if slug.is_empty() || sanitize_slug(slug) != slug {
@@ -149,7 +148,7 @@ impl GitWorkspace {
         }
 
         // Fetch PR head ref and base branch into the bare mirror.
-        let pr_ref = format!("+refs/pull/{pr_number}/head:refs/verdict/pr-{pr_number}");
+        let pr_ref = format!("+refs/pull/{pr_number}/head:refs/kansa/pr-{pr_number}");
         let base_ref = format!("+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}");
         let fetch = git_output(Command::new(&self.git_bin).args([
             "--git-dir",
@@ -183,7 +182,7 @@ impl GitWorkspace {
             head_sha.len() == 40 && head_sha.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid PR commit ID"
         );
-        let target_ref = format!("refs/verdict/pr-{pr_number}");
+        let target_ref = format!("refs/kansa/pr-{pr_number}");
         let fetched = git_output(
             Command::new(&self.git_bin)
                 .arg("--git-dir")
@@ -196,7 +195,7 @@ impl GitWorkspace {
         );
         let short_sha = &head_sha[..8];
         let wt_path = self.worktrees_dir.join(format!(
-            "{slug}__verdict_tmp_pr{pr_number}__{short_sha}__{}",
+            "{slug}__kansa_tmp_pr{pr_number}__{short_sha}__{}",
             std::process::id()
         ));
         anyhow::ensure!(!wt_path.exists(), "Temporary worktree already exists");

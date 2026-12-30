@@ -1,7 +1,7 @@
 use std::{fs, process::Command};
 
 fn cli() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_verdict"))
+    Command::new(env!("CARGO_BIN_EXE_kansa"))
 }
 
 #[test]
@@ -18,6 +18,7 @@ fn demo_classifies_findings_without_credentials() {
     let output = cli().args(["demo", "--json"]).output().unwrap();
     assert!(output.status.success());
     let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["verdict"], "request_changes");
     assert_eq!(body["items"][0]["inline"], true);
     assert!(body["items"][2]["withheld"].is_string());
 }
@@ -104,7 +105,7 @@ case "$1 $2" in
  "api --method") test "$3" = POST; cat >"$FIX/sent"; printf '{"id":17,"commit_id":"%s","state":"COMMENTED"}\n' "$(git -C "$FIX" rev-parse refs/pull/42/head)";;
  "review agent")
   test "$(cat sample)" = after
-  test -f .verdict/pr.diff
+  test -f .kansa/pr.diff
   echo run >> "$FIX/calls"
   if test -f "$FIX/move"; then cp "$FIX/move" "$FIX/pr.json"; fi
   cat "$FIX/output";;
@@ -211,7 +212,7 @@ suppress_repeats=true
     // A failed second pass must never silently publish the first opinion.
     fs::remove_file(&sent).unwrap();
     push("requires verification");
-    fs::write(&cfg,format!("{text}\n[escalation]\nenabled=true\nbackend='custom'\ncustom_command=['no-such-verdict-fixture']\n")).unwrap();
+    fs::write(&cfg,format!("{text}\n[escalation]\nenabled=true\nbackend='custom'\ncustom_command=['no-such-kansa-fixture']\n")).unwrap();
     run(&review, false);
     assert!(!sent.exists());
 }
@@ -245,7 +246,7 @@ fn local_check_uses_base_conventions_and_finds_caller_without_github() {
         );
     };
     git(&["init", "-b", "main"]);
-    fs::write(root.join(".verdict.md"), "Always handle idle workers").unwrap();
+    fs::write(root.join(".kansa.md"), "Always handle idle workers").unwrap();
     fs::write(
         root.join("jobs.py"),
         "def take(queue):\n    return queue.pop(0)\n",
@@ -267,7 +268,7 @@ fn local_check_uses_base_conventions_and_finds_caller_without_github() {
         "-m",
         "PRIVATE_EARLIER_BODY",
     ]);
-    fs::write(root.join(".verdict.md"), "NEW_CANDIDATE_NOTE").unwrap();
+    fs::write(root.join(".kansa.md"), "NEW_CANDIDATE_NOTE").unwrap();
     fs::write(
         root.join("jobs.py"),
         "def take(queue):\n    return queue.pop(0) if queue else None\n",
@@ -310,7 +311,7 @@ grep -q 'Fix idle worker handling' "$1"
 grep -Fq 'jobs.py | return queue.pop(0)' "$1"
 grep -q 'worker.py:2:job = take' "$1"
 # Only the patch index may contain the new note. It must never become base guidance.
-grep -Fxq '.verdict.md:1 | NEW_CANDIDATE_NOTE' "$1"
+grep -Fxq '.kansa.md:1 | NEW_CANDIDATE_NOTE' "$1"
 if grep -Fxq NEW_CANDIDATE_NOTE "$1"; then exit 1; fi
 grep -q 'else None' jobs.py
 echo '{"summary":"Broken caller","verdict":"comment","findings":[{"path":"worker.py","line":"99","source_line":"job.run()","title":"Worker can crash","body":"Check worker.py:99","confidence":"0.94","severity":"high"},{"path":"absent.py","line":1,"title":"Missing anchor","body":"No evidence","confidence":1,"severity":"high"}]}'
@@ -388,7 +389,7 @@ echo '{"summary":"Broken caller","verdict":"comment","findings":[{"path":"worker
         fs::read_to_string(root.join("jobs.py")).unwrap(),
         "unsaved local modifications"
     );
-    assert!(!root.join(".verdict").exists());
+    assert!(!root.join(".kansa").exists());
 }
 
 #[test]
@@ -413,4 +414,31 @@ fn scopes_automatic_review_to_one_repository() {
         cfg["github"]["only_repos"][0].as_str(),
         Some("acme/payments")
     );
+}
+
+#[test]
+fn upgraded_store_keeps_legacy_database_and_refuses_ambiguous_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let config = root.join("config.toml");
+    fs::write(&config, "[github]\nowners=['example']\n[reviewer]\nbackend='codex'\nmodel='default'\n[storage]\ndata_dir='store'\n").unwrap();
+    let status = || {
+        cli()
+            .current_dir(root)
+            .args(["status", "--pending"])
+            .arg("--config")
+            .arg(&config)
+            .output()
+            .unwrap()
+    };
+    assert!(status().status.success());
+    let current = root.join("store/kansa.db");
+    let legacy = root.join("store/verdict.db");
+    fs::rename(&current, &legacy).unwrap();
+    assert!(status().status.success());
+    assert!(!current.exists());
+    fs::copy(&legacy, &current).unwrap();
+    let error = status();
+    assert!(!error.status.success());
+    assert!(String::from_utf8_lossy(&error.stderr).contains("Both kansa.db and verdict.db"));
 }

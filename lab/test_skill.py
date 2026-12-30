@@ -1,4 +1,4 @@
-"""Exercise the agent helper using real Git, the local Verdict CLI and a fixture reviewer."""
+"""Exercise the agent helper using real Git, the local Kansa CLI and a fixture reviewer."""
 import json
 import os
 from pathlib import Path
@@ -8,8 +8,8 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "skills/verdict-review/scripts/review.py"
-BINARY = Path(os.environ.get("VERDICT", ROOT / "target/release/verdict")).resolve()
+SCRIPT = ROOT / "skills/kansa-review/scripts/review.py"
+BINARY = Path(os.environ.get("KANSA", ROOT / "target/release/kansa")).resolve()
 
 
 class ReviewTests(unittest.TestCase):
@@ -59,7 +59,7 @@ print(json.dumps(dict(summary="Checked",verdict="approve",findings=[])))
         return subprocess.check_output(["git", *args], cwd=self.repo, env=self.env)
 
     def review(self, *options, error=None, base="main", session="passes"):
-        cmd = [sys.executable, SCRIPT, "--verdict", BINARY, "--config", self.config,
+        cmd = [sys.executable, SCRIPT, "--kansa", BINARY, "--config", self.config,
                "--base", base, "--session", self.root / session, *options]
         proc = subprocess.run(cmd, cwd=self.repo, env=self.env, capture_output=True, text=True)
         if error:
@@ -89,7 +89,7 @@ print(json.dumps(dict(summary="Checked",verdict="approve",findings=[])))
         self.assertEqual(index, (self.repo / ".git/index").read_bytes())
         self.assertEqual(self.file.read_text(), "working")
         self.assertEqual(self.git("show", ":app"), b"staged")
-        self.assertFalse((self.repo / ".verdict").exists())
+        self.assertFalse((self.repo / ".kansa").exists())
 
     def test_staged_scope_ignores_unstaged_and_untracked_files(self):
         self.file.write_text("approved edit")
@@ -156,7 +156,7 @@ print(json.dumps(dict(summary="Checked",verdict="approve",findings=[])))
 
     def test_failed_pass_consumes_attempt(self):
         self.config.unlink()
-        self.review("--worktree", error="Verdict failed")
+        self.review("--worktree", error="Kansa failed")
         self.review("--worktree", error="Already reviewed")
         self.assertFalse((self.root / "seen").exists())
 

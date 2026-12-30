@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One local Verdict pass. Keep snapshot objects and the user's index separate."""
+"""One local Kansa pass. Keep snapshot objects and the user's index separate."""
 import argparse
 import json
 import os
@@ -80,7 +80,7 @@ def run(args):
     lock = session / "running"
     lock.mkdir()
     try:
-        with tempfile.TemporaryDirectory(prefix="verdict-pass-") as temp:
+        with tempfile.TemporaryDirectory(prefix="kansa-pass-") as temp:
             head, base = oid(root, "HEAD"), oid(root, args.base)
             tree = value(root, "rev-parse", head + "^{tree}")
             repo, reviewed = root, head
@@ -108,7 +108,7 @@ def run(args):
             merge = value(repo, "merge-base", base, reviewed)
             require(tree != value(repo, "rev-parse", merge + "^{tree}"),
                     "No changes relative to the merge base. No review was run.")
-            binary = args.verdict
+            binary = args.kansa
             if os.path.dirname(binary):
                 binary = str(Path(binary).resolve())
             cmd = [binary]
@@ -123,7 +123,7 @@ def run(args):
             trees.append(tree)
             state.write_text(json.dumps(history))
             proc = subprocess.run(cmd, cwd=repo, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
-            require(proc.returncode == 0, f"Verdict failed with exit code {proc.returncode}")
+            require(proc.returncode == 0, f"Kansa failed with exit code {proc.returncode}")
             result = json.loads(proc.stdout)
             require(isinstance(result, dict) and result.get("head") == reviewed
                     and result.get("base") == base and isinstance(result.get("items"), list)
@@ -156,10 +156,10 @@ if __name__ == "__main__":
     scope.add_argument("--worktree", action="store_true", help="Include the final state of tracked edits")
     parser.add_argument("--include", action="append", default=[], help="One untracked file, relative to repo root")
     parser.add_argument("--repo", help="Owner/repo for local feedback")
-    parser.add_argument("--mode", choices=("fast", "verified", "deep"),
+    parser.add_argument("--mode", choices=("standard", "fast", "verified", "deep"),
                         help="Override the configured budget for every pass in this session")
     parser.add_argument("--config", type=Path)
-    parser.add_argument("--verdict", default="verdict", help="Verdict on PATH or absolute executable path")
+    parser.add_argument("--kansa", default="kansa", help="Kansa on PATH or absolute executable path")
     try:
         run(parser.parse_args())
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:

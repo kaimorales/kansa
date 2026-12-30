@@ -1,4 +1,0 @@
-interface:
-  display_name: "Verdict Review"
-  short_description: "Check local changes and verify fixes with Verdict"
-  default_prompt: "Use $verdict-review to review my changes against the base branch and report confirmed regressions."

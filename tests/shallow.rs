@@ -107,7 +107,7 @@ test "$(git merge-base "$BASE_REF" HEAD)" = "$EXPECTED_BASE"
 test "$(cat sample)" = Head
 git diff "$BASE_REF...HEAD" -- > "$FIXTURE/observed.diff"
 cmp "$FIXTURE/expected.diff" "$FIXTURE/observed.diff"
-cmp "$FIXTURE/expected.diff" .verdict/pr.diff
+cmp "$FIXTURE/expected.diff" .kansa/pr.diff
 echo '{"summary":"Checked shallow checkout","verdict":"approve","findings":[]}'
 "#,
     )
@@ -127,7 +127,7 @@ custom_command = ["sh", {reviewer:?}]
         ),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_verdict"))
+    let output = Command::new(env!("CARGO_BIN_EXE_kansa"))
         .current_dir(&repo)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -157,7 +157,7 @@ custom_command = ["sh", {reviewer:?}]
         fs::read_to_string(repo.join("sample")).unwrap(),
         "Unstaged\n"
     );
-    assert!(!repo.join(".verdict").exists());
+    assert!(!repo.join(".kansa").exists());
 }
 
 #[test]
@@ -197,7 +197,7 @@ fn shallow_boundary_is_not_line_history_but_a_real_root_is() {
     )
     .unwrap();
     let evidence = |repo: &Path| {
-        let output = Command::new(env!("CARGO_BIN_EXE_verdict"))
+        let output = Command::new(env!("CARGO_BIN_EXE_kansa"))
             .current_dir(repo)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")

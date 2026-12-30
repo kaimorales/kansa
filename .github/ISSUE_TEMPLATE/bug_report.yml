@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a bug or unexpected behavior in verdict
+description: Report a bug or unexpected behavior in kansa
 labels: ["bug"]
 body:
   - type: textarea
@@ -14,7 +14,7 @@ body:
     id: repro
     attributes:
       label: Steps to reproduce
-      description: Include the exact command (for example `verdict once` or `verdict review owner/repo#123 --dry-run`) and any relevant config snippet with secrets/tokens removed.
+      description: Include the exact command (for example `kansa once` or `kansa review owner/repo#123 --dry-run`) and any relevant config snippet with secrets/tokens removed.
     validations:
       required: true
 
@@ -29,5 +29,5 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: OS, `verdict --version`, `git --version`, `gh --version`, and AI CLI backend/version if relevant.
-      placeholder: macOS 15, verdict 0.2.0, git 2.47, gh 2.63, codex x.y.z
+      description: OS, `kansa --version`, `git --version`, `gh --version`, and AI CLI backend/version if relevant.
+      placeholder: macOS 15, kansa 0.2.0, git 2.47, gh 2.63, codex x.y.z

@@ -197,14 +197,14 @@ fn default_max_failures() -> u32 {
 pub fn default_config_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("verdict")
+        .join("kansa")
         .join("config.toml")
 }
 
 pub fn default_data_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("verdict")
+        .join("kansa")
 }
 
 impl ReviewerConfig {
@@ -233,7 +233,7 @@ impl Config {
         let cfg_path = path.map(PathBuf::from).unwrap_or_else(default_config_path);
         let raw = fs::read_to_string(&cfg_path).with_context(|| {
             format!(
-                "failed to read config at {} (run `verdict init` to create one)",
+                "failed to read config at {} (run `kansa init` to create one)",
                 cfg_path.display()
             )
         })?;
@@ -572,7 +572,11 @@ mod tests {
             assert_eq!(cfg.reviewer.verify_on_empty(), mode == ReviewMode::Standard);
         }
         // Legacy "fast" alias still deserializes cleanly to Standard.
-        fs::write(&path, "[github]\nowners=['test']\n[reviewer]\nbackend='codex'\nmodel='one'\nmode='fast'\n").unwrap();
+        fs::write(
+            &path,
+            "[github]\nowners=['test']\n[reviewer]\nbackend='codex'\nmodel='one'\nmode='fast'\n",
+        )
+        .unwrap();
         assert_eq!(
             Config::load(Some(&path)).unwrap().0.reviewer.mode,
             Some(ReviewMode::Standard)

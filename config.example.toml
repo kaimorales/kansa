@@ -1,8 +1,8 @@
-# Example configuration for verdict
+# Example configuration for kansa
 # Copy to:
-#   Windows: %APPDATA%\verdict\config.toml
-#   macOS:   ~/Library/Application Support/verdict/config.toml
-#   Linux:   ~/.config/verdict/config.toml
+#   Windows: %APPDATA%\kansa\config.toml
+#   macOS:   ~/Library/Application Support/kansa/config.toml
+#   Linux:   ~/.config/kansa/config.toml
 
 [github]
 # GitHub users and/or organizations whose repositories you want reviewed.
@@ -27,7 +27,7 @@ include_drafts = false
 # Skip PRs opened by bots.
 ignore_authors = ["dependabot[bot]", "renovate[bot]", "github-actions[bot]"]
 
-# Poll interval in seconds when running `verdict daemon`.
+# Poll interval in seconds when running `kansa daemon`.
 poll_interval_secs = 60
 
 # Only review PRs updated within this window (prevents reviewing stale PRs).
@@ -37,7 +37,7 @@ max_pr_age_hours = 72
 max_reviews_per_poll = 3
 
 # On a brand-new database, mark all currently-open PR head SHAs as seeded
-# so verdict only reviews NEW PRs and NEW pushes going forward.
+# so kansa only reviews NEW PRs and NEW pushes going forward.
 seed_existing_on_first_run = true
 
 # Skip massive generated diffs above this byte threshold (0 disables this skip, 64 MiB process cap).
@@ -67,7 +67,7 @@ model = "gemini-helium"
 # - "verified": 2 calls; runs Stage-2 verification on every PR.
 # - "deep": 2 calls; runs primary at xhigh effort, then verifies with judge_model.
 # Leave unset for custom routing, specialists, trace mode, adaptive or escalation.
-# Preview with verdict check --mode verified --explain
+# Preview with kansa check --mode verified --explain
 # mode = "standard"
 
 # Optional effort for agy and codex ("low", "medium", "high", "xhigh").
@@ -110,7 +110,7 @@ compare_base = false
 
 # Experimental. Let the primary reviewer ask up to three questions about
 # changed symbols. One shared verifier runs if it asks. Requires history_context.
-# Preview the maximum calls with verdict check --base main --explain.
+# Preview the maximum calls with kansa check --base main --explain.
 adaptive = false
 
 # Add up to three questions selected from the actual changed operations.

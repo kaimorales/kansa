@@ -48,7 +48,7 @@ fn setup(root: &Path) {
 fn context(root: &Path, store: &Path) -> String {
     let cfg = store.join("config.toml");
     fs::write(&cfg,format!("[github]\nowners=['example']\n[storage]\ndata_dir={store:?}\n[reviewer]\nbackend='agy'\nmodel='fixture'\n")).unwrap();
-    let o = Command::new(env!("CARGO_BIN_EXE_verdict"))
+    let o = Command::new(env!("CARGO_BIN_EXE_kansa"))
         .current_dir(root)
         .arg("--config")
         .arg(cfg)
@@ -131,7 +131,7 @@ specialist-*.md)
  exit 0;;
 judge.md)
  grep -q 'Verification pass' "$1"
- grep -q 'Dropped fraction' .verdict/candidates.json
+ grep -q 'Dropped fraction' .kansa/candidates.json
  grep -q "Dropped fraction" "$1"
  test ! -e "$FIX/fail-judge"
  ;;
@@ -142,7 +142,7 @@ echo '{"summary":"verified clean","verdict":"approve","findings":[]}'
     let cfg = store.join("config.toml");
     fs::write(&cfg,format!("[github]\nowners=['example']\n[storage]\ndata_dir={store:?}\n[reviewer]\nbackend='custom'\nmodel='fixture'\nspecialists=1\ncustom_command=['sh',{fake:?},'{{prompt_file}}']\n")).unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_verdict"))
+        Command::new(env!("CARGO_BIN_EXE_kansa"))
             .current_dir(root)
             .env("FIX", store)
             .arg("--config")
@@ -211,13 +211,13 @@ echo '{"summary":"verified clean","verdict":"approve","findings":[]}'
         );
         fs::remove_file(store.join(fault)).unwrap();
     }
-    assert!(!root.join(".verdict").exists());
+    assert!(!root.join(".kansa").exists());
 }
 
 fn explain(root: &Path, store: &Path, options: &str) -> String {
     let cfg = store.join("inspect.toml");
     fs::write(&cfg,format!("[github]\nowners=['example']\n[storage]\ndata_dir={store:?}\n[reviewer]\nbackend='agy'\nmodel='fixture'\nbin='not-a-model'\n{options}\n")).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_verdict"))
+    let out = Command::new(env!("CARGO_BIN_EXE_kansa"))
         .current_dir(root)
         .arg("--config")
         .arg(cfg)

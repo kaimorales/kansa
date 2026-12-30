@@ -1,0 +1,4 @@
+interface:
+  display_name: "Kansa Review"
+  short_description: "Check local changes and verify fixes with Kansa"
+  default_prompt: "Use $kansa-review to review my changes against the base branch and report confirmed regressions."

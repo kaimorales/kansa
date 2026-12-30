@@ -1,4 +1,4 @@
-"""Offline comparison of revision-checked Verdict decisions and archived inline reviews."""
+"""Offline comparison of revision-checked Kansa decisions and archived inline reviews."""
 
 import argparse
 import hashlib
@@ -64,7 +64,7 @@ def clean(s):
     )
     s = re.split(r"<details|\x60\x60\x60suggestion", s, flags=re.IGNORECASE)[0]
     s = re.sub(
-        r"\b(?:greptile|neon|helium|gemini|verdict)\b",
+        r"\b(?:greptile|neon|helium|gemini|verdict|kansa)\b",
         "[reviewer]",
         s,
         flags=re.IGNORECASE,

@@ -59,14 +59,14 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            asset: verdict-windows-x86_64.exe
-            bin: target/release/verdict.exe
+            asset: kansa-windows-x86_64.exe
+            bin: target/release/kansa.exe
           - os: ubuntu-latest
-            asset: verdict-linux-x86_64
-            bin: target/release/verdict
+            asset: kansa-linux-x86_64
+            bin: target/release/kansa
           - os: macos-latest
-            asset: verdict-macos-aarch64
-            bin: target/release/verdict
+            asset: kansa-macos-aarch64
+            bin: target/release/kansa
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -76,7 +76,7 @@ jobs:
       - run: cargo build --locked --release
       - name: Exercise delivery recovery and polling on the release executable
         if: runner.os == 'Linux'
-        run: python3 lab/soak.py --verdict target/release/verdict --cycles 8 --daemon-cycles 2
+        run: python3 lab/soak.py --kansa target/release/kansa --cycles 8 --daemon-cycles 2
       - name: Stage asset
         shell: bash
         run: |
@@ -91,7 +91,7 @@ jobs:
         run: |
           set -euo pipefail
           actual="$("./${ASSET}" --version)"
-          expected="verdict ${EXPECTED_VERSION}"
+          expected="kansa ${EXPECTED_VERSION}"
           if [ "$actual" != "$expected" ]; then
             echo "Expected version '${expected}', got '${actual}'" >&2
             exit 1
@@ -105,7 +105,7 @@ jobs:
             fi
           done
 
-          tmpdir=".verdict-smoke-$$"
+          tmpdir=".kansa-smoke-$$"
           trap 'rm -rf "$tmpdir"' EXIT
           mkdir -p "$tmpdir"
           cfg="${tmpdir}/config.toml"
@@ -127,6 +127,21 @@ jobs:
             shasum -a 256 "$ASSET" > "${ASSET}.sha256"
           fi
           cat "${ASSET}.sha256"
+      - name: Collect license notices for all release targets
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/release_licenses.py > LICENSES.txt
+          sha256sum LICENSES.txt > LICENSES.txt.sha256
+      - name: Upload license notices
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-licenses
+          path: |
+            LICENSES.txt
+            LICENSES.txt.sha256
+          if-no-files-found: error
+          retention-days: 7
       - name: Upload release asset artifact
         uses: actions/upload-artifact@v4
         with:
@@ -154,6 +169,8 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
+          test -s LICENSES.txt
+          test -s LICENSES.txt.sha256
           sha256sum -c ./*.sha256
           LC_ALL=C cat ./*.sha256 > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
@@ -162,4 +179,5 @@ jobs:
         with:
           files: dist/*
           fail_on_unmatched_files: true
+          body: "Download LICENSES.txt alongside your binary for copyright notices and dependency source links. Verify both files against SHA256SUMS.txt."
           generate_release_notes: true

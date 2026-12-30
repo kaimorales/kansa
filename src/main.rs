@@ -30,7 +30,7 @@ use tracing::{error, info};
 
 #[derive(Parser)]
 #[command(
-    name = "verdict",
+    name = "kansa",
     version,
     about = "Self-hosted, local-checkout AI PR reviewer powered by your own CLI subscriptions"
 )]
@@ -47,7 +47,7 @@ struct Cli {
 enum Commands {
     /// Review the committed branch locally, with no GitHub requests or posts
     Check {
-        /// Choose a fixed review budget (one, two or three model calls)
+        /// Choose a fixed review budget (one or two model calls)
         #[arg(long, value_enum)]
         mode: Option<config::ReviewMode>,
         /// Inspect evidence and the call budget without running any model
@@ -101,19 +101,19 @@ enum Commands {
     Seed,
     /// Run a single poll cycle and exit
     Once {
-        /// Choose a fixed review budget (one, two or three model calls)
+        /// Choose a fixed review budget (one or two model calls)
         #[arg(long, value_enum)]
         mode: Option<config::ReviewMode>,
     },
     /// Poll continuously on github.poll_interval_secs
     Daemon {
-        /// Choose a fixed review budget (one, two or three model calls)
+        /// Choose a fixed review budget (one or two model calls)
         #[arg(long, value_enum)]
         mode: Option<config::ReviewMode>,
     },
-    /// Review one specific PR on demand (e.g. `verdict review owner/repo#42`)
+    /// Review one specific PR on demand (e.g. `kansa review owner/repo#42`)
     Review {
-        /// Choose a fixed review budget (one, two or three model calls)
+        /// Choose a fixed review budget (one or two model calls)
         #[arg(long, value_enum)]
         mode: Option<config::ReviewMode>,
         /// Target PR formatted as owner/repo#number
@@ -129,7 +129,7 @@ enum Commands {
     Resolve {
         /// Pull request in owner/repo#number format
         target: String,
-        /// Full pending commit ID from verdict status --pending
+        /// Full pending commit ID from kansa status --pending
         #[arg(long)]
         sha: String,
         /// I verified the review was never posted. Allow a future retry.
@@ -150,7 +150,7 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("verdict=info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("kansa=info")),
         )
         // Keep redirected stage timings readable by log consumers in CI.
         .with_ansi(
@@ -290,7 +290,7 @@ fn main() -> Result<()> {
                 owners = ?cfg.github.owners,
                 interval_secs = interval.as_secs(),
                 model = %cfg.reviewer.model,
-                "starting verdict daemon"
+                "starting kansa daemon"
             );
             let engine = ReviewEngine::new(cfg)?;
             let mut delay = interval;

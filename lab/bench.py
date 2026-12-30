@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Tiny stdlib PR-review benchmark harness for `verdict check --base main --json`.
+"""Tiny stdlib PR-review benchmark harness for `kansa check --base main --json`.
 
 Materializes invented Python repositories in temporary directories using
 `git init` (no worktrees, no hooks, explicit local fixture author), runs a
-supplied `verdict` binary at candidate HEAD, and scores output conservatively.
+supplied `kansa` binary at candidate HEAD, and scores output conservatively.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from typing import Any, Sequence
 from cases import CASES, BenchmarkCase, CommitSpec, ExpectedSignal, select_cases
 
 FIXTURE_AUTHOR_NAME = "Lab Fixture"
-FIXTURE_AUTHOR_EMAIL = "fixture@verdict.local"
+FIXTURE_AUTHOR_EMAIL = "fixture@kansa.local"
 MAX_CODE_LINES_PER_CASE = 120
 CONTROL_PAIRS = (
     ("serial_sort_collision", "clean_serial_sort"),
@@ -49,7 +49,7 @@ FORBIDDEN_LEAK_TOKENS = (
     "expect_finding",
     "expected_signal",
     "clean_lookalike",
-    "verdict-lab",
+    "kansa-lab",
     "BUG:",
     "REGRESSION:",
 )
@@ -182,12 +182,12 @@ def _finding_strict_match(finding: dict[str, Any], expected: ExpectedSignal) -> 
     )
 
 
-def parse_verdict_items(payload: Any) -> list[dict[str, Any]]:
+def parse_kansa_items(payload: Any) -> list[dict[str, Any]]:
     if not isinstance(payload, dict):
-        raise ValueError("verdict JSON root must be an object")
+        raise ValueError("kansa JSON root must be an object")
     items = payload.get("items")
     if not isinstance(items, list):
-        raise ValueError("verdict JSON object must contain a list under 'items'")
+        raise ValueError("kansa JSON object must contain a list under 'items'")
     parsed: list[dict[str, Any]] = []
     for idx, item in enumerate(items):
         if not isinstance(item, dict):
@@ -213,7 +213,7 @@ def score_case(
     items: Sequence[dict[str, Any]],
     elapsed_ms: int = 0,
 ) -> CaseScore:
-    """Conservatively score parsed verdict items against a benchmark case."""
+    """Conservatively score parsed kansa items against a benchmark case."""
     active = [item for item in items if item.get("withheld") is None]
     withheld = [item for item in items if item.get("withheld") is not None]
 
@@ -287,13 +287,13 @@ def score_case(
     )
 
 
-def build_verdict_cmd(
-    verdict_bin: str,
+def build_kansa_cmd(
+    kansa_bin: str,
     config_path: str | None,
     base_branch: str,
     review_mode: str | None = None,
 ) -> list[str]:
-    cmd = [os.path.abspath(verdict_bin)]
+    cmd = [os.path.abspath(kansa_bin)]
     if config_path:
         cmd.extend(["--config", os.path.abspath(config_path)])
     cmd.extend(["check", "--base", base_branch, "--json"])
@@ -302,9 +302,9 @@ def build_verdict_cmd(
     return cmd
 
 
-def run_verdict_case(
+def run_kansa_case(
     case: BenchmarkCase,
-    verdict_bin: str,
+    kansa_bin: str,
     config_path: str | None,
     base_branch: str,
     timeout_secs: int,
@@ -318,7 +318,7 @@ def run_verdict_case(
     t0 = time.monotonic()
     try:
         materialize_repo(case, repo_dir, base_branch=base_branch)
-        cmd = build_verdict_cmd(verdict_bin, config_path, base_branch, review_mode)
+        cmd = build_kansa_cmd(kansa_bin, config_path, base_branch, review_mode)
         try:
             proc = subprocess.run(
                 cmd,
@@ -367,13 +367,13 @@ def run_verdict_case(
                     extra_active_findings=0,
                     false_positive_count=0,
                     elapsed_ms=elapsed_ms,
-                    detail=f"verdict failed (rc={proc.returncode}): {snippet}",
+                    detail=f"kansa failed (rc={proc.returncode}): {snippet}",
                 ),
                 kept_path,
             )
         try:
             payload = json.loads(proc.stdout)
-            items = parse_verdict_items(payload)
+            items = parse_kansa_items(payload)
         except (json.JSONDecodeError, ValueError) as exc:
             return (
                 CaseScore(
@@ -389,7 +389,7 @@ def run_verdict_case(
                     extra_active_findings=0,
                     false_positive_count=0,
                     elapsed_ms=elapsed_ms,
-                    detail=f"invalid verdict JSON: {exc}",
+                    detail=f"invalid kansa JSON: {exc}",
                 ),
                 kept_path,
             )
@@ -452,7 +452,7 @@ def _run_case_assertion(repo_dir: Path, test_code: str) -> subprocess.CompletedP
 
 
 def _verify_fixture_case(case: BenchmarkCase) -> dict[str, Any]:
-    with tempfile.TemporaryDirectory(prefix=f"verdict-lab-selftest-{case.name}-") as tmp:
+    with tempfile.TemporaryDirectory(prefix=f"kansa-lab-selftest-{case.name}-") as tmp:
         repo_dir = Path(tmp) / case.name
         materialize_repo(case, repo_dir, base_branch="main")
 
@@ -605,12 +605,12 @@ def _verify_harness_units() -> list[str]:
     assert [c.name for c in picked] == ["clean_contract_migration"]
     checks.append("case_selection_and_limit")
 
-    # 4. End-to-end mock verdict CLI invocation (no model calls).
-    with tempfile.TemporaryDirectory(prefix="verdict-lab-mock-") as tmp:
+    # 4. End-to-end mock kansa CLI invocation (no model calls).
+    with tempfile.TemporaryDirectory(prefix="kansa-lab-mock-") as tmp:
         tmp_path = Path(tmp)
         cfg_file = tmp_path / "config.toml"
         cfg_file.write_text("# mock config\n", encoding="utf-8")
-        mock_bin = tmp_path / "mock-verdict"
+        mock_bin = tmp_path / "mock-kansa"
         mock_bin.write_text(
             "#!/usr/bin/env python3\n"
             "import json, os, sys\n"
@@ -630,20 +630,20 @@ def _verify_harness_units() -> list[str]:
             encoding="utf-8",
         )
         mock_bin.chmod(mock_bin.stat().st_mode | stat.S_IXUSR)
-        score, _ = run_verdict_case(
+        score, _ = run_kansa_case(
             case=reg,
-            verdict_bin=str(mock_bin),
+            kansa_bin=str(mock_bin),
             config_path=str(cfg_file),
             base_branch="main",
             timeout_secs=15,
             keep_repos=False,
         )
         assert score.status == "pass" and score.strict_hit, score
-        for mode in ("fast", "verified", "deep"):
-            args = parse_args(["--verdict", str(mock_bin), "--review-mode", mode])
-            command = build_verdict_cmd(args.verdict, None, args.base, args.review_mode)
+        for mode in ("standard", "fast", "verified", "deep"):
+            args = parse_args(["--kansa", str(mock_bin), "--review-mode", mode])
+            command = build_kansa_cmd(args.kansa, None, args.base, args.review_mode)
             assert command[1:] == ["check", "--base", "main", "--json", "--mode", mode]
-    checks.append("mock_verdict_cli_plumbing")
+    checks.append("mock_kansa_cli_plumbing")
 
     # Controls must remain indistinguishable from the patch alone.
     by_name = {c.name: c for c in CASES}
@@ -702,7 +702,7 @@ def run_self_test(cases: Sequence[BenchmarkCase], as_json: bool) -> int:
     if as_json:
         print(json.dumps(report, indent=2))
     else:
-        print("verdict lab --self-test")
+        print("kansa lab --self-test")
         for row in case_reports:
             if row["status"] == "ok":
                 kind = "regression" if row["expect_finding"] else "clean"
@@ -728,7 +728,7 @@ def print_human_report(
     summary: dict[str, Any],
     kept_repos: dict[str, str],
 ) -> None:
-    print("verdict lab benchmark results")
+    print("kansa lab benchmark results")
     for s in scores:
         tag = s.status.upper()
         kind = "regression" if s.expect_finding else "clean"
@@ -762,24 +762,24 @@ def print_human_report(
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run or self-test the tiny Python PR-review benchmark for verdict."
+        description="Run or self-test the tiny Python PR-review benchmark for kansa."
     )
     parser.add_argument(
-        "--verdict",
-        help="Path to the verdict binary (required unless --self-test or --list is set).",
+        "--kansa",
+        help="Path to the kansa binary (required unless --self-test or --list is set).",
     )
     parser.add_argument(
         "--config",
-        help="Optional path to verdict config.toml passed via --config.",
+        help="Optional path to kansa config.toml passed via --config.",
     )
     parser.add_argument(
         "--base",
         default="main",
-        help="Base git branch name to create and pass to `verdict check --base` (default: main).",
+        help="Base git branch name to create and pass to `kansa check --base` (default: main).",
     )
     parser.add_argument(
-        "--review-mode", choices=("fast", "verified", "deep"),
-        help="Choose a Verdict call budget. Defaults to the configured reviewer settings.",
+        "--review-mode", choices=("standard", "fast", "verified", "deep"),
+        help="Choose a Kansa call budget. Defaults to the configured reviewer settings.",
     )
     parser.add_argument(
         "--case",
@@ -796,7 +796,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--timeout",
         type=int,
         default=300,
-        help="Per-case timeout in seconds when invoking verdict (default: 300).",
+        help="Per-case timeout in seconds when invoking kansa (default: 300).",
     )
     parser.add_argument(
         "--self-test",
@@ -854,16 +854,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.self_test:
         return run_self_test(selected, as_json=args.json)
 
-    if not args.verdict:
-        print("error: supply --verdict PATH (or use --self-test / --list)", file=sys.stderr)
+    if not args.kansa:
+        print("error: supply --kansa PATH (or use --self-test / --list)", file=sys.stderr)
         return 2
 
     scores: list[CaseScore] = []
     kept_repos: dict[str, str] = {}
     for case in selected:
-        score, kept = run_verdict_case(
+        score, kept = run_kansa_case(
             case=case,
-            verdict_bin=args.verdict,
+            kansa_bin=args.kansa,
             config_path=args.config,
             base_branch=args.base,
             timeout_secs=args.timeout,

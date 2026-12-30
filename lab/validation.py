@@ -1,4 +1,4 @@
-"""Export one completed named-mode Verdict decision to Validation Bench v0.1."""
+"""Export one completed named-mode Kansa decision to Validation Bench v0.1."""
 import argparse
 import json
 import os
@@ -48,7 +48,10 @@ def comments(decision):
 
 
 def export(decision, context, mode, destination):
-    if decision["mode"] != mode or mode not in ("fast", "verified", "deep"):
+    aliases = {"fast": "standard"}
+    if mode not in ("standard", "fast", "verified", "deep") or (
+        aliases.get(decision["mode"], decision["mode"]) != aliases.get(mode, mode)
+    ):
         raise ValueError("unexpected review mode")
     for field in ("head", "base"):
         if not re.fullmatch("[0-9a-f]{40}", decision[field]):
@@ -83,7 +86,7 @@ def unique_fields(pairs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", required=True, choices=["fast", "verified", "deep"])
+    parser.add_argument("--mode", required=True, choices=["standard", "fast", "verified", "deep"])
     parser.add_argument("--pr-context", required=True, type=Path)
     parser.add_argument("decision", type=Path)
     parser.add_argument("output", type=Path)

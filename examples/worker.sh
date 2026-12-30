@@ -6,7 +6,7 @@ dir=$(mktemp -d)
 echo "Example repository: $dir"
 cd "$dir"
 git init -q -b main
-git config user.name "Verdict fixture"
+git config user.name "Kansa fixture"
 git config user.email fixture@example.org
 git config core.hooksPath /dev/null
 git config commit.gpgsign false
@@ -45,4 +45,4 @@ def take(pending):
 PY
 git commit -qam "Return None for an empty queue"
 printf 'cd "%s"\n' "$dir"
-echo 'verdict check --base main'
+echo 'kansa check --base main'

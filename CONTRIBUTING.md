@@ -1,4 +1,4 @@
-# Contributing to verdict
+# Contributing to Kansa
 
 Thanks for contributing! Keep changes small, focused, and easy to review.
 
@@ -25,7 +25,7 @@ cargo build --locked --release
 
 Run `cargo run -- demo` without credentials. Run `python3 lab/bench.py --self-test` to verify the synthetic repositories and scoring logic. See [the lab guide](lab/README.md) for real-model checks. Include the trigger and a regression test when changing review decisions.
 
-Use a trusted fixture and `verdict review owner/repo#42 --dry-run` for live previews. A normal review or poll can publish comments under the authenticated GitHub account.
+Use a trusted fixture and `kansa review owner/repo#42 --dry-run` for live previews. A normal review or poll can publish comments under the authenticated GitHub account.
 
 ## Issues and pull requests
 

@@ -9,7 +9,7 @@ import unittest
 
 from validation import comments
 
-BINARY = Path(os.environ.get("VERDICT", Path(__file__).resolve().parents[1] / "target/release/verdict")).resolve()
+BINARY = Path(os.environ.get("KANSA", Path(__file__).resolve().parents[1] / "target/release/kansa")).resolve()
 EXPORT = Path(__file__).with_name("validation.py").resolve()
 
 
@@ -71,7 +71,7 @@ class ExportTests(unittest.TestCase):
                 return subprocess.run([sys.executable, EXPORT, "--mode", mode, "--pr-context",
                                        metadata, decision, dest], capture_output=True, env=env)
 
-            for mode in ("fast", "verified", "deep"):
+            for mode in ("standard", "fast", "verified", "deep"):
                 decision.write_bytes(subprocess.check_output([
                     BINARY, "--config", config, "check", "--base", "greptile-base", "--mode", mode,
                     "--repo", context["repo"], "--pr-context", metadata, "--json",

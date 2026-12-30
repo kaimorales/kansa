@@ -257,7 +257,8 @@ fn run_codex(
     for attempt in 1..=2 {
         let stderr_low = String::from_utf8_lossy(&last_out.stderr).to_ascii_lowercase();
         let stdout_low = String::from_utf8_lossy(&last_out.stdout).to_ascii_lowercase();
-        if !stderr_low.contains("cybersecurity risk") && !stdout_low.contains("cybersecurity risk") {
+        if !stderr_low.contains("cybersecurity risk") && !stdout_low.contains("cybersecurity risk")
+        {
             break;
         }
         tracing::warn!(model = %spec.model, attempt, "codex flagged possible cybersecurity risk; retrying with neutral framing");

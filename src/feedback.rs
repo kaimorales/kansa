@@ -142,7 +142,7 @@ fn list(dir: &Path, repo: &str, before: Option<i64>) -> Result<String> {
     if rows.next()?.is_some() {
         writeln!(
             output,
-            "Older notes: verdict feedback list {repo} --before {last_id}"
+            "Older notes: kansa feedback list {repo} --before {last_id}"
         )?;
     }
     Ok(output)

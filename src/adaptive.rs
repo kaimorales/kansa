@@ -1,4 +1,4 @@
-//! One round of reviewer-directed lookups. Only Verdict constructs Git commands.
+//! One round of reviewer-directed lookups. Only Kansa constructs Git commands.
 use crate::{diff::DiffMap, trace::Session};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ use std::{
 };
 
 pub const LIMIT: usize = 3;
-pub const ASK: &str = "You can request one round of targeted repository evidence for concrete unresolved application behavior. Use questions for a suspicion that could change your review, including a possible regression you cannot yet prove. Give the exact changed path, a single identifier (function, method or type), and a short factual question about an input and observable consequence. Verdict will retrieve earlier source, current references and history for a verifier. Do not put uncertain claims in findings. Return questions: [] when nothing needs investigation. Maximum three questions. Do not request commands or private reasoning.";
+pub const ASK: &str = "You can request one round of targeted repository evidence for concrete unresolved application behavior. Use questions for a suspicion that could change your review, including a possible regression you cannot yet prove. Give the exact changed path, a single identifier (function, method or type), and a short factual question about an input and observable consequence. Kansa will retrieve earlier source, current references and history for a verifier. Do not put uncertain claims in findings. Return questions: [] when nothing needs investigation. Maximum three questions. Do not request commands or private reasoning.";
 pub const VERIFY: &str = "Resolve each question in the evidence using the actual caller, guards and prior behavior. Compare the same input at the merge base and HEAD. Check for newly reachable failures even if the implementation itself is old. A missing match or name coincidence proves nothing. Mention unresolved questions in the summary and use comment rather than approve for unresolved cases. Report only established regressions.";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

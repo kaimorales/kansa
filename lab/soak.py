@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline process-level failure tests against a built Verdict binary (POSIX)."""
+"""Offline process-level failure tests against a built Kansa binary (POSIX)."""
 
 import argparse
 from contextlib import closing
@@ -73,7 +73,7 @@ case "$1 $2" in
       *) exit 72 ;;
     esac ;;
   "model review")
-    test -s .verdict/pr.diff
+    test -s .kansa/pr.diff
     grep -q 'jobs.pop(0)' queue.py
     echo run >> "$FIX/models"
     if test -f "$FIX/pause_model"; then
@@ -84,7 +84,7 @@ case "$1 $2" in
       done
       touch "$FIX/model_released"
     fi
-    if test -f "$FIX/hang_verifier" && test -f .verdict/candidates.json; then
+    if test -f "$FIX/hang_verifier" && test -f .kansa/candidates.json; then
       echo '{"summary":"Incomplete verifier","verdict":"approve","findings":[]}'
       touch "$FIX/approval_written"
       exec sleep 15
@@ -199,7 +199,7 @@ custom_command=[{json.dumps(str(stub))},"model","review"]
         return result
 
     def state(self, head=None):
-        db = self.path / "store" / "verdict.db"
+        db = self.path / "store" / "kansa.db"
         con = sqlite3.connect(db)
         try:
             return con.execute(
@@ -250,7 +250,7 @@ def interrupted_checkout(f):
 
 def database_failures(f):
     # Abort specific SQLite writes deterministically without filling the host disk.
-    db = sqlite3.connect(f.path / "store" / "verdict.db")
+    db = sqlite3.connect(f.path / "store" / "kansa.db")
     try:
         db.execute("""CREATE TRIGGER fail_before BEFORE INSERT ON reviews
                       WHEN NEW.status='pending' BEGIN SELECT RAISE(ABORT,'simulated write failure'); END""")
@@ -275,7 +275,7 @@ def database_failures(f):
 
 
 def crash(f):
-    # Kill only Verdict while the submission response is in flight.
+    # Kill only Kansa while the submission response is in flight.
     gate = f.path / "pause"
     gate.touch()
     with (f.path / "daemon.log").open("w") as log:
@@ -305,7 +305,7 @@ def crash(f):
         dict(row, user={"login": "unrelated"}),
         dict(row, state="PENDING"),
         dict(row, commit_id=f.base),
-        dict(row, body=row["body"].replace("verdict-delivery ", "verdict-delivery 0")),
+        dict(row, body=row["body"].replace("kansa-delivery ", "kansa-delivery 0")),
     ]])
     check(f.once(allow_failure=True).returncode == 1 and f.state() == ("pending",),
           "Unrelated, pending, or mismatched review acknowledged the delivery")
@@ -459,7 +459,7 @@ def verifier_timeout(f):
           "Verifier did not reach the simulated timeout")
     check(f.count("models") == 2 and not f.count("posts") and f.state() == ("failed",),
           "An unfinished verifier published the draft or its own approval")
-    with closing(sqlite3.connect(f.path / "store" / "verdict.db")) as db:
+    with closing(sqlite3.connect(f.path / "store" / "kansa.db")) as db:
         failures, error = db.execute(
             "SELECT failures,error FROM reviews WHERE repo=? AND pr_number=7 AND head_sha=?",
             (REPO, f.head),
@@ -548,13 +548,13 @@ def daemon_soak(f, cycles):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--verdict", type=Path, default=ROOT / "target/debug/verdict")
+    parser.add_argument("--kansa", type=Path, default=ROOT / "target/debug/kansa")
     parser.add_argument("--cycles", type=int, default=8, help="distinct revisions, two polls each")
     parser.add_argument("--daemon-cycles", type=int, default=0, help="optional real 15s polls")
     args = parser.parse_args()
     if os.name != "posix" or args.cycles < 1 or args.daemon_cycles < 0:
         parser.error("requires POSIX, positive --cycles and nonnegative --daemon-cycles")
-    binary = args.verdict.resolve(strict=True)
+    binary = args.kansa.resolve(strict=True)
     cases = {
         "kill during inference + checkout reclamation": interrupted_checkout,
         "transaction rollback before and after POST": database_failures,
@@ -574,7 +574,7 @@ def main():
         cases[f"{args.daemon_cycles} daemon cycles"] = lambda f: daemon_soak(f, args.daemon_cycles)
     failures = 0
     for name, test in cases.items():
-        with tempfile.TemporaryDirectory(prefix="verdict soak ") as tmp:
+        with tempfile.TemporaryDirectory(prefix="kansa soak ") as tmp:
             try:
                 test(Fixture(Path(tmp), binary))
             except (AssertionError, subprocess.SubprocessError, OSError, sqlite3.Error) as e:

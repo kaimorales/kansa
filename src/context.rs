@@ -324,7 +324,10 @@ pub fn inspect(
     let mut related: Vec<_> = related.into_iter().collect();
     related.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
     let mut lines = Vec::new();
-    if let Ok(notes) = git.read(&["show", &format!("{base}:.verdict.md")]) {
+    if let Ok(notes) = git
+        .read(&["show", &format!("{base}:.kansa.md")])
+        .or_else(|_| git.read(&["show", &format!("{base}:.verdict.md")]))
+    {
         lines.push("Repository conventions from the base revision".into());
         lines.push(notes.chars().take(1800).collect());
     }

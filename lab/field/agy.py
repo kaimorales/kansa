@@ -33,12 +33,12 @@ with tempfile.TemporaryDirectory(prefix="blind-patch-") as tmp:
         if "full checked-out" in prompt or "Changed-line index" in prompt:
             sys.exit("incompatible review prompt")
         root = Path(tmp)
-        (root / ".verdict").mkdir()
-        shutil.copyfile(".verdict/pr.diff", root / ".verdict/pr.diff")
+        (root / ".kansa").mkdir()
+        shutil.copyfile(".kansa/pr.diff", root / ".kansa/pr.diff")
     args[i] = prompt
-    # Return the original structured response to Verdict for filtering.
+    # Return the original structured response to Kansa for filtering.
     run = subprocess.run(
-        [os.environ["VERDICT_AGY"], "--sandbox", *args],
+        [os.environ["KANSA_AGY"], "--sandbox", *args],
         cwd=root,
         stdout=subprocess.PIPE,
         check=False,

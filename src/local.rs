@@ -294,7 +294,9 @@ pub fn check(
             }
             if let Some(judge) = plan.judge {
                 if plan.verify_empty_only {
-                    println!("\nSecond-look verifier only when primary returns 0 findings · {judge}");
+                    println!(
+                        "\nSecond-look verifier only when primary returns 0 findings · {judge}"
+                    );
                 } else if plan.second_model.is_some() {
                     println!("\nVerify both reviews including clean results · {judge}");
                 } else if matches!(

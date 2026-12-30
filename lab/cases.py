@@ -1,4 +1,4 @@
-"""Invented tiny Python repository fixtures for the verdict PR-review lab.
+"""Invented tiny Python repository fixtures for the kansa PR-review lab.
 
 All answer keys and self-test verification scripts live in this module and are
 never written into the generated temporary repositories.

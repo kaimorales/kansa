@@ -4,7 +4,7 @@ From the repository root on Linux or macOS, build the exact binary you want to t
 
 ```sh
 cargo build --locked --release
-python3 lab/soak.py --verdict target/release/verdict
+python3 lab/soak.py --kansa target/release/kansa
 ```
 
 Each scenario creates a disposable Git repository, an isolated home and a fresh SQLite store. Git can use only the file transport. A local executable supplies both GitHub CLI responses and scripted model output. The test starts by polling an empty repository, then exposes a new PR. It checks the real CLI's exit status, database records, submitted JSON and subprocess counts.
@@ -26,7 +26,7 @@ Each scenario creates a disposable Git repository, an isolated home and a fresh 
 For a longer run, increase the number of revisions or include a real, continuously running daemon.
 
 ```sh
-python3 lab/soak.py --verdict target/release/verdict --cycles 100 --daemon-cycles 10
+python3 lab/soak.py --kansa target/release/kansa --cycles 100 --daemon-cycles 10
 ```
 
 Each revision adds two fresh `once` processes. The optional daemon test waits for the next discovery after the requested cycles, adding about 15 seconds per cycle. It checks that a stable PR triggers a single inference and submission. All selected scenarios must pass for exit code zero.

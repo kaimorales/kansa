@@ -23,12 +23,17 @@ fn manifest_tokens(diff: &str) -> BTreeSet<String> {
             active = false;
             continue;
         }
-        if !active || (!line.starts_with('+') && !line.starts_with('-')) || line.starts_with("+++") || line.starts_with("---") {
+        if !active
+            || (!line.starts_with('+') && !line.starts_with('-'))
+            || line.starts_with("+++")
+            || line.starts_with("---")
+        {
             continue;
         }
         let low = line.to_ascii_lowercase();
         for tool in [
-            "pnpm", "yarn", "npm", "bun", "node", "vercel", "uv", "poetry", "pip", "cargo", "rustup",
+            "pnpm", "yarn", "npm", "bun", "node", "vercel", "uv", "poetry", "pip", "cargo",
+            "rustup",
         ] {
             if low.contains(tool) {
                 tokens.insert(tool.to_string());

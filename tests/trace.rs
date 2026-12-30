@@ -82,10 +82,10 @@ custom_command=['sh',{script:?},'{{prompt_file}}','{{schema_file}}']
 }
 
 fn check(store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_verdict"))
+    Command::new(env!("CARGO_BIN_EXE_kansa"))
         .current_dir(store.join("repo"))
         .env("FIX", store)
-        .env("RUST_LOG", "verdict=info")
+        .env("RUST_LOG", "kansa=info")
         .env_remove("NO_COLOR")
         .arg("--config")
         .arg(store.join("config.toml"))
@@ -433,8 +433,8 @@ test "$6" = --output-schema
 test -s "$7"
 test "$8" = --sandbox
 test "$9" = read-only
-if [ -f .verdict/candidates.json ]; then
-    cp .verdict/candidates.json "$FIX/evidence"
+if [ -f .kansa/candidates.json ]; then
+    cp .kansa/candidates.json "$FIX/evidence"
     echo "$model" > "$FIX/verifier"
     model=judge
 elif [ "$model" = repeat ]; then
@@ -869,7 +869,7 @@ fn adaptive_plain_text_reports_the_verifiers_uncertainty() {
             .to_string(),
     )
     .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_verdict"))
+    let out = Command::new(env!("CARGO_BIN_EXE_kansa"))
         .current_dir(dir.join("repo"))
         .env("FIX", dir)
         .arg("--config")
@@ -950,7 +950,7 @@ fn previews_report_only_effort_forwarded_to_each_backend() {
 fn text_preview_distinguishes_fast_mode_from_model_and_effort() {
     let tmp = review_mode("deep");
     let dir = tmp.path();
-    let out = Command::new(env!("CARGO_BIN_EXE_verdict"))
+    let out = Command::new(env!("CARGO_BIN_EXE_kansa"))
         .current_dir(dir.join("repo"))
         .arg("--config")
         .arg(dir.join("config.toml"))
@@ -1254,7 +1254,7 @@ fn verified_mode_supports_separate_judge_model_and_effort() {
     let bin = dir.join("model");
     let script = fs::read_to_string(&bin).unwrap().replace(
         "test \"$5\" = 'model_reasoning_effort=\"xhigh\"'",
-        "if [ -f .verdict/candidates.json ]; then echo \"$5\" > \"$FIX/verifier_effort\"; else test \"$5\" = 'model_reasoning_effort=\"xhigh\"'; fi",
+        "if [ -f .kansa/candidates.json ]; then echo \"$5\" > \"$FIX/verifier_effort\"; else test \"$5\" = 'model_reasoning_effort=\"xhigh\"'; fi",
     );
     fs::write(&bin, script).unwrap();
 
@@ -1289,7 +1289,9 @@ fn verified_mode_supports_separate_judge_model_and_effort() {
         "sol-verifier"
     );
     assert_eq!(
-        fs::read_to_string(dir.join("verifier_effort")).unwrap().trim(),
+        fs::read_to_string(dir.join("verifier_effort"))
+            .unwrap()
+            .trim(),
         "model_reasoning_effort=\"high\""
     );
     let first_prompt = fs::read_to_string(dir.join("first.in")).unwrap();

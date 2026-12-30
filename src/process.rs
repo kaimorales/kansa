@@ -148,7 +148,7 @@ fn terminate(child: &mut Child) -> io::Result<std::process::ExitStatus> {
     #[cfg(unix)]
     {
         // SAFETY: process_group(0) created a private group whose ID is
-        // the unreaped child's positive PID. Never signal Verdict's group.
+        // the unreaped child's positive PID. Never signal Kansa's group.
         unsafe {
             libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
         }

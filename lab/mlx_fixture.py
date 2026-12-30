@@ -10,7 +10,7 @@ weights, prompt_path, schema_path = sys.argv[1:]
 if not Path(weights).is_dir():
     raise SystemExit("Expected a local MLX model directory")
 prompt = Path(prompt_path).read_text() + "\nSchema\n" + Path(schema_path).read_text()
-prompt += "\n.verdict/pr.diff\n" + Path(".verdict/pr.diff").read_text()
+prompt += "\n.kansa/pr.diff\n" + Path(".kansa/pr.diff").read_text()
 for file in sorted(Path(".").rglob("*.py")):
     if file.is_symlink() or not file.resolve().is_relative_to(Path.cwd()):
         raise SystemExit("Fixture sources cannot be symlinks")

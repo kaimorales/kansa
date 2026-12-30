@@ -1,6 +1,6 @@
-# verdict lab
+# Kansa lab
 
-A tiny, stdlib-only Python benchmark harness for calibrating real-model PR reviews run through `verdict check --base main --json`.
+A tiny, stdlib-only Python benchmark harness for calibrating real-model PR reviews run through `kansa check --base main --json`.
 
 It creates 36 small invented Python repositories (<120 lines of code each) at runtime in temporary directories using `git init` (no `git worktree`, no git hooks, explicit local fixture author, no network). Every repository has a multi-commit `main` history and a `candidate` branch checked out at `HEAD`.
 
@@ -48,7 +48,7 @@ Requires Python 3 and `git` (no third-party packages).
 python3 lab/bench.py --self-test
 ```
 
-`--self-test` materializes each repository, checks repo hygiene (<120 lines, >=3 `main` commits, clean working tree, no answer-key leakage), runs author-written assertions against both `main` and `candidate` (verifying regressions pass on `main` and fail on `candidate`, while clean controls pass on both), and exercises the conservative scorer and mock `verdict` CLI plumbing.
+`--self-test` materializes each repository, checks repo hygiene (<120 lines, >=3 `main` commits, clean working tree, no answer-key leakage), runs author-written assertions against both `main` and `candidate` (verifying regressions pass on `main` and fail on `candidate`, while clean controls pass on both), and exercises the conservative scorer and mock `kansa` CLI plumbing.
 
 ### 2. List cases or run a subset
 
@@ -59,21 +59,21 @@ python3 lab/bench.py --self-test --limit 2
 python3 lab/bench.py --self-test --case proof_history,clean_proof_history
 ```
 
-### 3. Run against a real `verdict` binary
+### 3. Run against a real `kansa` binary
 
 ```bash
 python3 lab/bench.py \
-  --verdict /abs/path/to/verdict \
+  --kansa /abs/path/to/kansa \
   --config /abs/path/to/config.toml
 ```
 
-Use `--review-mode fast`, `--review-mode verified`, or `--review-mode deep` to compare call budgets without editing the config. Keep the same binary, model, effort, and cases. The JSON field `review_mode` records the override or `null` when omitted. Set `--timeout` high enough for the whole review including checkout and verification. The default 300 seconds applies to the entire case.
+Use `--review-mode standard`, `--review-mode verified`, or `--review-mode deep` to compare call budgets without editing the config. Keep the same binary, model, effort, and cases. The JSON field `review_mode` records the override or `null` when omitted. Set `--timeout` high enough for the whole review including checkout and verification. The default 300 seconds applies to the entire case.
 
 For a quick comparison, use one patch in two different caller contexts. The following runs up to twelve model calls across three modes.
 
 ```sh
-for mode in fast verified deep; do
-  python3 lab/bench.py --verdict target/release/verdict --timeout 750 \
+for mode in standard verified deep; do
+  python3 lab/bench.py --kansa target/release/kansa --timeout 750 \
     --case workshop_waitlist,clean_workshop_waitlist --review-mode "$mode" \
     --json > "review-$mode.json" || break
 done
@@ -82,7 +82,7 @@ done
 For each selected case without an override, `bench.py` executes:
 
 ```text
-/abs/path/to/verdict --config /abs/path/to/config.toml check --base main --json
+/abs/path/to/kansa --config /abs/path/to/config.toml check --base main --json
 ```
 
 in the materialized temporary repository at `candidate` `HEAD`, and parses stdout JSON matching:
@@ -122,7 +122,7 @@ Useful flags:
 
 ## Local MLX run
 
-The [recorded run](gemma-12b.json) used the original six synthetic cases with local 4-bit Gemma 4 12B instruction weights on Apple silicon. The model saw the prompt, schema, diff and all Python source files in each tiny checkout. It had no access to the scoring rules. Four regression findings matched the strict rules and both clean cases produced zero active findings. This run cannot tell us how a different backend would perform, how much history alone helped, or how Verdict compares with a commercial reviewer.
+The [recorded run](gemma-12b.json) used the original six synthetic cases with local 4-bit Gemma 4 12B instruction weights on Apple silicon. The model saw the prompt, schema, diff and all Python source files in each tiny checkout. It had no access to the scoring rules. Four regression findings matched the strict rules and both clean cases produced zero active findings. This run cannot tell us how a different backend would perform, how much history alone helped, or how Kansa compares with a commercial reviewer.
 
 To repeat the experiment with your own local MLX weights, install MLX LM in a Python environment on Apple silicon. Put the following in a separate configuration file, replacing all three absolute paths. Use this small-repository adapter only with the lab. The ordinary CLI backends can navigate a full checkout.
 
@@ -133,19 +133,19 @@ owners = ["fixture"]
 [reviewer]
 backend = "custom"
 model = "local-mlx"
-custom_command = ["/path/to/python", "/path/to/verdict/lab/mlx_fixture.py", "/path/to/model", "{prompt_file}", "{schema_file}"]
+custom_command = ["/path/to/python", "/path/to/kansa/lab/mlx_fixture.py", "/path/to/model", "{prompt_file}", "{schema_file}"]
 ```
 
 ```sh
 cargo build --release --locked
-python3 lab/bench.py --verdict target/release/verdict --config /path/to/lab.toml --json
+python3 lab/bench.py --kansa target/release/kansa --config /path/to/lab.toml --json
 ```
 
 ## Export a completed review for Validation Bench
 
-[Validation Bench v0.1](https://github.com/greptileai/validation-bench/blob/main/harness/README.md) accepts a JSON array of comments inside a review object. The offline exporter takes a successful `verdict check --json` decision and the same [PR context](../docs/operations.md#replaying-a-pull-request-locally) used to create it. Store each attempt outside the checkout in its own directory. Keep labels, later fixes and grading data out of the review environment.
+[Validation Bench v0.1](https://github.com/greptileai/validation-bench/blob/main/harness/README.md) accepts a JSON array of comments inside a review object. The offline exporter takes a successful `kansa check --json` decision and the same [PR context](../docs/operations.md#replaying-a-pull-request-locally) used to create it. Store each attempt outside the checkout in its own directory. Keep labels, later fixes and grading data out of the review environment.
 
-For a saved Verified attempt, run this from the Verdict root. The destination must be new.
+For a saved Verified attempt, run this from the Kansa root. The destination must be new.
 
 ```sh
 python3 lab/validation.py --mode verified --pr-context ../attempt/pr.json \
@@ -170,4 +170,4 @@ Use `--base main` instead of `--staged` for committed changes since the merge ba
 
 The helper reads the wheel as a ZIP archive. It never installs or imports the package. It looks for an exact `name==version` pin in a neighboring `manifest.json` requirements list or, when that file is absent, the root `requirements.txt`. It checks imports and attribute expressions on added Python lines, then prints up to 6,000 UTF-8 bytes of matching class methods, properties and direct helpers. It favors imported classes. Check the receiver and the actual execution path before relying on an excerpt. Treat all source as untrusted data.
 
-This is a local experiment. The helper makes no model calls, and Verdict does not automatically send this output to a reviewer. Empty output means no suitable excerpt was found. The helper can miss dynamic dispatch, inherited methods, unpinned packages and definitions too large to fit. Keep reviews given additional dependency source separate from repository-only benchmarks.
+This is a local experiment. The helper makes no model calls, and Kansa does not automatically send this output to a reviewer. Empty output means no suitable excerpt was found. The helper can miss dynamic dispatch, inherited methods, unpinned packages and definitions too large to fit. Keep reviews given additional dependency source separate from repository-only benchmarks.
