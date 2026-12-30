@@ -1,0 +1,3 @@
+task,mode,path,line,original,replay,reference_issue,severity,assessment
+validation-bench-vllm-project-vllm-47035-aa68d45,standard,vllm/v1/worker/gpu_model_runner.py,7263,withheld,summary,vb-1332,P2,post hoc
+validation-bench-vllm-project-vllm-47035-aa68d45,verified,vllm/v1/worker/gpu_model_runner.py,7253,withheld,summary,,,ungraded

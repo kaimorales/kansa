@@ -22,7 +22,7 @@
 - [ ] Tag the tested commit `v0.2.0` only when ready to publish. Pushing a version tag triggers a public GitHub Release.
 - [ ] Download the Linux x86-64, Windows x86-64 and macOS arm64 assets, `LICENSES.txt` and `SHA256SUMS.txt`. Verify checksums and smoke-test the downloads on their target systems.
 - [ ] If publishing on crates.io, recheck the package name, inspect `cargo package --list` and run `cargo publish --dry-run --locked`. Add a registry install command only after publication.
-- [ ] Confirm that `https://github.com/kaimorales/kansa/releases/latest` serves Kansa binaries, then publish the contents of [site](../site/) as static files at `https://kansa.sh`. No build or server runtime is required. Test both actions and the Methodologies link on the public domain. Check the confidence slider against the [review audit](review-audit.md). Expand the delivery protocol and try each push scenario.
+- [ ] Confirm that `https://github.com/kaimorales/kansa/releases/latest` serves Kansa binaries, then publish the contents of [site](../site/) as static files at `https://kansa.sh`. No build or server runtime is required. Test both actions and the Methodologies link on the public domain. Check that the chart identifies the [replay estimate](benchmark.md#replaying-the-citation-fix) and links to the original result. Expand the delivery protocol and try each push scenario.
 - [ ] Share the offline demo, benchmark limitations and GitHub link. Ask for small reproducible reports of missed bugs and incorrect findings. Keep any future official results separate.
 
 ## Updating the landing page
@@ -37,7 +37,7 @@ When refreshing the published rows, record the sample size, benchmark version an
 
 I built Kansa to catch bugs in files I didn't edit. It uses your AI CLI to follow a change into its callers and look up earlier fixes in Git history.
 
-I ran Kansa and stock Codex on the same 25 pull requests. Kansa found 79 of 167 labeled issues and Codex found 74. The median review took about 25 seconds longer with Kansa. I published the settings and counts for each PR.
+I ran Kansa and stock Codex on the same 25 pull requests. Kansa found 79 of 167 labeled issues and Codex found 74. After a citation fix, replaying the saved reviews recovered one more issue. I published the original counts and the replay estimate separately.
 
 You can try `kansa demo` without an account. If you run it on a change you know well, I'd love to hear what it missed.
 

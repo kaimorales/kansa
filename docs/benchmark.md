@@ -1,5 +1,50 @@
 # Local review benchmark
 
+## Replaying the citation fix
+
+On December 30 we ran the saved final model responses through Kansa's [updated citation check](https://github.com/kaimorales/kansa/commit/7a9ec1e6dd0347c57a106678542442d32bc1cf46). We checked the 25 Git heads, patch hashes and 75 archived Kansa decisions before replaying all three modes. We used the original thresholds and comment limit. We made no new model calls.
+
+| Default mode | Original run | Replay estimate |
+| --- | ---: | ---: |
+| Inline comments | 113 | 113 |
+| Summary comments | 5 | 6 |
+| Labeled issues found | 79/167 | 80/167 |
+| P0/P1 found | 25/31 | 25/31 |
+| Strict precision | 79/118 | 80/119 |
+| Judged precision | 109/118 | 110/119 |
+| F1 | 86.11% | 86.14% |
+
+The [changed decisions](citation-replay.csv) are both on [vLLM #47035](https://github.com/vllm-project/vllm/pull/47035). All other findings retained their original dispositions. The [original per-PR counts](benchmark.csv) and [audit](review-audit.csv) still describe the December 29 run.
+
+The default reviewer reported that a layer sharing a key/value cache skips allocation. The layout update then looks up the layer before the runner binds it to the owner. The reviewer cited [line 7263](https://github.com/vllm-project/vllm/blob/aa68d458ad9bbf30da6719a9eb8b0f40fe1c7800/vllm/v1/worker/gpu_model_runner.py#L7263), outside the diff and beyond Kansa's initial read. The fixed verifier accepted the exact quotation and placed the finding in the summary. The full sequence and the byte offsets are in the [audit notes](review-audit.md#checking-the-vllm-citation).
+
+The original grader never saw that finding. For the replay estimate, we compared it directly with reference issue `vb-1332` (P2). The trigger, failed lookup and proposed fix match. The label cites the call site at lines 7203 to 7206. The reviewer cites the lookup inside that call. This is a post hoc assessment against a known label. It leaves the original 30 additional accepted comments unchanged. Without credit for the new match, judged precision would be 109/119 and F1 would be 85.77%.
+
+Verified also recovered a summary comment at line 7253. It concerns a cacheless encoder group. We left it ungraded because the original judges did not assess it. Deep had no changes. The original comparison below remains the record of the full runs, including timings.
+
+To check the default replay estimate, apply the changed rows to the original counts. The script assumes Python 3 and runs from the repository root.
+
+```python
+import csv
+
+with open("docs/benchmark.csv", newline="") as source:
+    original = {r["task"]: r for r in csv.DictReader(source)}
+with open("docs/citation-replay.csv", newline="") as source:
+    changes = [r for r in csv.DictReader(source) if r["mode"] == "standard"]
+assert all(r["task"] in original for r in changes)
+
+def total(column):
+    return sum(int(r["standard_" + column]) for r in original.values())
+
+assert all(r["severity"] == "P2" for r in changes)
+matches = sum(bool(r["reference_issue"]) for r in changes)
+precision = (total("best_matches") + matches + total("additional_accepted")) / (total("comments") + len(changes))
+recall = total("p0_p1_hit") / sum(int(r["p0_p1"]) for r in original.values())
+print(total("issues_hit") + matches, f"{precision:.2%}", f"{2 * precision * recall / (precision + recall):.2%}")
+```
+
+## Original run
+
 On December 29, 2026, we compared Kansa with stock Codex on 25 pull requests. Both started with GPT-6.2 Astra at high effort. Kansa found 79 of 167 labeled issues and stock Codex found 74. The median review took about 25 seconds longer with Kansa.
 
 The difference narrowed to one issue among the 31 highest-priority bugs. Kansa found 25 and Codex found 24. We also ran the same PRs through two configurations that check every review with a second model.
