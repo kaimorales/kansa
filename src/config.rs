@@ -366,6 +366,14 @@ impl Config {
                 "judge_effort needs verification enabled on an agy or codex backend"
             );
         }
+        if cfg.escalation.backend == BackendKind::Opencode
+            && parsed
+                .get("escalation")
+                .and_then(|v| v.get("model"))
+                .is_none()
+        {
+            cfg.escalation.model = "default".into();
+        }
         // A backend specified without a binary should use that backend's CLI.
         for (name, backend, bin) in [
             ("reviewer", cfg.reviewer.backend, &mut cfg.reviewer.bin),
@@ -502,6 +510,16 @@ mod tests {
         assert_eq!(cfg.escalation.bin, "claude");
         assert_eq!(cfg.escalation.effort, None);
         assert_eq!(cfg.escalation.timeout_secs, 360);
+        for (setting, model) in [("", "default"), ("model='provider/test'", "provider/test")] {
+            fs::write(
+                &path,
+                format!("{base}[escalation]\nbackend='opencode'\n{setting}"),
+            )
+            .unwrap();
+            let (cfg, _) = Config::load(Some(&path)).unwrap();
+            assert_eq!(cfg.escalation.bin, "opencode");
+            assert_eq!(cfg.escalation.model, model);
+        }
         fs::write(&path, format!("{base}bin='override'")).unwrap();
         assert_eq!(
             Config::load(Some(&path)).unwrap().0.reviewer.bin,

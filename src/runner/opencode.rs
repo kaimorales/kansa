@@ -2,7 +2,7 @@
 //! assistant messages. Only the final completed message is a review.
 use super::{execute, RunnerSpec};
 use anyhow::{bail, ensure, Context, Result};
-use std::{collections::HashMap, fs, path::Path, process::Command};
+use std::{fs, path::Path, process::Command};
 
 pub(super) fn run(
     spec: &RunnerSpec,
@@ -32,8 +32,9 @@ pub(super) fn run(
 }
 
 fn final_message(raw: &str) -> Result<String> {
-    let mut messages = HashMap::<String, String>::new();
-    let mut finished = None;
+    let mut active = String::new();
+    let mut text = String::new();
+    let mut finished = false;
     for (index, line) in raw.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
@@ -45,18 +46,28 @@ fn final_message(raw: &str) -> Result<String> {
             .context("Missing OpenCode event type")?;
         match kind {
             "error" => bail!("OpenCode reported an error"),
-            "step_start" => finished = None,
-            "step_finish" | "text" => {
+            "step_start" | "step_finish" | "text" => {
                 let part = &event["part"];
                 let id = part["messageID"]
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .context("Missing OpenCode message ID")?;
+                if kind == "step_start" {
+                    active = id.to_owned();
+                    text.clear();
+                    finished = false;
+                    continue;
+                }
+                ensure!(id == active, "OpenCode event outside the active message");
                 if kind == "step_finish" {
-                    finished = (part["reason"] == "stop").then(|| id.to_owned());
+                    ensure!(
+                        part["reason"] == "stop" || part["reason"] == "tool-calls",
+                        "OpenCode did not finish the message successfully"
+                    );
+                    finished = part["reason"] == "stop";
                 } else {
                     // A late text delta can follow step_finish during reconciliation.
-                    messages.entry(id.to_owned()).or_default().push_str(
+                    text.push_str(
                         part["text"]
                             .as_str()
                             .context("Missing OpenCode text part")?,
@@ -66,10 +77,10 @@ fn final_message(raw: &str) -> Result<String> {
             _ => {}
         }
     }
-    let id = finished.context("OpenCode did not finish the final message successfully")?;
-    let text = messages
-        .remove(&id)
-        .context("No text in final OpenCode message")?;
+    ensure!(
+        finished,
+        "OpenCode did not finish the final message successfully"
+    );
     ensure!(!text.trim().is_empty(), "Empty final OpenCode message");
     Ok(text)
 }
@@ -92,6 +103,9 @@ mod tests {
         for suffix in [
             r#"{"type":"error"}"#,
             "garbage",
+            r#"{"type":"step_start","part":{"messageID":"c"}}
+{"type":"text","part":{"messageID":"c","text":"partial"}}
+{"type":"step_finish","part":{"messageID":"b","reason":"stop"}}"#,
             r#"{"type":"step_start"}"#,
             r#"{"type":"step_finish","part":{"messageID":"b","reason":"length"}}"#,
             r#"{"type":"step_finish","part":{"messageID":"c","reason":"stop"}}"#,
