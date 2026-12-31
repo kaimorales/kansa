@@ -282,6 +282,14 @@ Kansa asks the verifier to report each defect once and keep independent failures
 
 Only the final response enters the normal finding filters. Required calls must succeed, so a verifier failure cannot publish an unverified draft. Each call gets its own `timeout_secs`. Allow up to two model timeouts plus checkout and indexing time for Verified and Deep (and Standard when the empty-review safety net fires).
 
+### Inspect withheld candidates
+
+When verification or escalation drops a candidate, `check` and `review --dry-run` show the proposed location, original severity, confidence, claim and rejection reason. In `check --json`, inspect `pruned` alongside `items`. Kansa changes an approval to `comment` if any candidates were withheld. Only final findings count toward `--fail-on` or GitHub comments. Automatic runs log counts, including high and critical claims, without logging the claim text. Use a local check to triage the result before relying on it.
+
+For a verifier with submitted findings, read the stage schema and return `dispositions` with one row per input candidate. Both indexes are one-based. For example, `{"candidate":2,"finding":0,"reason":"The caller checks the empty result before reading it."}` rejects the second candidate. Use the same positive output finding number for duplicate claims that were merged. Omit the field on primary calls and when there were no candidates. Incomplete or inconsistent mappings fail validation. For older adapters that omit the array entirely, Kansa marks unmatched claims as unexplained using exact path, line, title and body matches. A reworded finding can appear there too.
+
+Targeted checks now follow changed return fields through unchanged readers and stored versions. The syntax index prioritizes consumers of edited JavaScript and TypeScript object literals and Python dictionaries, including multiline returns. These are leads for inspection. An unchanged version number alone does not establish a bug.
+
 Fixed modes use a predictable call budget per reviewed PR. Leave `adaptive` off, `specialists` at zero, `trace_mode` off, `second_model` unset, and escalation disabled. Kansa rejects combinations that would conflict with a fixed budget; `judge_model`, `judge_effort`, and `adaptive_effort` work in fixed modes. To run two parallel models or specialized checks, leave `mode` unset and use the individual options below. The usual history, indexing, base comparison, and targeted check settings remain available.
 
 ## Two independent reviews

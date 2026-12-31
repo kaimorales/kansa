@@ -210,6 +210,23 @@ impl Leads {
             return;
         }
 
+        // A property can change without editing the return keyword itself.
+        // Track each side separately so a removed brace cannot close a new object.
+        for removed in [false, true] {
+            let mut depth = 0usize;
+            for row in rows.iter().filter(|r| !r.changed || r.removed == removed) {
+                let compact = row.code.split_whitespace().collect::<String>();
+                if depth == 0 && !(compact.contains("return{") || compact.contains("=>({")) {
+                    continue;
+                }
+                if row.changed {
+                    self.ask(row, "contracts", 10, "Trace the changed return shape into unchanged consumers. Follow each new or removed field through destructuring, forwarding and the next read. Check stored rows from before the change against cache keys, revision hashes, version gates and migrations. Report only a reachable failure.");
+                    break;
+                }
+                depth = (depth + compact.matches('{').count())
+                    .saturating_sub(compact.matches('}').count());
+            }
+        }
         for (i, row) in rows.iter().enumerate().filter(|(_, r)| r.changed) {
             let code = row.code.as_str();
             let has = |terms: &str| row.has(terms);
@@ -472,6 +489,14 @@ mod tests {
             names("+++ b/lib.ts\n@@ -1 +1 @@\n-const fallback = 'x'\n+const fallback = 'y'"),
             ["contracts"]
         );
+    }
+
+    #[test]
+    fn investigates_fields_added_to_an_existing_return_object() {
+        let tasks = plan("+++ b/ledger.js\n@@ -1,3 +1,4 @@\n return {\n   cost,\n+  energy,\n };");
+        assert_eq!(tasks[0].name, "contracts");
+        assert!(tasks[0].brief.contains("unchanged consumers"));
+        assert!(tasks[0].brief.contains("version gates"));
     }
 
     #[test]

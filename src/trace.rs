@@ -96,7 +96,18 @@ impl Session<'_> {
         file: &str,
         checks: &[Investigation],
     ) -> Result<ReviewOutput> {
-        self.invoke(spec, prompt, file, checks, false)
+        self.invoke(spec, prompt, file, checks, false, None)
+    }
+
+    pub fn verify(
+        &self,
+        spec: &RunnerSpec,
+        prompt: &str,
+        file: &str,
+        checks: &[Investigation],
+        previous: &ReviewOutput,
+    ) -> Result<ReviewOutput> {
+        self.invoke(spec, prompt, file, checks, false, Some(previous))
     }
 
     pub fn primary(
@@ -111,6 +122,7 @@ impl Session<'_> {
             "prompt.md",
             checks,
             self.adaptive_base.is_some(),
+            None,
         )
     }
 
@@ -121,13 +133,40 @@ impl Session<'_> {
         file: &str,
         checks: &[Investigation],
         ask: bool,
+        previous: Option<&ReviewOutput>,
+    ) -> Result<ReviewOutput> {
+        let candidates = previous.map_or(0, |r| r.findings.len());
+        let mut out = self.request(spec, prompt, file, checks, ask, candidates)?;
+        ensure!(
+            candidates > 0 || out.dispositions.is_none(),
+            "Unexpected candidate dispositions"
+        );
+        if let Some(previous) = previous {
+            let stage = if file == "judge.md" {
+                "verification"
+            } else {
+                "escalation"
+            };
+            crate::panel::audit::reconcile(previous, &mut out, stage, self.diff)?;
+        }
+        Ok(out)
+    }
+
+    fn request(
+        &self,
+        spec: &RunnerSpec,
+        prompt: &str,
+        file: &str,
+        checks: &[Investigation],
+        ask: bool,
+        candidates: usize,
     ) -> Result<ReviewOutput> {
         let prompt_file = self.path.join(".kansa").join(file);
         let tracing = self.mode != Mode::Off && !checks.is_empty();
         let names: Vec<_> = checks.iter().map(|c| c.name).collect();
         let mut request = prompt.to_owned();
         let schema_file = prompt_file.with_extension("schema.json");
-        let active_schema = if tracing || ask {
+        let active_schema = if tracing || ask || candidates > 0 {
             let mut value: serde_json::Value = if tracing {
                 request.push_str(&format!(
                     "\n\n{CONTRACT}\nRequired traces, exactly one per check: {}.",
@@ -141,6 +180,11 @@ impl Session<'_> {
                 crate::adaptive::extend_schema(&mut value);
                 request.push_str("\n\n");
                 request.push_str(crate::adaptive::ASK);
+            }
+            if candidates > 0 {
+                crate::panel::audit::extend_schema(&mut value, candidates);
+                request.push_str("\n\n");
+                request.push_str(crate::panel::audit::INSTRUCTIONS);
             }
             std::fs::write(&schema_file, serde_json::to_vec(&value)?)?;
             schema_file.as_path()

@@ -11,6 +11,8 @@ pub struct Facts {
     pub definitions: Vec<Definition>,
     pub references: Vec<Reference>,
     pub members: Vec<Member>,
+    /// Line spans of returned objects, including multiline property lists.
+    pub returned_objects: Vec<(u32, u32)>,
 }
 
 /// A plain receiver and one member, excluding computed and chained receivers.
@@ -313,6 +315,28 @@ impl Facts {
             )
         {
             return;
+        }
+        if matches!(kind, "return_statement" | "arrow_function")
+            && self.returned_objects.len() < MAX_DEFINITIONS
+        {
+            let value = if kind == "arrow_function" {
+                node.child_by_field_name("body")
+            } else {
+                node.named_child(0)
+            };
+            if let Some(value) = value {
+                let object = if value.kind() == "parenthesized_expression" {
+                    value.named_child(0)
+                } else {
+                    Some(value)
+                };
+                if let Some(obj) = object.filter(|n| matches!(n.kind(), "object" | "dictionary")) {
+                    self.returned_objects.push((
+                        obj.start_position().row as u32 + 1,
+                        obj.end_position().row as u32 + 1,
+                    ));
+                }
+            }
         }
         if let Some(name) = identifier(node, source) {
             let call = match role {

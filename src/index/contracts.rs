@@ -18,6 +18,7 @@ struct Pair {
     deletion_only: bool,
     test: bool,
     caller_changed: bool,
+    ordinary_edit: bool,
     name: String,
     provider: usize,
     caller: usize,
@@ -40,6 +41,8 @@ pub(super) fn is_test(path: &str) -> bool {
 #[derive(Default)]
 pub(super) struct Pairs {
     sites: HashMap<(usize, u32), Vec<Pair>>,
+    // The provider's selected line (or lack of one) is independent of the caller.
+    shape_edits: HashMap<(usize, u32, u32), Option<u32>>,
     // Changed files are indexed first. Keep their provisional slots reclaimable
     // when we later discover a call in a completely untouched file.
     provisional: Vec<(usize, u32)>,
@@ -76,6 +79,7 @@ impl Pairs {
         diff: &DiffMap,
         (caller, r): (usize, &Reference),
         (provider, d): (usize, &Definition),
+        returns: &[(u32, u32)],
     ) {
         if caller == provider || d.name.len() < 4 || r.caller.as_ref() == Some(&d.name) {
             return;
@@ -106,8 +110,33 @@ impl Pairs {
             .edited
             .get(changed)
             .is_some_and(|v| v.binary_search(&edit).is_ok());
+        // An added property can be far from the return keyword. Prefer its
+        // unchanged consumer over routine edits in a crowded evidence budget.
+        let shape_edit = if caller_changed {
+            None
+        } else {
+            *self
+                .shape_edits
+                .entry((provider, d.start, d.end))
+                .or_insert_with(|| {
+                    let first = returns.partition_point(|&(start, _)| start < d.start);
+                    returns[first..]
+                        .iter()
+                        .take_while(|&&(start, _)| start <= d.end)
+                        .find_map(|&(start, end)| {
+                            let i = lines.partition_point(|&n| n < start);
+                            lines[i..]
+                                .iter()
+                                .copied()
+                                .take_while(|&n| n <= end)
+                                .find(|&n| diff.code(source, n).is_some_and(|s| usable(&s)))
+                        })
+                })
+        };
         // Prefer the observable return over a declaration or a formatting edit.
-        let edit = if caller_changed || deletion_only {
+        let edit = if let Some(n) = shape_edit {
+            n
+        } else if caller_changed || deletion_only {
             edit
         } else {
             lines
@@ -125,6 +154,7 @@ impl Pairs {
             deletion_only,
             test,
             caller_changed,
+            ordinary_edit: shape_edit.is_none(),
             name: d.name.clone(),
             provider,
             caller,
@@ -206,7 +236,12 @@ impl Pairs {
                 } else {
                     "definition"
                 };
-                let header = format!("\n{} ({side} edited)", p.name);
+                let follow = if p.ordinary_edit {
+                    ""
+                } else {
+                    " · Trace returned fields through unchanged readers, forwarding, cache keys and stored versions."
+                };
+                let header = format!("\n{} ({side} edited){follow}", p.name);
                 let cost = header.len() + a.len() + b.len() + 6;
                 if cost > remaining {
                     continue;
@@ -405,6 +440,11 @@ pub(super) fn whole(file: &File, text: &str, start: u32, end: u32) -> Option<Str
     Some(out)
 }
 
+fn usable(line: &str) -> bool {
+    let line = line.trim();
+    !line.is_empty() && !line.chars().any(|c| c.is_control() && c != '\t')
+}
+
 fn excerpt(file: &File, text: &str, start: u32, focus: u32, after: u32) -> Option<String> {
     let mut rows = Vec::new();
     for (i, raw) in text
@@ -420,7 +460,7 @@ fn excerpt(file: &File, text: &str, start: u32, focus: u32, after: u32) -> Optio
             continue;
         }
         let raw = raw.trim();
-        if raw.is_empty() || raw.chars().any(|c| c.is_control() && c != '\t') {
+        if !usable(raw) {
             if n == focus || n == start {
                 return None;
             }
