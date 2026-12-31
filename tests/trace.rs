@@ -176,6 +176,39 @@ fn stage_validation_also_captures_the_custom_response() {
     }
 }
 
+#[test]
+fn specialist_capture_is_visible_when_primary_fails_first() {
+    let tmp = fixture(None);
+    let dir = tmp.path();
+    let cfg = dir.join("config.toml");
+    let settings = fs::read_to_string(&cfg).unwrap();
+    fs::write(&cfg, format!("{settings}\nspecialists=1\n")).unwrap();
+    fs::write(
+        dir.join("specialist-0.md.json"),
+        r#"{"summary":"private","findings":[]}"#,
+    )
+    .unwrap();
+    let debug = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_kansa"))
+        .current_dir(dir.join("repo"))
+        .env("FIX", dir)
+        .env("RUST_LOG", "off")
+        .env("KANSA_DEBUG_DIR", debug.path())
+        .arg("--config")
+        .arg(&cfg)
+        .args(["check", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let saved = fs::read_dir(debug.path()).unwrap().next().unwrap().unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains(&saved.path().display().to_string()),
+        "{error}"
+    );
+    assert!(!error.contains("summary"));
+}
+
 fn schema(store: &Path, name: &str) -> Value {
     serde_json::from_slice(&fs::read(store.join(format!("{name}.schema"))).unwrap()).unwrap()
 }
