@@ -720,7 +720,7 @@ impl ReviewEngine {
                         .context(ModelFailure))
                 }
                 Err(e) => {
-                    warn!(repo, pr = detail.number, error = %e, "escalation reviewer failed; falling back to primary review");
+                    warn!(repo, pr = detail.number, error = %format!("{e:#}"), "escalation reviewer failed; falling back to primary review");
                 }
             }
         }

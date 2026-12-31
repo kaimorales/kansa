@@ -166,7 +166,7 @@ pub fn run_reviewer(
     prompt: &str,
     schema_path: &Path,
     prompt_file: &Path,
-) -> Result<ReviewOutput> {
+) -> Result<(ReviewOutput, String)> {
     fs::write(prompt_file, prompt)?;
 
     let raw_stdout = match spec.backend {
@@ -176,21 +176,25 @@ pub fn run_reviewer(
         BackendKind::Custom => run_custom(spec, worktree, prompt_file, schema_path)?,
     };
 
-    parse_review_output(&raw_stdout).map_err(|mut error| {
-        if spec.backend == BackendKind::Custom {
-            if let Some(dir) = std::env::var_os("KANSA_DEBUG_DIR") {
-                error = match diagnostics::save(Path::new(&dir), &raw_stdout) {
-                    Ok(path) => {
-                        error.context(format!("Raw backend output saved to {}", path.display()))
-                    }
-                    Err(e) => error.context(format!(
-                        "Cannot save raw backend output in KANSA_DEBUG_DIR ({e})"
-                    )),
-                };
-            }
+    let out =
+        parse_review_output(&raw_stdout).map_err(|e| invalid_response(spec, &raw_stdout, e))?;
+    Ok((out, raw_stdout))
+}
+
+pub fn invalid_response(spec: &RunnerSpec, raw: &str, mut error: anyhow::Error) -> anyhow::Error {
+    if spec.backend == BackendKind::Custom {
+        if let Some(dir) = std::env::var_os("KANSA_DEBUG_DIR") {
+            error = match diagnostics::save(Path::new(&dir), raw) {
+                Ok(path) => {
+                    error.context(format!("Raw backend output saved to {}", path.display()))
+                }
+                Err(e) => error.context(format!(
+                    "Cannot save raw backend output in KANSA_DEBUG_DIR ({e})"
+                )),
+            };
         }
-        error.context("invalid structured review from backend")
-    })
+    }
+    error.context("invalid structured review from backend")
 }
 
 const MAX_OUTPUT: u64 = 4 * 1024 * 1024;

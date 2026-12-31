@@ -146,6 +146,36 @@ fn custom_failure_capture_is_private_unique_and_opt_in() {
     }
 }
 
+#[test]
+fn stage_validation_also_captures_the_custom_response() {
+    let temp = fixture(Some("verify"));
+    let dir = temp.path();
+    let mut review = clean();
+    review["traces"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("observed");
+    for field in ["traces[0].observed", "traces:"] {
+        let raw = review.to_string();
+        fs::write(dir.join("prompt.md.json"), &raw).unwrap();
+        let debug = tempfile::tempdir().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_kansa"))
+            .current_dir(dir.join("repo"))
+            .env("FIX", dir)
+            .env("KANSA_DEBUG_DIR", debug.path())
+            .arg("--config")
+            .arg(dir.join("config.toml"))
+            .args(["check", "--json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(field));
+        let saved = fs::read_dir(debug.path()).unwrap().next().unwrap().unwrap();
+        assert_eq!(fs::read_to_string(saved.path()).unwrap(), raw);
+        review.as_object_mut().unwrap().remove("traces");
+    }
+}
+
 fn schema(store: &Path, name: &str) -> Value {
     serde_json::from_slice(&fs::read(store.join(format!("{name}.schema"))).unwrap()).unwrap()
 }

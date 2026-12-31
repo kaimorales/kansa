@@ -35,14 +35,14 @@ pub fn extend_schema(schema: &mut Value) {
 }
 
 impl Question {
-    fn validate(&self, diff: &DiffMap) -> Result<()> {
+    fn validate(&self, diff: &DiffMap, index: usize) -> Result<()> {
         ensure!(
             diff.changed_files().contains(&self.path)
                 && self.path.len() <= 400
                 && !self.path.chars().any(char::is_control)
                 && !self.path.contains('\\')
                 && !self.path.split('/').any(|s| matches!(s, "" | "." | "..")),
-            "Expected a changed path for adaptive investigation"
+            "questions[{index}].path: Expected a changed path for adaptive investigation"
         );
         ensure!(
             (1..=96).contains(&self.symbol.len())
@@ -51,13 +51,13 @@ impl Question {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 && !self.symbol.as_bytes()[0].is_ascii_digit(),
-            "Expected a single identifier for adaptive investigation"
+            "questions[{index}].symbol: Expected a single identifier for adaptive investigation"
         );
         ensure!(
             !self.question.trim().is_empty()
                 && self.question.len() <= 512
                 && !self.question.chars().any(char::is_control),
-            "Invalid adaptive question"
+            "questions[{index}].question: Invalid adaptive question"
         );
         Ok(())
     }
@@ -99,11 +99,15 @@ fn window(
     (!block.is_empty()).then_some((block, start + 1..=end))
 }
 
-pub fn gather(session: &Session<'_>, base: &str, questions: &[Question]) -> Result<Value> {
+pub fn validate(questions: &[Question], diff: &DiffMap) -> Result<()> {
     ensure!(questions.len() <= LIMIT, "Too many adaptive questions");
-    for q in questions {
-        q.validate(session.diff)?;
+    for (i, q) in questions.iter().enumerate() {
+        q.validate(diff, i)?;
     }
+    Ok(())
+}
+
+pub fn gather(session: &Session<'_>, base: &str, questions: &[Question]) -> Result<Value> {
     let started = Instant::now();
     let read = |args: &[&str]| -> Option<String> {
         let remaining = Duration::from_secs(12).checked_sub(started.elapsed())?;

@@ -65,6 +65,39 @@ pub(super) fn describe(raw: &str) -> Option<String> {
             }
         }
     }
+    for (key, fields) in [
+        (
+            "traces",
+            &[
+                "check",
+                "input",
+                "intermediate",
+                "expected",
+                "observed",
+                "evidence",
+            ][..],
+        ),
+        ("questions", &["path", "symbol", "question"][..]),
+    ] {
+        if review.get(key).is_none() {
+            continue;
+        }
+        check(review, key, "", Value::is_array);
+        if let Some(rows) = review[key].as_array() {
+            for (i, item) in rows.iter().take(3).enumerate() {
+                let prefix = format!("{key}[{i}].");
+                for field in fields {
+                    check(item, field, &prefix, Value::is_string);
+                }
+                if key == "traces" {
+                    check(item, "finding", &prefix, Value::is_u64);
+                    check(item, "outcome", &prefix, |v| {
+                        matches!(v.as_str(), Some("holds" | "fails" | "unknown"))
+                    });
+                }
+            }
+        }
+    }
     (!issues.is_empty()).then(|| issues.join(", "))
 }
 
