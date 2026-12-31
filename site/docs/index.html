@@ -111,18 +111,21 @@ kansa doctor</code></pre>
         <dd>GPT-6.2 Astra reviews at high effort. If it returns an empty list, GPT-6.2 Sol takes a second look. Kansa makes this decision before filtering by confidence.</dd>
         <dt>Claude Code <code>claude</code></dt>
         <dd>Uses the default model configured in Claude Code.</dd>
+        <dt>OpenCode <code>opencode</code></dt>
+        <dd>Uses your OpenCode default. To choose a specific model, set <code>model</code> to <code>provider/model</code> or <code>provider/model#variant</code>.</dd>
         <dt>Antigravity <code>agy</code></dt>
         <dd>The starter file names an example model. Set <code>model</code> to one your account can run.</dd>
       </dl>
       <p>For a local model or another provider, configure a <a href="https://github.com/kaimorales/kansa/blob/main/docs/operations.md#configure-a-backend">custom command</a>. Kansa passes it a prompt, a JSON schema and a checkout. The command writes its review to standard output.</p>
 
       <h3 id="settings">Review settings</h3>
+      <p>Kansa 2 runs Standard for older Deep and Verified configurations. If you used either preset, <a href="https://github.com/kaimorales/kansa/blob/main/docs/operations.md#upgrading-from-1x">check the migration guide</a> before restarting automatic reviews.</p>
       <p>To preview shorter reviews, update these keys in the existing <code>[reviewer]</code> section. Keep the backend and model settings in place.</p>
       <pre><code>dry_run = true
 min_confidence = 0.85
 max_comments = 5</code></pre>
       <p>This example keeps findings at 85% confidence or higher and shows up to five per review. The Codex preset normally uses 75% and a limit of ten. Kansa ranks findings by severity and uses confidence to break ties.</p>
-      <p>Starting in v1.0.1, Kansa allows five minutes per model call and 15 minutes for <code>xhigh</code> effort. For a slower model, set <code>timeout_secs = 900</code> under <code>[reviewer]</code> and restart <code>kansa watch</code>. An explicit timeout overrides both defaults.</p>
+      <p>Kansa allows five minutes per model call by default and 15 minutes for <code>xhigh</code> effort, custom commands or large diffs. For a slower model, set <code>timeout_secs = 900</code> under <code>[reviewer]</code> and restart <code>kansa watch</code>. An explicit timeout overrides both defaults.</p>
       <p>With <code>dry_run = true</code>, the same PR can trigger another model call on the next poll. For a single preview, use <code>review --dry-run</code>. To resume posting, set <code>dry_run = false</code> and restart <code>watch</code>.</p>
 
       <h3 id="permissions">GitHub permissions</h3>

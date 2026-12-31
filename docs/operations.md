@@ -390,6 +390,15 @@ The recovery command never submits a review. `review --force` cannot bypass a pe
 4. Update scripts, service commands and log filters. Custom reviewers should read `.kansa/pr.diff` and `.kansa/candidates.json`. The JSON field `verdict` is unchanged. Rename `.verdict.md` to `.kansa.md` on the base branch. The old filename still works if the new one is absent. Reinstall the [agent skill](#review-staged-and-uncommitted-changes) if you use it.
 5. Preview a trusted PR with `kansa review owner/project#42 --dry-run`. Run only one poller for each account and data directory.
 
+## Upgrading from 1.x
+
+Kansa 2 accepts the old presets for compatibility. **Deep and Verified now run Standard**, with a warning. If your automation relied on a second pass for every review, check the new behavior before resuming it.
+
+1. Stop the watcher. Remove `mode` from `[reviewer]` and `--mode` from scripts. Keep your existing config and data directory.
+2. Check `effort` and `min_confidence`. Deep previously raised effort to `xhigh` on Codex and Antigravity. Set it explicitly if you want to keep it. Without an explicit threshold, Standard uses `0.75` where Deep and Verified used `0.50`.
+3. In Standard, `judge_model` adds a second pass only when the first reports zero findings, before confidence filtering. Without a judge model, Standard makes one call. Existing [advanced routing](#review-budgets) keeps its own call budget.
+4. Run `kansa doctor`. On a branch with committed changes, inspect `kansa check --base main --explain`. Preview a trusted PR with `kansa review owner/project#42 --dry-run` before restarting `kansa watch`.
+
 ## Upgrade and rollout
 
 Stop the worker and back up its data directory before upgrading. On first open Kansa adds the delivery table and lookup index to an existing store. Run `kansa doctor` with your existing config. Unknown settings now fail validation, including a misspelled `dry_run`. Omitting `bin` for Claude or Codex selects the matching executable. A configured diff limit of zero disables the policy skip. A separate 64 MiB process limit still applies to diff output.

@@ -14,6 +14,8 @@ Kansa watches your GitHub repositories and reviews new pull requests and follow-
 
 Kansa checks how a change affects its callers and looks up earlier fixes in Git history. Before posting, it checks the cited lines against the commit it reviewed. You can use Codex, Claude Code, OpenCode, Antigravity or a [custom command](docs/operations.md#configure-a-backend).
 
+**Upgrading from 1.x?** Kansa 2 uses Standard for legacy Deep and Verified reviews. [Check your settings](docs/operations.md#upgrading-from-1x) before restarting automatic reviews.
+
 ## Try it
 
 [Download Kansa](https://github.com/kaimorales/kansa/releases/latest) for macOS (Apple silicon), Linux (x86-64) or Windows (x86-64). You can also build it from source with [stable Rust](https://rustup.rs/) and Git.
