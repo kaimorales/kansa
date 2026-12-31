@@ -98,6 +98,12 @@ pub(super) fn describe(raw: &str) -> Option<String> {
             }
         }
     }
+    if review["traces"]
+        .as_array()
+        .is_some_and(|a| !(1..=3).contains(&a.len()))
+    {
+        issues.push("traces: expected one to three examples".into());
+    }
     (!issues.is_empty()).then(|| issues.join(", "))
 }
 

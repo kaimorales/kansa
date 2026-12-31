@@ -181,25 +181,17 @@ pub fn run_reviewer(
     Ok((out, raw_stdout))
 }
 
-pub fn invalid_response(spec: &RunnerSpec, raw: &str, mut error: anyhow::Error) -> anyhow::Error {
+pub fn invalid_response(spec: &RunnerSpec, raw: &str, error: anyhow::Error) -> anyhow::Error {
     if spec.backend == BackendKind::Custom {
         if let Some(dir) = std::env::var_os("KANSA_DEBUG_DIR") {
-            error = match diagnostics::save(Path::new(&dir), raw) {
-                Ok(path) => {
-                    // A concurrent primary failure can discard the worker error.
-                    // Notify at the point of creation, even with tracing disabled.
-                    use std::io::Write;
-                    let _ = writeln!(
-                        std::io::stderr().lock(),
-                        "Raw backend output saved to {}",
-                        path.display()
-                    );
-                    error
-                }
-                Err(e) => error.context(format!(
-                    "Cannot save raw backend output in KANSA_DEBUG_DIR ({e})"
-                )),
+            // A concurrent primary failure can discard the worker error.
+            // Report either capture outcome even with tracing disabled.
+            use std::io::Write;
+            let notice = match diagnostics::save(Path::new(&dir), raw) {
+                Ok(path) => format!("Raw backend output saved to {}", path.display()),
+                Err(e) => format!("Cannot save raw backend output in KANSA_DEBUG_DIR ({e})"),
             };
+            let _ = writeln!(std::io::stderr().lock(), "{notice}");
         }
     }
     error.context("invalid structured review from backend")
@@ -727,6 +719,15 @@ mod diagnostics_tests {
             }
             assert!(!message.contains("private-text"));
         }
+    }
+
+    #[test]
+    fn empty_trace_array_names_the_rejected_field() {
+        let raw = json!({"summary":"ok","verdict":"approve","findings":[],"traces":[]});
+        assert!(parse_review_output(&raw.to_string())
+            .unwrap_err()
+            .to_string()
+            .contains("traces"));
     }
 
     #[test]

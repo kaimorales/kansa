@@ -189,16 +189,19 @@ fn specialist_capture_is_visible_when_primary_fails_first() {
     )
     .unwrap();
     let debug = tempfile::tempdir().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_kansa"))
-        .current_dir(dir.join("repo"))
-        .env("FIX", dir)
-        .env("RUST_LOG", "off")
-        .env("KANSA_DEBUG_DIR", debug.path())
-        .arg("--config")
-        .arg(&cfg)
-        .args(["check", "--json"])
-        .output()
-        .unwrap();
+    let run = |path: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_kansa"))
+            .current_dir(dir.join("repo"))
+            .env("FIX", dir)
+            .env("RUST_LOG", "off")
+            .env("KANSA_DEBUG_DIR", path)
+            .arg("--config")
+            .arg(&cfg)
+            .args(["check", "--json"])
+            .output()
+            .unwrap()
+    };
+    let out = run(debug.path());
     assert!(!out.status.success());
     let saved = fs::read_dir(debug.path()).unwrap().next().unwrap().unwrap();
     let error = String::from_utf8_lossy(&out.stderr);
@@ -207,6 +210,8 @@ fn specialist_capture_is_visible_when_primary_fails_first() {
         "{error}"
     );
     assert!(!error.contains("summary"));
+    let failed = run(&debug.path().join("absent"));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("Cannot save raw backend output"));
 }
 
 fn schema(store: &Path, name: &str) -> Value {
