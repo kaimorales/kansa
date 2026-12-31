@@ -74,19 +74,23 @@ fn final_message(raw: &str) -> Result<String> {
             );
         }
         let kind = event.kind.as_str();
+        if let Some(t) = event.part.as_ref().and_then(|p| p.0.kind.as_deref()) {
+            ensure!(
+                matches!(
+                    (kind, t),
+                    ("step_start", "step-start")
+                        | ("step_finish", "step-finish")
+                        | ("text", "text")
+                        | ("tool_use", "tool")
+                        | ("reasoning", "reasoning")
+                ),
+                "OpenCode event and part type disagree"
+            );
+        }
         match kind {
             "error" => bail!("OpenCode reported an error"),
             "step_start" | "step_finish" | "text" => {
                 let super::Object(part) = event.part.context("Missing OpenCode event part")?;
-                ensure!(
-                    part.kind.as_deref().is_none_or(|t| matches!(
-                        (kind, t),
-                        ("step_start", "step-start")
-                            | ("step_finish", "step-finish")
-                            | ("text", "text")
-                    )),
-                    "OpenCode event and part type disagree"
-                );
                 let id = part
                     .message_id
                     .as_deref()
@@ -119,7 +123,8 @@ fn final_message(raw: &str) -> Result<String> {
                     text.push_str(part.text.as_deref().context("Missing OpenCode text part")?);
                 }
             }
-            _ => {}
+            "tool_use" | "reasoning" | "retry" | "background_wait" => {}
+            _ => bail!("Unknown OpenCode event on line {}", index + 1),
         }
     }
     ensure!(
@@ -177,6 +182,8 @@ mod tests {
             r#"{"type":"step_start","part":{"messageID":"b"}}
 {"type":"text","part":{"messageID":"b","text":"replacement"}}
 {"type":"step_finish","part":{"messageID":"b","reason":"stop"}}"#,
+            r#"{"type":"tool_use","part":{"type":"step-start","messageID":"next"}}"#,
+            r#"{"type":"unexpected"}"#,
             "garbage",
             r#"{"type":"step_start","part":{"messageID":"c"}}
 {"type":"text","part":{"messageID":"c","text":"partial"}}
