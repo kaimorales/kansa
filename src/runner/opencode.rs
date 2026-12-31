@@ -44,6 +44,10 @@ struct Event {
 
 #[derive(serde::Deserialize)]
 struct Part {
+    #[serde(rename = "sessionID")]
+    session_id: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
     #[serde(rename = "messageID")]
     message_id: Option<String>,
     text: Option<String>,
@@ -62,9 +66,10 @@ fn final_message(raw: &str) -> Result<String> {
         }
         let super::Object(event): super::Object<Event> = serde_json::from_str(line)
             .map_err(|_| anyhow::anyhow!("Invalid OpenCode event on line {}", index + 1))?;
-        if let Some(id) = event.session_id {
+        let part_session = event.part.as_ref().and_then(|p| p.0.session_id.as_ref());
+        for id in event.session_id.as_ref().into_iter().chain(part_session) {
             ensure!(
-                session.get_or_insert_with(|| id.clone()) == &id,
+                !id.is_empty() && session.get_or_insert_with(|| id.clone()) == id,
                 "Mixed OpenCode sessions"
             );
         }
@@ -73,6 +78,15 @@ fn final_message(raw: &str) -> Result<String> {
             "error" => bail!("OpenCode reported an error"),
             "step_start" | "step_finish" | "text" => {
                 let super::Object(part) = event.part.context("Missing OpenCode event part")?;
+                ensure!(
+                    part.kind.as_deref().is_none_or(|t| matches!(
+                        (kind, t),
+                        ("step_start", "step-start")
+                            | ("step_finish", "step-finish")
+                            | ("text", "text")
+                    )),
+                    "OpenCode event and part type disagree"
+                );
                 let id = part
                     .message_id
                     .as_deref()
@@ -143,6 +157,15 @@ mod tests {
                 r#"{"sessionID":"b","type":"step_start""#,
             );
         assert!(final_message(&mixed).is_err());
+        let nested = events
+            .replace(r#""messageID":"a""#, r#""sessionID":"s1","messageID":"a""#)
+            .replace(r#""messageID":"b""#, r#""sessionID":"s2","messageID":"b""#);
+        assert!(final_message(&nested).is_err());
+        let conflicting = events.replace(
+            r#""part":{"messageID""#,
+            r#""sessionID":"s1","part":{"sessionID":"s2","messageID""#,
+        );
+        assert!(final_message(&conflicting).is_err());
         for suffix in [
             r#"{"type":"error"}"#,
             r#"{"type":"error","type":"tool_use"}"#,
