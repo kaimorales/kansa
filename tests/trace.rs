@@ -1464,3 +1464,28 @@ fn verified_mode_supports_separate_judge_model_and_effort() {
     assert_eq!(out["items"].as_array().unwrap().len(), 1);
     assert!(out["items"][0]["withheld"].is_null());
 }
+
+#[test]
+fn large_diffs_and_custom_commands_get_extended_deadlines_unless_overridden() {
+    let tmp = fixture(None);
+    let dir = tmp.path();
+    let cfg = dir.join("config.toml");
+    let custom = fs::read_to_string(&cfg).unwrap();
+    let named = custom.replace("backend='custom'", "backend='claude'");
+    let limits = || {
+        success(check(dir, &["--mode", "verified", "--explain"]))["plan"]["stage_timeouts_secs"]
+            .clone()
+    };
+    assert_eq!(limits(), json!([900, 900]));
+    fs::write(&cfg, &named).unwrap();
+    assert_eq!(limits(), json!([300, 300]));
+    let repo = dir.join("repo");
+    fs::write(repo.join("lines.txt"), "x\n".repeat(700)).unwrap();
+    git(&repo, &["add", "lines.txt"]);
+    git(&repo, &["commit", "-m", "Large but compact patch"]);
+    assert_eq!(limits(), json!([900, 900]));
+    for settings in [named, custom] {
+        fs::write(&cfg, format!("{settings}\ntimeout_secs=87\n")).unwrap();
+        assert_eq!(limits(), json!([87, 87]));
+    }
+}

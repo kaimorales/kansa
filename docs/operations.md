@@ -43,7 +43,7 @@ The starter config controls which repositories Kansa watches, which backend revi
 backend = "custom"
 model = "my-reviewer"
 custom_command = ["/opt/bin/review", "{prompt_file}", "{schema_file}", "{worktree}"]
-timeout_secs = 300
+timeout_secs = 900
 min_confidence = 0.8
 max_comments = 5
 ```
@@ -62,7 +62,9 @@ Kansa sends the prompt and the current stage's JSON schema on stdin to `opencode
 
 ## Model timeouts
 
-Kansa allows five minutes per reviewer call by default. A call gets 15 minutes when Kansa requests `xhigh` effort, including when adaptive effort raises it for a large diff. In Deep mode, both the first review and verification get 15 minutes each. A call that finishes early returns immediately.
+Kansa allows 15 minutes per call for custom commands, Deep mode, `xhigh` effort and large diffs. A large diff touches at least 10 files, exceeds 30,000 bytes or has at least 500 added and deleted lines combined. Other reviewer calls get five minutes. Kansa logs the stage, model, elapsed seconds and timeout to stderr every 30 seconds while waiting. This shows elapsed time, not model activity. Use `RUST_LOG=kansa=warn` to silence these logs.
+
+Check `kansa check --explain` for the planned limits. If your wrapper or provider CLI has its own deadline, make sure it allows at least as long as Kansa does. The shorter deadline takes effect first.
 
 For a slower model, set `timeout_secs = 900` under `[reviewer]` and restart `kansa watch`. An explicit value applies to all reviewer calls, even in Deep mode. Remove that line to restore automatic limits. Optional escalation has its own `[escalation]` timeout, which defaults to 360 seconds.
 
@@ -264,7 +266,7 @@ kansa check --base main --mode deep --explain --json
 kansa review owner/project#42 --mode verified --dry-run
 ```
 
-The first command previews the evidence and model along with the maximum call count. Look at `plan.stage_timeouts_secs` to see how long each stage may run. With no override, Deep shows `[900, 900]`. Verified shows `[300, 300]` when both calls use high effort. These limits exclude local work such as fetching the repository.
+The first command previews the evidence and model along with the maximum call count. Look at `plan.stage_timeouts_secs` to see how long each stage may run. With no override, Deep shows `[900, 900]`. On small diffs, Verified shows `[300, 300]` for a named CLI when both calls use high effort. These limits exclude local work such as fetching the repository.
 
 The second command previews a PR without posting. Automatic polls still apply the usual eligibility and delivery rules, including repeat suppression. Changing the mode alone won't trigger a new review of the same commit.
 

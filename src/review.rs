@@ -563,8 +563,10 @@ impl ReviewEngine {
             || trace_mode == crate::trace::Mode::Verify;
         let escalation = &self.cfg.escalation;
         let escalation_backend = escalation.enabled.then_some(escalation.backend);
+        let large_diff = diff_map.file_count >= 10 || diff.len() > 30_000;
+        let extended_timeout = large_diff || diff_map.additions + diff_map.deletions >= 500;
         let boost_for_size = cfg.adaptive_effort
-            && (diff_map.file_count >= 10 || diff.len() > 30_000)
+            && large_diff
             && matches!(cfg.effort.as_deref(), None | Some("high"));
         let primary_effort = if matches!(cfg.backend, BackendKind::Agy | BackendKind::Codex)
             && (cfg.mode == Some(crate::config::ReviewMode::Deep) || boost_for_size)
@@ -583,9 +585,11 @@ impl ReviewEngine {
             .flatten();
         // The primary, peer and specialists run concurrently. They share one
         // timeout window, while the judge and escalation run sequentially.
-        let mut stage_timeouts_secs = vec![cfg.call_timeout_secs(primary_effort.as_deref())];
+        let mut stage_timeouts_secs =
+            vec![cfg.call_timeout_secs(primary_effort.as_deref(), extended_timeout)];
         if verify {
-            stage_timeouts_secs.push(cfg.call_timeout_secs(judge_effort.as_deref()));
+            stage_timeouts_secs
+                .push(cfg.call_timeout_secs(judge_effort.as_deref(), extended_timeout));
         }
         if self.cfg.escalation.enabled {
             stage_timeouts_secs.push(self.cfg.escalation.timeout_secs);

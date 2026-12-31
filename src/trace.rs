@@ -155,7 +155,14 @@ impl Session<'_> {
             name => name.trim_end_matches(".md"),
         };
         let started = std::time::Instant::now();
-        let response = run_reviewer(spec, self.path, &request, active_schema, &prompt_file);
+        let response = with_progress(
+            std::time::Duration::from_secs(30),
+            || {
+                tracing::info!(stage, model = %spec.model, elapsed_secs = started.elapsed().as_secs(),
+                timeout_secs = spec.timeout_secs, "reviewer still running");
+            },
+            || run_reviewer(spec, self.path, &request, active_schema, &prompt_file),
+        );
         tracing::info!(
             stage,
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -287,4 +294,39 @@ fn validate(out: &ReviewOutput, names: &[&str], cited: impl Fn(&str) -> bool) ->
         }
     }
     Ok(())
+}
+
+// Keep the process deadline and output readers independent of progress reporting.
+// Dropping the sender wakes the timer immediately, including on early return.
+fn with_progress<T>(
+    interval: std::time::Duration,
+    progress: impl Fn() + Send,
+    call: impl FnOnce() -> T,
+) -> T {
+    std::thread::scope(|scope| {
+        let (_done, rx) = std::sync::mpsc::channel::<()>();
+        if let Err(error) = std::thread::Builder::new().spawn_scoped(scope, move || {
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(interval) {
+                progress();
+            }
+        }) {
+            tracing::warn!(%error, "reviewer progress timer unavailable");
+        }
+        call()
+    })
+}
+
+#[test]
+fn reports_progress_until_review_returns() {
+    use std::time::Duration;
+    let (tx, rx) = std::sync::mpsc::channel();
+    with_progress(
+        Duration::from_millis(5),
+        move || tx.send(()).unwrap(),
+        || {
+            for _ in 0..2 {
+                rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+        },
+    );
 }
