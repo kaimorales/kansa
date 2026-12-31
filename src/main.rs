@@ -325,6 +325,15 @@ fn main() -> Result<()> {
             let sum = engine.db.summary()?;
             println!("Config: {}", path.display());
             println!("Data:   {}", engine.cfg.data_dir().display());
+            if engine.cfg.github.max_reviews_per_day > 0 {
+                let used = engine
+                    .db
+                    .recent_attempts(chrono::Utc::now() - chrono::Duration::hours(24))?;
+                println!(
+                    "Budget: {used}/{} reviews in last 24h",
+                    engine.cfg.github.max_reviews_per_day
+                );
+            }
             println!(
                 "Totals: {} total | {} posted | {} pending | {} clean | {} quiet | {} seeded | {} failed | {} skipped\n",
                 sum.total, sum.posted, sum.pending, sum.clean, sum.quiet, sum.seeded, sum.failed, sum.skipped

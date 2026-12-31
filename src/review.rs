@@ -147,11 +147,34 @@ impl ReviewEngine {
         Ok(seeded)
     }
 
+    fn daily_budget_remaining(&self, dry_run_attempts: usize) -> Result<Option<usize>> {
+        let limit = self.cfg.github.max_reviews_per_day;
+        if limit == 0 {
+            return Ok(None);
+        }
+        let used = self.db.recent_attempts(Utc::now() - Duration::hours(24))?
+            + if self.cfg.reviewer.dry_run {
+                dry_run_attempts
+            } else {
+                0
+            };
+        Ok(Some(limit.saturating_sub(used)))
+    }
+
     pub fn poll_once(&self) -> Result<usize> {
         let _lock = self.lock()?;
         if self.cfg.github.seed_existing_on_first_run && !self.db.is_initialized()? {
             info!("fresh database detected with seed_existing_on_first_run=true; seeding existing open PRs");
             self.seed_locked()?;
+            return Ok(0);
+        }
+
+        let mut has_pending = !self.cfg.reviewer.dry_run && self.db.has_pending_deliveries()?;
+        if self.daily_budget_remaining(0)? == Some(0) && !has_pending {
+            info!(
+                limit = self.cfg.github.max_reviews_per_day,
+                "reached max_reviews_per_day rolling 24h budget; skipping poll"
+            );
             return Ok(0);
         }
 
@@ -163,12 +186,26 @@ impl ReviewEngine {
         let mut errors = 0;
         let mut attempts = 0;
         for cand in candidates {
-            if attempts >= self.cfg.github.max_reviews_per_poll {
-                info!(
-                    limit = self.cfg.github.max_reviews_per_poll,
-                    "reached max_reviews_per_poll for this cycle"
-                );
-                break;
+            let daily_exhausted = self.daily_budget_remaining(attempts)? == Some(0);
+            let poll_exhausted = attempts >= self.cfg.github.max_reviews_per_poll;
+            if daily_exhausted || poll_exhausted {
+                if !has_pending {
+                    if daily_exhausted {
+                        info!(
+                            limit = self.cfg.github.max_reviews_per_day,
+                            "reached max_reviews_per_day rolling 24h budget"
+                        );
+                    } else {
+                        info!(
+                            limit = self.cfg.github.max_reviews_per_poll,
+                            "reached max_reviews_per_poll for this cycle"
+                        );
+                    }
+                    break;
+                }
+                if self.db.pending(&cand.repo, cand.number)?.is_empty() {
+                    continue;
+                }
             }
             if cand.updated_at < cutoff {
                 continue;
@@ -199,6 +236,10 @@ impl ReviewEngine {
                     error!(repo=%cand.repo,pr=detail.number,error=%format!("{e:#}"),"Cannot confirm delivery");
                     continue;
                 }
+                has_pending = self.db.has_pending_deliveries()?;
+            }
+            if daily_exhausted || poll_exhausted {
+                continue;
             }
             if self.db.should_skip(
                 &cand.repo,
@@ -385,6 +426,10 @@ impl ReviewEngine {
         )?;
 
         *attempts += 1;
+        if !dry_run {
+            self.db
+                .record_review_attempt(repo, detail.number, &detail.head_ref_oid)?;
+        }
         let mut decision =
             self.analyze(repo, detail, &diff, DiffMap::parse(&diff), worktree.path())?;
         drop(worktree);

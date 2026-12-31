@@ -53,7 +53,7 @@ impl StateDb {
         Self::init(conn)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(mut conn: Connection) -> Result<Self> {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -85,8 +85,40 @@ impl StateDb {
                  PRIMARY KEY (repo, pr_number, head_sha)
              );
              CREATE INDEX IF NOT EXISTS idx_reviews_pr ON reviews(repo COLLATE NOCASE,pr_number,updated_at DESC);
-             CREATE INDEX IF NOT EXISTS idx_reviews_updated ON reviews(updated_at DESC);",
+             CREATE INDEX IF NOT EXISTS idx_reviews_updated ON reviews(updated_at DESC);
+             CREATE TABLE IF NOT EXISTS review_attempts (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 repo TEXT NOT NULL,
+                 pr_number INTEGER NOT NULL,
+                 head_sha TEXT NOT NULL,
+                 created_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_review_attempts_created ON review_attempts(created_at DESC);",
         )?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let backfilled: Option<String> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'review_attempts_backfilled'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if backfilled.is_none() {
+            tx.execute(
+                "INSERT INTO review_attempts (repo, pr_number, head_sha, created_at)
+                 SELECT repo, pr_number, head_sha, updated_at
+                 FROM reviews
+                 WHERE status IN ('posted', 'pending', 'clean', 'quiet', 'failed')
+                   AND COALESCE(verdict, '') != 'existing'",
+                [],
+            )?;
+            let now = Utc::now().to_rfc3339();
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('review_attempts_backfilled', ?1)",
+                params![now],
+            )?;
+        }
+        tx.commit()?;
         Ok(Self { conn })
     }
 
@@ -132,6 +164,43 @@ impl StateDb {
             .prepare("SELECT head_sha,token FROM deliveries WHERE repo=?1 AND pr_number=?2")?;
         let rows = stmt.query_map(params![repo, pr], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn has_pending_deliveries(&self) -> Result<bool> {
+        let exists: i64 = self
+            .conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM deliveries)", [], |r| r.get(0))?;
+        Ok(exists != 0)
+    }
+
+    pub fn record_review_attempt(&self, repo: &str, pr_number: u64, head_sha: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO review_attempts (repo, pr_number, head_sha, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![repo, pr_number as i64, head_sha, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn recent_attempts(&self, since: chrono::DateTime<Utc>) -> Result<usize> {
+        // Coarse 24h pre-filter safely covers any legal RFC3339 timezone offset (±14h).
+        let floor = (since - chrono::Duration::hours(24)).to_rfc3339();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT created_at FROM review_attempts WHERE created_at >= ?1")?;
+        let rows = stmt.query_map(params![floor], |r| r.get::<_, String>(0))?;
+        let mut count = 0usize;
+        for row in rows {
+            let ts = row?;
+            if chrono::DateTime::parse_from_rfc3339(&ts)
+                .ok()
+                .is_some_and(|dt| dt.with_timezone(&Utc) >= since)
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     // Explicit operator recovery only. A negative read alone never proves
@@ -496,5 +565,70 @@ mod tests {
 
         assert!(db.mark_seeded("a/b", 2, "sha_seed").unwrap());
         assert!(db.should_skip("a/b", 2, "sha_seed", 2).unwrap());
+    }
+
+    #[test]
+    fn rolling_daily_attempts_count_recent_runs_and_backfill_legacy_reviews() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("legacy.db");
+        let now = Utc::now();
+        let recent_utc = (now - chrono::Duration::hours(2)).to_rfc3339();
+        let recent_offset = (now - chrono::Duration::hours(1))
+            .with_timezone(&chrono::FixedOffset::west_opt(5 * 3600).unwrap())
+            .to_rfc3339();
+        let stale = (now - chrono::Duration::hours(25)).to_rfc3339();
+
+        // Simulate a v1.0.1 database that predates `review_attempts`.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE reviews (
+                    repo TEXT NOT NULL,
+                    pr_number INTEGER NOT NULL,
+                    head_sha TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    verdict TEXT,
+                    comment_count INTEGER NOT NULL DEFAULT 0,
+                    github_review_id INTEGER,
+                    escalated INTEGER NOT NULL DEFAULT 0,
+                    failures INTEGER NOT NULL DEFAULT 0,
+                    error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (repo, pr_number, head_sha)
+                );
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+            )
+            .unwrap();
+            for (pr, status, verdict, ts) in [
+                (1, "posted", Some("comment"), recent_utc.as_str()),
+                (2, "clean", Some("approve"), recent_offset.as_str()),
+                (3, "posted", Some("existing"), recent_utc.as_str()),
+                (4, "seeded", None, recent_utc.as_str()),
+                (5, "skipped", None, recent_utc.as_str()),
+                (6, "failed", None, stale.as_str()),
+            ] {
+                conn.execute(
+                    "INSERT INTO reviews (repo, pr_number, head_sha, status, verdict, created_at, updated_at)
+                     VALUES ('a/b', ?1, ?2, ?3, ?4, ?5, ?5)",
+                    params![pr, format!("sha{pr}"), status, verdict, ts],
+                )
+                .unwrap();
+            }
+        }
+
+        let db = StateDb::open(&path).unwrap();
+        let since = now - chrono::Duration::hours(24);
+        // Only PR #1 (posted) and PR #2 (clean) qualify; existing/seeded/skipped/stale do not.
+        assert_eq!(db.recent_attempts(since).unwrap(), 2);
+        assert!(!db.has_pending_deliveries().unwrap());
+
+        db.record_review_attempt("a/b", 7, "sha7").unwrap();
+        assert_eq!(db.recent_attempts(since).unwrap(), 3);
+
+        // Reopening must not backfill again.
+        drop(db);
+        let db = StateDb::open(&path).unwrap();
+        assert_eq!(db.recent_attempts(since).unwrap(), 3);
     }
 }

@@ -453,3 +453,186 @@ fn review_help_has_no_presets() {
         assert!(!help.contains("--mode") && !help.contains("verified") && !help.contains("deep"));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn daily_review_cap_stops_automatic_polls_but_allows_manual_reviews() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let git = |args: &[&str]| {
+        let r = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        String::from_utf8(r.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-b", "main"]);
+    fs::create_dir(dir.join("src")).unwrap();
+    let code = format!(
+        "{}  return retry(async () => {{\n    const key = randomUUID();\n    const response = await charge(order, key);\n    if (!response.ok) return null;\n    return response.receipt;\n  }});",
+        "\n".repeat(36)
+    );
+    fs::write(dir.join("src/checkout.ts"), code).unwrap();
+    git(&["add", "src/checkout.ts"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=local@example.org",
+        "commit",
+        "-m",
+        "base",
+    ]);
+    let base = git(&["rev-parse", "HEAD"]);
+    fs::write(dir.join("flag"), "1").unwrap();
+    git(&["add", "flag"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=local@example.org",
+        "commit",
+        "-m",
+        "pr41",
+    ]);
+    let head41 = git(&["rev-parse", "HEAD"]);
+    git(&["update-ref", "refs/pull/41/head", &head41]);
+    git(&["reset", "--hard", &base]);
+    fs::write(dir.join("flag"), "2").unwrap();
+    git(&["add", "flag"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=local@example.org",
+        "commit",
+        "-m",
+        "pr42",
+    ]);
+    let head42 = git(&["rev-parse", "HEAD"]);
+    git(&["update-ref", "refs/pull/42/head", &head42]);
+
+    let now = chrono::Utc::now();
+    let t42 = now.to_rfc3339();
+    let t41 = (now - chrono::Duration::minutes(5)).to_rfc3339();
+    fs::write(
+        dir.join("repos.json"),
+        r#"[{"data":{"repositoryOwner":{"repositories":{"nodes":[{"nameWithOwner":"example/store","isFork":false,"isArchived":false}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}]"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("search.json"),
+        serde_json::json!([{
+            "total_count": 2,
+            "incomplete_results": false,
+            "items": [
+                {"repository_url":"https://api.github.com/repos/example/store","number":42,"draft":false,"updated_at":t42,"user":{"login":"alice"}},
+                {"repository_url":"https://api.github.com/repos/example/store","number":41,"draft":false,"updated_at":t41,"user":{"login":"alice"}}
+            ]
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("pr41.json"),
+        serde_json::json!({"number":41,"title":"PR 41","headRefName":"b41","headRefOid":head41,"baseRefName":"main","baseRefOid":base,"state":"OPEN","isCrossRepository":false}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("pr42.json"),
+        serde_json::json!({"number":42,"title":"PR 42","headRefName":"b42","headRefOid":head42,"baseRefName":"main","baseRefOid":base,"state":"OPEN","isCrossRepository":false}).to_string(),
+    )
+    .unwrap();
+    fs::write(dir.join("diff"), include_str!("../examples/payment.diff")).unwrap();
+    fs::write(
+        dir.join("output"),
+        r#"{"summary":"Clean.","verdict":"approve","findings":[]}"#,
+    )
+    .unwrap();
+
+    let gh = dir.join("gh-fixture");
+    fs::write(
+        &gh,
+        r#"#!/bin/sh
+set -eu
+case "$1 $2" in
+ "api graphql") echo gql >> "$FIX/gql_calls"; cat "$FIX/repos.json";;
+ "api --method")
+  if [ "$3" = "GET" ]; then
+    cat "$FIX/search.json"
+  else
+    echo '{"id":99,"commit_id":"unused","state":"COMMENTED"}'
+  fi;;
+ "pr view") cat "$FIX/pr$3.json";;
+ "pr diff") cat "$FIX/diff";;
+ "repo clone") git clone --bare "$FIX" "$4";;
+ "api --paginate") echo '[[]]';;
+ "review agent") echo run >> "$FIX/calls"; cat "$FIX/output";;
+ *) exit 2;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let cfg = dir.join("config.toml");
+    fs::write(
+        &cfg,
+        format!(
+            r#"[github]
+owners=["example"]
+only_repos=["example/store"]
+seed_existing_on_first_run=false
+max_reviews_per_poll=3
+max_reviews_per_day=1
+gh_bin={gh:?}
+[storage]
+data_dir={:?}
+[reviewer]
+backend="custom"
+model="fixture"
+custom_command=[{gh:?},"review","agent"]
+"#,
+            dir.join("data")
+        ),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        let out = cli()
+            .env("FIX", dir)
+            .arg("--config")
+            .arg(&cfg)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // First automatic poll reviews only PR #42 and stops at the daily cap of 1.
+    run(&["once"]);
+    assert_eq!(fs::read_to_string(dir.join("calls")).unwrap().lines().count(), 1);
+    assert_eq!(fs::read_to_string(dir.join("gql_calls")).unwrap().lines().count(), 1);
+
+    let st = run(&["status"]);
+    assert!(st.contains("Budget: 1/1 reviews in last 24h"), "{st}");
+
+    // Second automatic poll short-circuits without calling GitHub or the model.
+    run(&["once"]);
+    assert_eq!(fs::read_to_string(dir.join("calls")).unwrap().lines().count(), 1);
+    assert_eq!(fs::read_to_string(dir.join("gql_calls")).unwrap().lines().count(), 1);
+
+    // Explicit manual review is not blocked by max_reviews_per_day, and still counts toward usage.
+    run(&["review", "example/store#41"]);
+    assert_eq!(fs::read_to_string(dir.join("calls")).unwrap().lines().count(), 2);
+    let st2 = run(&["status"]);
+    assert!(st2.contains("Budget: 2/1 reviews in last 24h"), "{st2}");
+}
