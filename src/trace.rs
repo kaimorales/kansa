@@ -291,11 +291,13 @@ fn with_progress<T>(
 ) -> T {
     std::thread::scope(|scope| {
         let (_done, rx) = std::sync::mpsc::channel::<()>();
-        scope.spawn(move || {
+        if let Err(error) = std::thread::Builder::new().spawn_scoped(scope, move || {
             while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(interval) {
                 progress();
             }
-        });
+        }) {
+            tracing::warn!(%error, "reviewer progress timer unavailable");
+        }
         call()
     })
 }
