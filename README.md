@@ -12,7 +12,7 @@
 
 Kansa watches your GitHub repositories and reviews new pull requests and follow-up pushes with your AI CLI. You can also review a branch locally before you push.
 
-Kansa checks how a change affects its callers and looks up earlier fixes in Git history. Before posting, it checks the cited lines against the commit it reviewed. You can use Codex, Claude Code, Antigravity or a [custom command](docs/operations.md#configure-a-backend).
+Kansa checks how a change affects its callers and looks up earlier fixes in Git history. Before posting, it checks the cited lines against the commit it reviewed. You can use Codex, Claude Code, OpenCode, Antigravity or a [custom command](docs/operations.md#configure-a-backend).
 
 ## Try it
 

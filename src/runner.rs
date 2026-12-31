@@ -1,3 +1,4 @@
+mod opencode;
 use crate::config::BackendKind;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -171,6 +172,7 @@ pub fn run_reviewer(
         BackendKind::Agy => run_agy(spec, worktree, prompt, schema_path)?,
         BackendKind::Codex => run_codex(spec, worktree, prompt, schema_path)?,
         BackendKind::Claude => run_claude(spec, worktree, prompt, schema_path)?,
+        BackendKind::Opencode => opencode::run(spec, worktree, prompt, schema_path)?,
         BackendKind::Custom => run_custom(spec, worktree, prompt_file, schema_path)?,
     };
 

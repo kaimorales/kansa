@@ -851,7 +851,7 @@ fn forwarded_effort(backend: BackendKind, configured: Option<&str>) -> Option<St
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned),
-        BackendKind::Claude | BackendKind::Custom => None,
+        BackendKind::Claude | BackendKind::Opencode | BackendKind::Custom => None,
     }
 }
 

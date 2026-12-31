@@ -52,6 +52,12 @@ Kansa runs the argument array directly in a temporary checkout. Use absolute pat
 
 For schema-driven tools, include `source_line` and `suggestion`. Use JSON null for either value when unavailable. Kansa rejects malformed or ambiguous responses, more than 256 findings and stdout above 4 MiB.
 
+### OpenCode
+
+Run `kansa init --repo owner/project --backend opencode` to use OpenCode's default model. You can also set `model = "provider/model#variant"` under `[reviewer]`. Remove any previous backend's `bin` override or point it to your OpenCode executable.
+
+Kansa sends the prompt and the current stage's JSON schema on stdin to `opencode run --agent plan --format json --archived` in the review checkout. Use a version supporting these flags (such as 2.3.0). OpenCode may retain archived sessions. The plan agent does not replace a sandbox. Kansa combines text parts from the final completed message, ignores tool results and rejects errors or incomplete responses. If you previously used a wrapper, remove it and check any explicit `timeout_secs` override.
+
 ## Model timeouts
 
 Kansa allows five minutes per reviewer call by default. A call gets 15 minutes when Kansa requests `xhigh` effort, including when adaptive effort raises it for a large diff. In Deep mode, both the first review and verification get 15 minutes each. A call that finishes early returns immediately.
@@ -260,13 +266,13 @@ The first command previews the evidence and model along with the maximum call co
 
 The second command previews a PR without posting. Automatic polls still apply the usual eligibility and delivery rules, including repeat suppression. Changing the mode alone won't trigger a new review of the same commit.
 
-The preview names the CLI in `plan.backend`. For Codex and Antigravity, `plan.effort` shows the requested effort. A null value leaves the choice to the backend, as it does for Claude and custom commands. Kansa can't read the CLI's own defaults.
+The preview names the CLI in `plan.backend`. For Codex and Antigravity, `plan.effort` shows the requested effort. A null value leaves the choice to the backend, as it does for Claude, OpenCode and custom commands. Kansa can't read the CLI's own defaults.
 
 Verification inherits the primary model and effort unless you set `judge_model` or `judge_effort` on the same CLI. With `adaptive_effort = true`, a review configured for `"high"` steps up to `"xhigh"` when the diff touches at least 10 files or exceeds 30 KB. For escalation, see `plan.escalation_backend` and, when forwarded, `plan.escalation_effort`.
 
 - **Standard** *(alias `fast`)* runs the primary once at the configured effort. If `judge_model` is configured and the primary pass returns zero findings, Kansa runs one independent verification pass as an empty-review safety net.
 - **Verified** runs the primary and then checks every proposal against source. The verifier also checks for missed behavior when the proposal list is empty.
-- **Deep** steps the primary reviewer to `xhigh` effort (on Codex/Antigravity) and then runs the Stage-2 verifier against source (2 calls max). Use a named CLI backend; Codex and Claude also accept `default`.
+- **Deep** steps the primary reviewer to `xhigh` effort (on Codex/Antigravity) and then runs the Stage-2 verifier against source (2 calls max). Use a named CLI backend; Codex, Claude and OpenCode also accept `default`.
 
 Kansa asks the verifier to report each defect once and keep independent failures separate. If you omit `min_confidence`, Kansa uses `0.75` for single-pass and standard reviews. Verified and Deep use `0.50` after the second pass.
 
