@@ -250,23 +250,37 @@ impl Decision {
     }
 
     /// Match only repeated inline reports with stable source evidence. Do this
-    /// before applying the cap so a repeat never crowds out a new finding.
-    pub fn filter(&mut self, previous: &HashSet<u64>, limit: usize) -> HashSet<u64> {
+    /// before applying the cap so a repeat never crowds out a new finding, and
+    /// visit candidates in severity/confidence order without moving `self.items`
+    /// (so one-based trace finding references remain intact).
+    pub fn filter(&mut self, previous: &HashSet<u64>, limit: Option<usize>) -> HashSet<u64> {
         let mut next = HashSet::new();
         let mut seen = HashSet::new();
         let mut count = 0;
-        for item in self.items.iter_mut().filter(|i| i.withheld.is_none()) {
+        let mut order: Vec<usize> = (0..self.items.len())
+            .filter(|&idx| self.items[idx].withheld.is_none())
+            .collect();
+        order.sort_by(|&a, &b| {
+            let fa = &self.items[a].finding;
+            let fb = &self.items[b].finding;
+            rank(&fa.severity)
+                .cmp(&rank(&fb.severity))
+                .then_with(|| fb.confidence.total_cmp(&fa.confidence))
+                .then_with(|| a.cmp(&b))
+        });
+        for idx in order {
             // Only valid findings compete. Two different model citations
             // can resolve to one line, or a bad quote can precede a good one.
+            let item = &mut self.items[idx];
             let f = &item.finding;
-            if !seen.insert((&f.path, f.line, normalized_title(f))) {
+            if !seen.insert((f.path.clone(), f.line, normalized_title(f))) {
                 item.withheld = Some("Duplicate".into());
                 continue;
             }
             let key = item.fingerprint();
             if key.is_some_and(|k| previous.contains(&k)) {
                 item.withheld = Some("Already reported".into());
-            } else if count >= limit {
+            } else if limit.is_some_and(|max| count >= max) {
                 item.withheld = Some("Comment limit".into());
                 continue;
             } else {
@@ -608,23 +622,23 @@ mod tests {
     fn suppresses_repeated_anchors_before_the_cap() {
         let mut a = demo();
         a.items[0].scope = Some("checkout".into());
-        let prior = a.filter(&HashSet::new(), 1);
+        let prior = a.filter(&HashSet::new(), Some(1));
         assert_eq!(a.count(), 1);
         let mut b = demo();
         b.items[0].scope = Some("checkout".into());
         b.items[0].finding.line += 5;
-        b.filter(&prior, 1);
+        b.filter(&prior, Some(1));
         assert_eq!(b.items[0].withheld.as_deref(), Some("Already reported"));
         assert!(b.items[1].withheld.is_none());
         assert!(!b.blocks("high"));
         assert!(b.blocks("medium"));
         let mut other = demo();
         other.items[0].scope = Some("different function".into());
-        other.filter(&prior, 1);
+        other.filter(&prior, Some(1));
         assert!(other.blocks("high"));
         let mut c = demo();
         c.items[0].code = Some("const key = retry.getNewId()".into());
-        c.filter(&prior, 1);
+        c.filter(&prior, Some(1));
         assert!(c.blocks("high"));
     }
     #[test]
@@ -701,7 +715,7 @@ mod tests {
         d.verify(&diff, |_| {
             fixture_source("retry(job);\ncancel(job);", false)
         });
-        d.filter(&HashSet::new(), 2);
+        d.filter(&HashSet::new(), Some(2));
         assert_eq!(
             d.items[0].withheld.as_deref(),
             Some("Source quote did not match")
@@ -725,7 +739,7 @@ mod tests {
             &diff,
         );
         d.verify(&diff, |_| fixture_source("retry(job);\n", true));
-        assert!(d.filter(&HashSet::new(), 1).is_empty());
+        assert!(d.filter(&HashSet::new(), Some(1)).is_empty());
         assert_eq!(d.count(), 1);
         assert!(!d.items[0].line_verified);
         assert_eq!(d.render().1[0].line, 30000);
@@ -743,7 +757,7 @@ mod tests {
             &diff,
         );
         d.verify(&diff, |_| fixture_source("retry(job);\nretry(job);", false));
-        assert!(d.filter(&HashSet::new(), 2).is_empty());
+        assert!(d.filter(&HashSet::new(), Some(2)).is_empty());
         assert_eq!(d.count(), 2);
         assert!(d.items[0].withheld.is_some());
         assert_eq!(d.render().1.len(), 2);
@@ -766,7 +780,7 @@ mod tests {
         let mut d = demo();
         d.items[0].scope = Some("checkout".into());
         d.items[0].code = Some(format!("    {}", "x".repeat(236)));
-        assert!(d.filter(&HashSet::new(), 1).is_empty());
+        assert!(d.filter(&HashSet::new(), Some(1)).is_empty());
     }
 
     #[test]
@@ -820,7 +834,7 @@ mod tests {
             &diff,
         );
         d.validate_sources("git", tmp.path(), &diff);
-        assert!(d.filter(&HashSet::new(), 10).is_empty());
+        assert!(d.filter(&HashSet::new(), Some(10)).is_empty());
         assert_eq!(d.count(), 2);
         assert!(d.items[0].line_verified && !d.items[0].inline);
         assert_eq!(d.items[0].code.as_deref(), Some("retry(job);"));
@@ -828,5 +842,43 @@ mod tests {
         for item in &d.items[2..] {
             assert_eq!(item.withheld.as_deref(), Some("Source quote did not match"));
         }
+    }
+
+    #[test]
+    fn uncapped_filter_keeps_all_unique_findings_and_capped_filter_enforces_severity_order() {
+        let diff = DiffMap::parse("+++ b/jobs.rs\n@@ -0,0 +1,16 @@\n+a();\n");
+        let findings: Vec<_> = (1..=15)
+            .map(|n| {
+                let mut f = finding(n, "a();");
+                f.title = format!("Issue {n}");
+                f.severity = if n <= 5 { "medium" } else { "high" }.into();
+                f.confidence = 0.8 + (n as f64) * 0.01;
+                f
+            })
+            .collect();
+        let mut uncapped = review(findings, &diff);
+        uncapped.filter(&HashSet::new(), None);
+        assert_eq!(uncapped.count(), 15);
+        assert!(uncapped.items.iter().all(|i| i.withheld.is_none()));
+
+        // Even if items are out of severity order, capping never drops a
+        // higher-severity finding behind a lower-severity one, and a duplicate
+        // keeps the higher-severity entry.
+        let mut d = demo();
+        d.items.reverse(); // Low/medium now precede high.
+        assert_eq!(d.items[0].finding.severity, "low");
+        d.items[0].withheld = None;
+        d.items[0].finding.confidence = 0.99;
+        let mut low_dup = d.items[2].clone();
+        low_dup.finding.severity = "low".into();
+        low_dup.finding.confidence = 1.0;
+        d.items.insert(0, low_dup);
+
+        d.filter(&HashSet::new(), Some(2));
+        assert_eq!(d.count(), 2);
+        assert_eq!(d.items[0].withheld.as_deref(), Some("Duplicate"));
+        assert_eq!(d.items[1].withheld.as_deref(), Some("Comment limit"));
+        assert!(d.items[2].withheld.is_none()); // medium
+        assert!(d.items[3].withheld.is_none()); // high
     }
 }

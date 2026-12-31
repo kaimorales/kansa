@@ -1610,3 +1610,242 @@ fn large_diffs_and_custom_commands_get_extended_deadlines_unless_overridden() {
         assert_eq!(limits(), json!([87, 87]));
     }
 }
+
+#[test]
+fn adaptive_effort_steps_up_on_large_diffs_unless_disabled_or_fixed() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = fixture(None);
+    let dir = tmp.path();
+    let repo = dir.join("repo");
+    let cfg = dir.join("config.toml");
+    let bin = dir.join("codex");
+    fs::write(
+        &bin,
+        r#"#!/bin/sh
+set -eu
+effort=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -c) effort="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+cat >/dev/null
+echo "$effort" >> "$FIX/efforts"
+printf '%s\n' '{"summary":"OK","verdict":"approve","findings":[]}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let write_cfg = |backend: &str, extra: &str| {
+        fs::write(
+            &cfg,
+            format!(
+                "[github]\nowners=['example']\ngh_bin='no-such-gh-cli'\n[storage]\ndata_dir={dir:?}\n[reviewer]\nbackend='{backend}'\nbin={bin:?}\nmodel='gpt-6.2-astra'\n{extra}\n"
+            ),
+        )
+        .unwrap();
+    };
+
+    // Small diff (1 file, small bytes): stays at configured effort and 10-comment cap.
+    write_cfg("codex", "effort='high'");
+    let small_plan = success(check(dir, &["--explain"]))["plan"].clone();
+    assert_eq!(small_plan["effort"], "high");
+    assert_eq!(small_plan["stage_timeouts_secs"], json!([300]));
+    assert_eq!(small_plan["max_comments"], json!(10));
+    success(check(dir, &[]));
+    assert_eq!(
+        fs::read_to_string(dir.join("efforts")).unwrap().trim(),
+        "model_reasoning_effort=\"high\""
+    );
+
+    // Unset effort on a small diff stays null (backend default).
+    write_cfg("codex", "");
+    assert_eq!(
+        success(check(dir, &["--explain"]))["plan"]["effort"],
+        Value::Null
+    );
+
+    // Trigger large diff via byte size (>30,000 bytes) with only 1 changed file.
+    let big_body = format!(
+        "def rate(total):\n    # {}\n    return int(total)\n",
+        "a".repeat(31_000)
+    );
+    fs::write(repo.join("rates.py"), big_body).unwrap();
+    git(&repo, &["commit", "-am", "Large single-file diff"]);
+
+    write_cfg("codex", "effort='high'");
+    let bytes_plan = success(check(dir, &["--explain"]))["plan"].clone();
+    assert_eq!(bytes_plan["effort"], "xhigh");
+    assert_eq!(bytes_plan["stage_timeouts_secs"], json!([900]));
+    assert_eq!(bytes_plan["max_comments"], Value::Null);
+
+    let text_explain = Command::new(env!("CARGO_BIN_EXE_kansa"))
+        .current_dir(&repo)
+        .arg("--config")
+        .arg(&cfg)
+        .args(["check", "--explain"])
+        .output()
+        .unwrap();
+    assert!(text_explain.status.success());
+    let text = String::from_utf8(text_explain.stdout).unwrap();
+    assert!(text.contains("effort xhigh"), "{text}");
+    assert!(
+        text.contains("Comment limit · uncapped (large diff)"),
+        "{text}"
+    );
+
+    // Reset to a small diff and trigger large diff via file count (>=10 files, <30 KB).
+    git(&repo, &["reset", "--hard", "HEAD~1"]);
+    for i in 1..=9 {
+        fs::write(repo.join(format!("extra_{i}.py")), format!("x = {i}\n")).unwrap();
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "Ten changed files"]);
+
+    write_cfg("codex", "effort='high'");
+    let files_plan = success(check(dir, &["--explain"]))["plan"].clone();
+    assert_eq!(files_plan["effort"], "xhigh");
+    assert_eq!(files_plan["stage_timeouts_secs"], json!([900]));
+    assert_eq!(files_plan["max_comments"], Value::Null);
+
+    fs::write(dir.join("efforts"), "").unwrap();
+    success(check(dir, &[]));
+    assert_eq!(
+        fs::read_to_string(dir.join("efforts")).unwrap().trim(),
+        "model_reasoning_effort=\"xhigh\""
+    );
+
+    // Unset effort also steps up to xhigh on large diffs.
+    write_cfg("codex", "");
+    assert_eq!(
+        success(check(dir, &["--explain"]))["plan"]["effort"],
+        json!("xhigh")
+    );
+
+    // Explicit adaptive_effort = false disables automatic step-up.
+    write_cfg("codex", "effort='high'\nadaptive_effort=false");
+    assert_eq!(
+        success(check(dir, &["--explain"]))["plan"]["effort"],
+        json!("high")
+    );
+    write_cfg("codex", "adaptive_effort=false");
+    assert_eq!(
+        success(check(dir, &["--explain"]))["plan"]["effort"],
+        Value::Null
+    );
+
+    // Explicit non-high effort overrides stay fixed even with adaptive_effort enabled.
+    for fixed in ["low", "medium"] {
+        write_cfg("codex", &format!("effort='{fixed}'"));
+        assert_eq!(
+            success(check(dir, &["--explain"]))["plan"]["effort"],
+            json!(fixed)
+        );
+    }
+
+    // Backends without forwarded effort keep effort = null while lifting the comment cap.
+    write_cfg("claude", "effort='high'");
+    let claude_plan = success(check(dir, &["--explain"]))["plan"].clone();
+    assert_eq!(claude_plan["effort"], Value::Null);
+    assert_eq!(claude_plan["max_comments"], Value::Null);
+}
+
+#[test]
+fn comment_cap_lifts_on_large_diffs_and_respects_explicit_override_and_severity() {
+    let tmp = fixture(None);
+    let dir = tmp.path();
+    let repo = dir.join("repo");
+    let cfg = dir.join("config.toml");
+    let base_cfg = fs::read_to_string(&cfg).unwrap();
+
+    // 15 lines in one changed file so every finding has a verified inline source line.
+    let mut lines = String::new();
+    for i in 1..=15 {
+        lines.push_str(&format!("value_{i} = compute({i})\n"));
+    }
+    fs::write(repo.join("rates.py"), lines).unwrap();
+    git(&repo, &["commit", "-am", "Fifteen candidate lines"]);
+
+    // Return findings in reverse severity order: 5 low, 5 medium, 4 high, 1 critical.
+    let findings: Vec<Value> = (1..=15)
+        .map(|i| {
+            let severity = match i {
+                1..=5 => "low",
+                6..=10 => "medium",
+                11..=14 => "high",
+                _ => "critical",
+            };
+            let confidence = 0.80 + (i as f64) * 0.01;
+            json!({
+                "path": "rates.py",
+                "line": i,
+                "severity": severity,
+                "confidence": confidence,
+                "title": format!("Bug {i}"),
+                "body": format!("Concrete failure on line {i}."),
+                "source_line": format!("value_{i} = compute({i})"),
+                "suggestion": null
+            })
+        })
+        .collect();
+    fs::write(
+        dir.join("prompt.md.json"),
+        json!({"summary": "Multiple issues", "verdict": "request_changes", "findings": findings})
+            .to_string(),
+    )
+    .unwrap();
+
+    // Small diff (1 file): default 10-comment cap keeps critical + high + medium and drops low.
+    let small = success(check(dir, &[]));
+    let items = small["items"].as_array().unwrap();
+    let eligible: Vec<_> = items.iter().filter(|i| i["withheld"].is_null()).collect();
+    let capped: Vec<_> = items
+        .iter()
+        .filter(|i| i["withheld"].as_str() == Some("Comment limit"))
+        .collect();
+    assert_eq!(eligible.len(), 10);
+    assert_eq!(capped.len(), 5);
+    assert!(eligible
+        .iter()
+        .all(|i| i["finding"]["severity"].as_str() != Some("low")));
+    assert!(capped
+        .iter()
+        .all(|i| i["finding"]["severity"].as_str() == Some("low")));
+
+    // Expand to 10 changed files (large diff): default cap lifts so all 15 findings survive.
+    for i in 1..=9 {
+        fs::write(repo.join(format!("mod_{i}.py")), format!("n = {i}\n")).unwrap();
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "Expand to ten files"]);
+
+    let large = success(check(dir, &[]));
+    let large_items = large["items"].as_array().unwrap();
+    assert_eq!(
+        large_items
+            .iter()
+            .filter(|i| i["withheld"].is_null())
+            .count(),
+        15
+    );
+
+    // Explicit max_comments still applies on large diffs and preserves highest severities first.
+    fs::write(&cfg, format!("{base_cfg}\nmax_comments = 5\n")).unwrap();
+    assert_eq!(
+        success(check(dir, &["--explain"]))["plan"]["max_comments"],
+        json!(5)
+    );
+    let overridden = success(check(dir, &[]));
+    let kept: Vec<_> = overridden["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["withheld"].is_null())
+        .collect();
+    assert_eq!(kept.len(), 5);
+    assert!(kept
+        .iter()
+        .all(|i| matches!(i["finding"]["severity"].as_str(), Some("critical" | "high"))));
+}

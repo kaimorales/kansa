@@ -12,7 +12,7 @@ Run `kansa init --repo owner/project --backend codex` and open the config it wri
 | macOS | `~/Library/Application Support/kansa/config.toml` |
 | Windows | `%APPDATA%\kansa\config.toml` |
 
-The `codex` preset runs `gpt-6.2-astra` at high effort. If Astra finds nothing, Kansa asks `gpt-6.2-sol` to check the change at high effort. The `claude` preset uses your Claude Code default, while `agy` includes an example model.
+The `codex` preset runs `gpt-6.2-astra` at high effort on small diffs and automatically steps up to `xhigh` on large diffs (at least 10 files or over 30,000 bytes). If Astra finds nothing, Kansa asks `gpt-6.2-sol` to check the change at high effort. The `claude` preset uses your Claude Code default, while `agy` includes an example model.
 
 Run `kansa doctor` before polling, then preview a trusted PR with `review --dry-run`. A version check can succeed even when your account lacks access to the configured model.
 
@@ -281,7 +281,9 @@ The first command previews the evidence and maximum call count. Look at `plan.st
 
 The preview names the CLI in `plan.backend`. For Codex and Antigravity, `plan.effort` shows the requested effort. A null value leaves the choice to the backend, as it does for Claude, OpenCode and custom commands. Kansa can't read the CLI's own defaults.
 
-Verification inherits the primary model and effort unless you set `judge_model` or `judge_effort` on the same CLI. With `adaptive_effort = true`, a review configured for `"high"` steps up to `"xhigh"` when the diff touches at least 10 files or exceeds 30 KB. For escalation, see `plan.escalation_backend` and, when forwarded, `plan.escalation_effort`.
+Verification inherits the primary model and effort unless you set `judge_model` or `judge_effort` on the same CLI. By default (`adaptive_effort = true`), a Codex or Antigravity review configured for `"high"` (or with no effort set) steps up to `"xhigh"` when the diff touches at least 10 files or exceeds 30,000 bytes. Set `adaptive_effort = false` or an explicit `"low"` or `"medium"` effort to keep a fixed effort. For escalation, see `plan.escalation_backend` and, when forwarded, `plan.escalation_effort`.
+
+By default (`max_comments` unset), Kansa caps small diffs at 10 comments and lifts the comment limit on large diffs (at least 10 files or over 30,000 bytes). Set `max_comments` explicitly to enforce a fixed limit on every review. Look at `plan.max_comments` (`null` when uncapped) to preview the active limit.
 
 ### Inspect withheld candidates
 

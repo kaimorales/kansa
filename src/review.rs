@@ -75,6 +75,7 @@ pub struct ReviewPlan {
     pub max_calls: usize,
     /// Timeouts on the longest model path. Local work and scheduling are extra.
     pub stage_timeouts_secs: Vec<u64>,
+    pub max_comments: Option<usize>,
     pub specialists: usize,
     pub trace_mode: crate::trace::Mode,
     pub judge: Option<String>,
@@ -531,13 +532,16 @@ impl ReviewEngine {
 
         *attempts += 1;
         let record_budget = automatic || !dry_run;
-        let mut decision = self.analyze_inner(
-            repo,
-            detail,
-            &diff,
-            DiffMap::parse(&diff),
-            worktree.path(),
-            || {
+        let diff_map = DiffMap::parse(&diff);
+        let comment_limit = self
+            .cfg
+            .reviewer
+            .comment_limit(crate::config::is_large_diff(
+                diff_map.file_count,
+                diff.len(),
+            ));
+        let mut decision =
+            self.analyze_inner(repo, detail, &diff, diff_map, worktree.path(), || {
                 if record_budget {
                     Ok(Some(self.db.record_review_attempt(
                         repo,
@@ -547,15 +551,14 @@ impl ReviewEngine {
                 } else {
                     Ok(None)
                 }
-            },
-        )?;
+            })?;
         drop(worktree);
         let previous = if !force && self.cfg.reviewer.suppress_repeats {
             self.db.previous(repo, detail.number)?
         } else {
             Default::default()
         };
-        let keys = decision.filter(&previous, self.cfg.reviewer.max_comments);
+        let keys = decision.filter(&previous, comment_limit);
         let d = &decision;
         if dry_run {
             d.print();
@@ -725,17 +728,21 @@ impl ReviewEngine {
             || trace_mode == crate::trace::Mode::Verify;
         let escalation = &self.cfg.escalation;
         let escalation_backend = escalation.enabled.then_some(escalation.backend);
-        let large_diff = diff_map.file_count >= 10 || diff.len() > 30_000;
+        let large_diff = crate::config::is_large_diff(diff_map.file_count, diff.len());
         let extended_timeout = large_diff || diff_map.additions + diff_map.deletions >= 500;
+        let max_comments = cfg.comment_limit(large_diff);
+        let configured_effort = forwarded_effort(cfg.backend, cfg.effort.as_deref());
         let boost_for_size = cfg.adaptive_effort
             && large_diff
-            && matches!(cfg.effort.as_deref(), None | Some("high"));
+            && configured_effort
+                .as_deref()
+                .is_none_or(|e| e.eq_ignore_ascii_case("high"));
         let primary_effort = if matches!(cfg.backend, BackendKind::Agy | BackendKind::Codex)
             && (cfg.mode == Some(crate::config::ReviewMode::Deep) || boost_for_size)
         {
             Some("xhigh".to_owned())
         } else {
-            forwarded_effort(cfg.backend, cfg.effort.as_deref())
+            configured_effort
         };
         let judge_effort = verify
             .then(|| {
@@ -772,6 +779,7 @@ impl ReviewEngine {
             parallel_calls: calls,
             max_calls: calls + stage_timeouts_secs.len() - 1,
             stage_timeouts_secs,
+            max_comments,
             verify_all,
             verify_empty_only,
             judge: verify.then(|| cfg.judge_model.clone().unwrap_or_else(|| cfg.model.clone())),
