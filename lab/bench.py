@@ -323,6 +323,7 @@ def run_kansa_case(
             proc = subprocess.run(
                 cmd,
                 cwd=repo_dir,
+                env=dict(os.environ, KANSA_LAB_MODES="1"),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,

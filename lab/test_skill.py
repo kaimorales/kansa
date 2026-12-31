@@ -19,7 +19,8 @@ class ReviewTests(unittest.TestCase):
         self.root = Path(tmp.name).resolve()
         self.repo = self.root / "work tree"
         self.repo.mkdir()
-        self.env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+        self.env = dict(os.environ, KANSA_LAB_MODES="0",
+                        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                         GIT_ALLOW_PROTOCOL="file", FIXTURE=str(self.root))
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.name", "Example")
@@ -126,17 +127,17 @@ print(json.dumps(dict(summary="Checked",verdict="approve",findings=[])))
         self.review("--worktree", error="mode or base changed")
         self.review(base="HEAD", error="mode or base changed")
 
-    def test_review_budget_is_applied_and_pinned(self):
+    def test_legacy_review_flag_uses_standard(self):
         report = self.review("--worktree", "--mode", "verified")
-        self.assertEqual(report["mode"], "verified")
+        self.assertEqual(report["mode"], "standard")
         calls = self.root / "calls"
-        self.assertEqual(len(calls.read_text().splitlines()), 2)
+        self.assertEqual(len(calls.read_text().splitlines()), 1)
         self.file.write_text("another edit")
         self.review("--worktree", "--mode", "fast", error="mode or base changed")
         self.review("--worktree", error="mode or base changed")
-        self.assertEqual(len(calls.read_text().splitlines()), 2)
+        self.assertEqual(len(calls.read_text().splitlines()), 1)
         self.review("--worktree", "--mode", "verified")
-        self.assertEqual(len(calls.read_text().splitlines()), 4)
+        self.assertEqual(len(calls.read_text().splitlines()), 2)
 
     def test_oscillation_and_budget(self):
         for i, name in enumerate(("one", "two", "three"), start=1):

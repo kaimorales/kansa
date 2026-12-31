@@ -73,7 +73,7 @@ python3 lab/bench.py \
   --config /abs/path/to/config.toml
 ```
 
-Use `--review-mode standard`, `--review-mode verified`, or `--review-mode deep` to compare call budgets without editing the config. Keep the same binary, model, effort, and cases. The JSON field `review_mode` records the override or `null` when omitted. Set `--timeout` high enough for the whole review including checkout and verification. The default 300 seconds applies to the entire case.
+The benchmark runner enables historical presets with `KANSA_LAB_MODES=1` for reproducibility. Use `--review-mode standard`, `--review-mode verified`, or `--review-mode deep` to compare call budgets without editing the config. Keep the same binary, model, effort, and cases. The JSON field `review_mode` records the override or `null` when omitted. Set `--timeout` high enough for the whole review including checkout and verification. The default 300 seconds applies to the entire case.
 
 For a quick comparison, use one patch in two different caller contexts. The following runs up to twelve model calls across three modes.
 

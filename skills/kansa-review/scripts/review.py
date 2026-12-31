@@ -141,7 +141,7 @@ def run(args):
             if args.staged:
                 result["snapshot"]["staged"] = True
             if args.mode:
-                result["snapshot"]["mode"] = args.mode
+                result["snapshot"]["mode"] = result.get("mode", "standard")
             print(json.dumps(result, indent=2, ensure_ascii=False))
     finally:
         lock.rmdir()
@@ -157,7 +157,7 @@ if __name__ == "__main__":
     parser.add_argument("--include", action="append", default=[], help="One untracked file, relative to repo root")
     parser.add_argument("--repo", help="Owner/repo for local feedback")
     parser.add_argument("--mode", choices=("standard", "fast", "verified", "deep"),
-                        help="Override the configured budget for every pass in this session")
+                        help=argparse.SUPPRESS)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--kansa", default="kansa", help="Kansa on PATH or absolute executable path")
     try:

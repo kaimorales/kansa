@@ -31,7 +31,7 @@ pub fn run(
 ) -> Result<(ReviewOutput, String)> {
     let checks = &plan.checks;
     let (assigned, remaining) = checks.split_at(plan.specialists);
-    let stage1_prompt = if plan.verify_empty_only {
+    let stage1_prompt = if plan.mode == Some(crate::config::ReviewMode::Standard) {
         format!("{prompt}{STANDARD_DISCOVERY}")
     } else if plan.judge.is_some() {
         format!("{prompt}{STAGE1_RECALL}")
