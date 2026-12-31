@@ -43,8 +43,7 @@ struct Cli {
 enum Commands {
     /// Review the committed branch locally, with no GitHub requests or posts
     Check {
-        /// Choose a fixed review budget (one or two model calls)
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, hide = true)]
         mode: Option<config::ReviewMode>,
         /// Inspect evidence and the call budget without running any model
         #[arg(long, conflicts_with = "fail_on")]
@@ -97,21 +96,18 @@ enum Commands {
     Seed,
     /// Run a single poll cycle and exit
     Once {
-        /// Choose a fixed review budget (one or two model calls)
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, hide = true)]
         mode: Option<config::ReviewMode>,
     },
     /// Watch GitHub repositories and review new PRs and pushes automatically
     #[command(alias = "daemon")]
     Watch {
-        /// Choose a fixed review budget (one or two model calls)
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, hide = true)]
         mode: Option<config::ReviewMode>,
     },
     /// Review one specific PR on demand (e.g. `kansa review owner/repo#42`)
     Review {
-        /// Choose a fixed review budget (one or two model calls)
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, hide = true)]
         mode: Option<config::ReviewMode>,
         /// Target PR formatted as owner/repo#number
         target: String,
@@ -458,7 +454,7 @@ fn doctor(cfg: &Config) -> Result<()> {
         }
     }
     println!(
-        "Mode    {}",
+        "Delivery    {}",
         if cfg.reviewer.dry_run {
             "preview only"
         } else {

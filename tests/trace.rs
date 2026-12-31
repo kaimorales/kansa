@@ -82,7 +82,12 @@ custom_command=['sh',{script:?},'{{prompt_file}}','{{schema_file}}']
 }
 
 fn check(store: &Path, args: &[&str]) -> Output {
+    check_with_lab(store, args, false)
+}
+
+fn check_with_lab(store: &Path, args: &[&str], lab: bool) -> Output {
     Command::new(env!("CARGO_BIN_EXE_kansa"))
+        .env("KANSA_LAB_MODES", if lab { "1" } else { "0" })
         .current_dir(store.join("repo"))
         .env("FIX", store)
         .env("RUST_LOG", "kansa=info")
@@ -904,6 +909,38 @@ fn questions_require_explicit_opt_in_and_history() {
     assert_calls(dir, &["prompt.md"]);
 }
 
+fn lab_check(store: &Path, args: &[&str]) -> Output {
+    check_with_lab(store, args, true)
+}
+
+#[test]
+fn legacy_settings_migrate_without_losing_the_configured_primary_effort() {
+    for preset in ["verified", "deep"] {
+        let tmp = review_mode(preset);
+        let dir = tmp.path();
+        let path = dir.join("config.toml");
+        let cfg = fs::read_to_string(&path).unwrap().replace("xhigh", "high");
+        fs::write(&path, format!("{cfg}judge_effort='high'\n")).unwrap();
+        let output = check(dir, &["--explain"]);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("now uses Standard"));
+        let plan = &success(output)["plan"];
+        assert_eq!(plan["mode"], "standard");
+        assert_eq!(plan["effort"], "high");
+        assert_eq!(plan["max_calls"], 1);
+        let overridden = success(check(dir, &["--mode", preset, "--explain"]));
+        for field in [
+            "mode",
+            "primary",
+            "effort",
+            "judge",
+            "max_calls",
+            "stage_timeouts_secs",
+        ] {
+            assert_eq!(overridden["plan"][field], plan[field]);
+        }
+    }
+}
+
 fn review_mode(mode: &str) -> tempfile::TempDir {
     let tmp = repeated();
     let cfg = tmp.path().join("config.toml");
@@ -948,11 +985,11 @@ echo '{"summary":"OK","verdict":"approve","findings":[]}'
             format!("{base}\neffort='{effort}'\njudge_effort='{judge}'\n{extra}\n"),
         )
         .unwrap();
-        let plan = success(check(dir, &["--mode", mode, "--explain"]));
+        let plan = success(lab_check(dir, &["--mode", mode, "--explain"]));
         assert_eq!(plan["plan"]["stage_timeouts_secs"], json!(limits));
         let log = dir.join("limits");
         fs::write(&log, "").unwrap();
-        success(check(dir, &["--mode", mode]));
+        success(lab_check(dir, &["--mode", mode]));
         assert_eq!(
             fs::read_to_string(log).unwrap(),
             format!("{}s\n{}s\n", limits[0], limits[1])
@@ -974,7 +1011,7 @@ fn previews_report_only_effort_forwarded_to_each_backend() {
     ] {
         let text = base.replace("backend='custom'", &format!("backend='{backend}'"));
         fs::write(&cfg, format!("{text}\neffort='{effort}'\n[escalation]\nenabled=true\nbackend='codex'\neffort='low'\n")).unwrap();
-        let out = success(check(dir, &["--explain"]));
+        let out = success(lab_check(dir, &["--explain"]));
         let plan = &out["plan"];
         assert_eq!(plan["backend"], backend);
         assert_eq!(plan.get("effort"), Some(&expected));
@@ -988,7 +1025,7 @@ fn previews_report_only_effort_forwarded_to_each_backend() {
         json!({"summary":"OK","verdict":"approve","findings":[]}).to_string(),
     )
     .unwrap();
-    assert_eq!(success(check(dir, &[]))["model"], "fixture");
+    assert_eq!(success(lab_check(dir, &[]))["model"], "fixture");
 }
 
 #[test]
@@ -1024,7 +1061,7 @@ fn review_modes_plan_saved_settings_and_cli_overrides_without_persisting() {
         let dir = tmp.path();
         let cfg = dir.join("config.toml");
         let before = fs::read(&cfg).unwrap();
-        let preview = success(check(dir, &["--explain", "--mode", mode]));
+        let preview = success(lab_check(dir, &["--explain", "--mode", mode]));
         let plan = &preview["plan"];
         assert_eq!(plan["mode"], *mode);
         assert_eq!(plan["backend"], "codex");
@@ -1043,7 +1080,7 @@ fn review_modes_plan_saved_settings_and_cli_overrides_without_persisting() {
         for marker in ["first.called", "second.called", "judge.called"] {
             assert!(!dir.join(marker).exists());
         }
-        let run = check(dir, &["--mode", mode]);
+        let run = lab_check(dir, &["--mode", mode]);
         let log = String::from_utf8_lossy(&run.stderr);
         assert!(!log.contains('\x1b'));
         let timings: Vec<_> = log
@@ -1074,7 +1111,10 @@ fn review_modes_plan_saved_settings_and_cli_overrides_without_persisting() {
             }
         );
         assert_eq!(fs::read(&cfg).unwrap(), before);
-        assert_eq!(success(check(dir, &["--explain"]))["plan"]["mode"], saved);
+        assert_eq!(
+            success(lab_check(dir, &["--explain"]))["plan"]["mode"],
+            saved
+        );
     }
 }
 
@@ -1098,7 +1138,7 @@ fn verified_mode_rechecks_clean_reviews_once_and_fails_without_a_judge() {
     });
     fs::write(dir.join("judge.json"), verified.to_string()).unwrap();
 
-    let out = success(check(dir, &[]));
+    let out = success(lab_check(dir, &[]));
     assert!(dir.join("first.called").exists());
     assert!(!dir.join("second.called").exists());
     assert!(dir.join("judge.called").exists());
@@ -1121,7 +1161,7 @@ fn verified_mode_rechecks_clean_reviews_once_and_fails_without_a_judge() {
         let tmp = review_mode("verified");
         let dir = tmp.path();
         fs::write(dir.join(format!("{failed}.fail")), "").unwrap();
-        let out = check(dir, &[]);
+        let out = lab_check(dir, &[]);
         assert!(!out.status.success() && out.stdout.is_empty());
         let log = String::from_utf8_lossy(&out.stderr);
         let mut errors = log.lines().filter(|l| l.contains("parsed=false"));
@@ -1180,7 +1220,7 @@ fn verified_mode_sorts_deduplicates_and_blinds_proposals_for_the_judge() {
     )
     .unwrap();
 
-    let out = success(check(dir, &[]));
+    let out = success(lab_check(dir, &[]));
     assert!(dir.join("first.called").exists());
     assert!(!dir.join("second.called").exists());
     assert!(dir.join("judge.called").exists());
@@ -1218,7 +1258,7 @@ fn deep_mode_checks_clean_results_and_never_publishes_a_partial_pass() {
         if let Some(model) = failed {
             fs::write(dir.join(format!("{model}.fail")), "").unwrap();
         }
-        let out = check(dir, &[]);
+        let out = lab_check(dir, &[]);
         if failed.is_none() {
             assert_eq!(success(out)["summary"], "judge private summary");
             assert_eq!(fs::read_to_string(dir.join("evidence")).unwrap(), "[]");
@@ -1268,7 +1308,7 @@ fn standard_mode_runs_judge_only_when_primary_is_clean() {
         json!({"summary": "found one", "verdict": "comment", "findings": [claim]}).to_string(),
     )
     .unwrap();
-    let out = success(check(dir, &[]));
+    let out = success(lab_check(dir, &[]));
     assert!(dir.join("first.called").exists());
     assert!(!dir.join("judge.called").exists());
     assert_eq!(out["summary"], "found one");
@@ -1324,12 +1364,12 @@ fn verified_mode_supports_separate_judge_model_and_effort() {
     )
     .unwrap();
 
-    let plan = success(check(dir, &["--explain"]))["plan"].clone();
+    let plan = success(lab_check(dir, &["--explain"]))["plan"].clone();
     assert_eq!(plan["judge"], "sol-verifier");
     assert_eq!(plan["judge_effort"], "high");
     assert_eq!(plan["stage_timeouts_secs"], json!([900, 300]));
 
-    let out = success(check(dir, &[]));
+    let out = success(lab_check(dir, &[]));
     assert_eq!(
         fs::read_to_string(dir.join("verifier")).unwrap().trim(),
         "sol-verifier"

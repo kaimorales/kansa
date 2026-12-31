@@ -75,7 +75,7 @@ class ExportTests(unittest.TestCase):
                 decision.write_bytes(subprocess.check_output([
                     BINARY, "--config", config, "check", "--base", "greptile-base", "--mode", mode,
                     "--repo", context["repo"], "--pr-context", metadata, "--json",
-                ], cwd=repo, env=env))
+                ], cwd=repo, env=dict(env, KANSA_LAB_MODES="1")))
                 out = root / (mode + ".json")
                 result = run(mode, out)
                 self.assertEqual(result.returncode, 0, result.stderr)

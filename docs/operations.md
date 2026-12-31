@@ -12,9 +12,18 @@ Run `kansa init --repo owner/project --backend codex` and open the config it wri
 | macOS | `~/Library/Application Support/kansa/config.toml` |
 | Windows | `%APPDATA%\kansa\config.toml` |
 
-The `codex` preset runs `gpt-6.2-astra` at high effort in `standard` mode. If Astra finds nothing, Kansa asks `gpt-6.2-sol` to check the change at high effort. The `claude` preset uses your Claude Code default, while `agy` includes an example model.
+The `codex` preset runs `gpt-6.2-astra` at high effort. If Astra finds nothing, Kansa asks `gpt-6.2-sol` to check the change at high effort. The `claude` preset uses your Claude Code default, while `agy` includes an example model.
 
 Run `kansa doctor` before polling, then preview a trusted PR with `review --dry-run`. A version check can succeed even when your account lacks access to the configured model.
+
+## Where review data goes
+
+Kansa runs on your machine. It has no hosted Kansa service between you and GitHub or your model provider.
+
+- `kansa check --explain` inspects the local change without invoking a reviewer.
+- `kansa check` runs the configured reviewer without publishing to GitHub. A cloud reviewer can send source code, prompts and relevant feedback to its provider. For a local-only review, use a local checkout and configure every reviewer and tool to work offline.
+- `kansa review --dry-run` reads the PR from GitHub and runs the reviewer. It skips posting.
+- When publishing, Kansa uses your active GitHub CLI account. The PR's readers can see the posted findings, suggested edits, model name and reviewed commit. The footer identifies Kansa as the automation.
 
 ## Commands
 
@@ -22,7 +31,7 @@ Run `kansa doctor` before polling, then preview a trusted PR with `review --dry-
 | --- | --- |
 | `kansa demo [--json]` | Inspect an offline example and its filtering decisions |
 | `kansa init` | Generate a commented configuration and print its location |
-| `kansa doctor` | Check configured tools, owner settings, GitHub login and posting mode |
+| `kansa doctor` | Check tools, owner settings, GitHub login and delivery settings |
 | `kansa context FILE…` | Inspect history and reference matches from the repo root |
 | `kansa check --base REF` | Review committed local changes without publishing |
 | `kansa review owner/repo#42 --dry-run` | Preview an open GitHub PR |
@@ -54,9 +63,9 @@ For schema-driven tools, include `source_line` and `suggestion`. Use JSON null f
 
 ## Model timeouts
 
-Kansa allows five minutes per reviewer call by default. A call gets 15 minutes when Kansa requests `xhigh` effort, including when adaptive effort raises it for a large diff. In Deep mode, both the first review and verification get 15 minutes each. A call that finishes early returns immediately.
+Kansa allows five minutes per reviewer call by default. A call gets 15 minutes when Kansa requests `xhigh` effort, including when adaptive effort raises it for a large diff. A call that finishes early returns immediately.
 
-For a slower model, set `timeout_secs = 900` under `[reviewer]` and restart `kansa watch`. An explicit value applies to all reviewer calls, even in Deep mode. Remove that line to restore automatic limits. Optional escalation has its own `[escalation]` timeout, which defaults to 360 seconds.
+For a slower model, set `timeout_secs = 900` under `[reviewer]` and restart `kansa watch`. An explicit value applies to all reviewer calls. Remove that line to restore automatic limits. Optional escalation has its own `[escalation]` timeout, which defaults to 360 seconds.
 
 If the command times out or exceeds the output limit, Kansa stops the private process group on Unix or the immediate CLI on Windows. Use a supervisor for detached services and Windows descendants.
 
@@ -249,34 +258,26 @@ Leave `second_model` unset, keep adaptive investigations and specialists off and
 
 Each reviewer call logs its stage and elapsed milliseconds to stderr. The `parsed` field records whether the backend returned a valid response. Source checks and delivery still follow. These timings exclude checkout and indexing. Set `RUST_LOG=kansa=warn` to hide progress logs.
 
-Choose `--mode standard` (alias `fast`), `--mode verified`, or `--mode deep` on `check`, `review`, `once`, or `watch`. A flag overrides `[reviewer].mode` for this invocation. It never edits your TOML. When you select a mode, the completed decision from `check --json` records it in `mode`. With no mode set, the field is absent and existing review routing is unchanged.
+Kansa runs **Standard** by default. It reviews the change once at the configured effort. If the primary returns no findings and you set `judge_model`, a second reviewer checks the change independently. Each call gets its own timeout. If a required call fails, Kansa stops before publishing. Standard uses a minimum confidence of 0.75 unless you override it.
+
+You can remove the old `mode` field and CLI flag. Older presets now select Standard. Kansa warns when upgrading a preset that previously ran verification on every review. Check your confidence threshold and effort when upgrading.
 
 ```sh
-kansa check --base main --mode deep --explain --json
-kansa review owner/project#42 --mode verified --dry-run
+kansa check --base main --explain --json
+kansa review owner/project#42 --dry-run
 ```
 
-The first command previews the evidence and model along with the maximum call count. Look at `plan.stage_timeouts_secs` to see how long each stage may run. With no override, Deep shows `[900, 900]`. Verified shows `[300, 300]` when both calls use high effort. These limits exclude local work such as fetching the repository.
-
-The second command previews a PR without posting. Automatic polls still apply the usual eligibility and delivery rules, including repeat suppression. Changing the mode alone won't trigger a new review of the same commit.
+The first command previews the evidence and maximum call count. Look at `plan.stage_timeouts_secs` for each call's time limit. The second command reviews a PR without posting.
 
 The preview names the CLI in `plan.backend`. For Codex and Antigravity, `plan.effort` shows the requested effort. A null value leaves the choice to the backend, as it does for Claude and custom commands. Kansa can't read the CLI's own defaults.
 
 Verification inherits the primary model and effort unless you set `judge_model` or `judge_effort` on the same CLI. With `adaptive_effort = true`, a review configured for `"high"` steps up to `"xhigh"` when the diff touches at least 10 files or exceeds 30 KB. For escalation, see `plan.escalation_backend` and, when forwarded, `plan.escalation_effort`.
 
-- **Standard** *(alias `fast`)* runs the primary once at the configured effort. If `judge_model` is configured and the primary pass returns zero findings, Kansa runs one independent verification pass as an empty-review safety net.
-- **Verified** runs the primary and then checks every proposal against source. The verifier also checks for missed behavior when the proposal list is empty.
-- **Deep** steps the primary reviewer to `xhigh` effort (on Codex/Antigravity) and then runs the Stage-2 verifier against source (2 calls max). Use a named CLI backend; Codex and Claude also accept `default`.
-
-Kansa asks the verifier to report each defect once and keep independent failures separate. If you omit `min_confidence`, Kansa uses `0.75` for single-pass and standard reviews. Verified and Deep use `0.50` after the second pass.
-
-Only the final response enters the normal finding filters. Required calls must succeed, so a verifier failure cannot publish an unverified draft. Each call gets its own `timeout_secs`. Allow up to two model timeouts plus checkout and indexing time for Verified and Deep (and Standard when the empty-review safety net fires).
-
-Fixed modes use a predictable call budget per reviewed PR. Leave `adaptive` off, `specialists` at zero, `trace_mode` off, `second_model` unset, and escalation disabled. Kansa rejects combinations that would conflict with a fixed budget; `judge_model`, `judge_effort`, and `adaptive_effort` work in fixed modes. To run two parallel models or specialized checks, leave `mode` unset and use the individual options below. The usual history, indexing, base comparison, and targeted check settings remain available.
+Existing advanced configurations with adaptive investigations, specialists, traces, paired models or escalation retain their own call budgets. Use `--explain` before running these configurations.
 
 ## Two independent reviews
 
-Use this optional mode to inspect the change twice before verification. Both reviews use the same named CLI. Set these fields in the existing `[reviewer]` section. Replace any conflicting `bin` override when switching backends.
+Use this option to inspect the change twice before verification. Both reviews use the same named CLI. Set these fields in the existing `[reviewer]` section. Replace any conflicting `bin` override when switching backends.
 
 ```toml
 [reviewer]
@@ -304,7 +305,7 @@ Specialists add parallel calls. Trace verification and specialists share this ve
 
 ## Polling safely
 
-Run `kansa watch` to keep checking your repositories until you stop the process. It posts non-blocking reviews under your active GitHub CLI account by default. Existing scripts can still use `kansa daemon` as an alias.
+Run `kansa watch` to keep checking your repositories until you stop the process. It posts non-blocking reviews under your active GitHub CLI account. Existing scripts can still use `kansa daemon` as an alias.
 
 - To follow an owner, initialize with `kansa init --owner your-org --backend claude`. Limit automatic reviews with `github.only_repos` and `github.exclude_repos`. Manual `review` accepts explicit targets outside that scope.
 - Use one data directory per GitHub account. `kansa status` shows its location. Run one poller per directory. A lock prevents overlapping reviews sharing this store. Different machines do not share the lock.
@@ -348,7 +349,7 @@ Low confidence, duplicates, missing source, unmatched quotes and the comment lim
 
 Kansa remembers a fingerprint of the previous review's eligible findings. Matching uses the file, source line, nearby context, title and severity. A uniquely identified repeated line can move. An intervening clean review clears the fingerprints. Ambiguous or short lines are intentionally excluded from this suppression, and reworded findings can still repeat. Set `suppress_repeats = false` to disable it.
 
-GitHub receives a `COMMENT` review tied to a commit ID. A remote marker is recognized only under the active GitHub identity. A final state check reduces stale submissions but cannot prevent a push in the interval between the check and GitHub processing the request.
+GitHub receives a `COMMENT` review tied to a commit ID. Kansa checks the active GitHub CLI account when matching a review marker. A final state check reduces stale submissions but cannot prevent a push in the interval between the check and GitHub processing the request.
 
 ## Recover a pending review
 

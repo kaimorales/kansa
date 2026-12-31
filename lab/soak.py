@@ -449,6 +449,7 @@ def bad_model(f):
 
 
 def verifier_timeout(f):
+    f.env["KANSA_LAB_MODES"] = "1"
     config = f.path / "config.toml"
     config.write_text(config.read_text().replace("timeout_secs=10", "timeout_secs=1")
                       + 'mode="verified"\npost_when_clean=true\n')
@@ -478,6 +479,7 @@ def verifier_timeout(f):
 
 
 def empty_decisions(f):
+    f.env["KANSA_LAB_MODES"] = "1"
     with (f.path / "config.toml").open("a") as settings:
         settings.write('post_when_clean=true\nmode="verified"\n')
     for n, verdict in enumerate(("comment", "request_changes", "approve"), 1):

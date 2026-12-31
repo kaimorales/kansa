@@ -23,13 +23,7 @@ session="$(mktemp -d)"
 python3 /path/to/kansa-review/scripts/review.py --session "$session" --base main --worktree
 ```
 
-Leave the mode unset to keep the user's configuration. If the user picks a fixed budget, use the same flag on every pass.
-
-| Flag | Calls per pass |
-| --- | --- |
-| `--mode standard` | One review, with an optional second check if the first returns no findings. |
-| `--mode verified` | One review followed by verification. |
-| `--mode deep` | One review at xhigh effort followed by verification. |
+Run the default review. A configured second reviewer checks for missed bugs when the first returns no findings.
 
 The helper allows three passes per session. A pass can involve multiple model calls.
 
@@ -40,6 +34,6 @@ Use `--kansa /absolute/path/to/kansa` or `--config /absolute/path/to/config.toml
 1. Check each item whose `withheld` is null against the diff, surrounding callers and prior behavior. Establish a reachable trigger, incorrect outcome and the change that introduced it. Inspect the actual source for line placement. Keep uncertain or withheld suggestions separate. Do not manufacture work to fill a quota.
 2. In review-only mode, report confirmed findings in priority order with file, line, impact and a minimal correction. Never edit without authorization.
 3. When authorized to fix, first reproduce the regression with a focused check where feasible. Make the smallest correction and run the same check again. Preserve unrelated edits. Skip speculative rewrites. If a fix requires a product decision, report it.
-4. After a verified change, rerun the same command in the same session. Keep the base and mode fixed and include any new test files. Stop when no confirmed finding needs a fix, the same problem recurs, progress stalls, the snapshot goes stale, a command fails or you reach three attempts. Never reset the counter to obtain a clean result. Say if the last fix lacks a fresh pass.
+4. After a verified change, rerun the same command in the same session. Keep the base and file selection fixed and include any new test files. Stop when no confirmed finding needs a fix, the same problem recurs, progress stalls, the snapshot goes stale, a command fails or you reach three attempts. Never reset the counter to obtain a clean result. Say if the last fix lacks a fresh pass.
 
 Report the base and scope, how many passes completed, which tests ran and which issues remain confirmed or unresolved. Distinguish an empty review from a failed or partial one. Never infer approval from silence.

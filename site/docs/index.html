@@ -96,7 +96,7 @@
 kansa doctor</code></pre>
       <p>Choose a trusted open pull request. Replace <code>owner/project#42</code> with its repository and number. This runs a real review and shows what Kansa would post on GitHub.</p>
       <pre><code>kansa review owner/project#42 <span>--dry-run</span></code></pre>
-      <p>By default, <code>watch</code> posts reviews automatically under your GitHub account. Check the <a href="#permissions">repository scope and permissions</a> before you start it.</p>
+      <p><code>watch</code> posts reviews automatically under your GitHub account. Check the <a href="#permissions">repository scope and permissions</a> before you start it.</p>
       <pre><code>kansa watch</code></pre>
       <p>The first complete scan records the current commits of eligible open PRs. After that, Kansa reviews new PRs and follow-up pushes. It checks once a minute by default. A clean review usually leaves no comment.</p>
       <p>Leave the command running. To check recent decisions, run <code>kansa status</code> in another terminal. Press <kbd>Ctrl</kbd> + <kbd>C</kbd> in the original terminal to stop watching.</p>
@@ -122,7 +122,7 @@ kansa doctor</code></pre>
 min_confidence = 0.85
 max_comments = 5</code></pre>
       <p>This example keeps findings at 85% confidence or higher and shows up to five per review. The Codex preset normally uses 75% and a limit of ten. Kansa ranks findings by severity and uses confidence to break ties.</p>
-      <p>Starting in v1.0.1, Kansa allows five minutes per model call and 15 minutes for <code>xhigh</code> effort or Deep mode. For a slower model, set <code>timeout_secs = 900</code> under <code>[reviewer]</code> and restart <code>kansa watch</code>. An explicit timeout overrides both defaults.</p>
+      <p>Starting in v1.0.1, Kansa allows five minutes per model call and 15 minutes for <code>xhigh</code> effort. For a slower model, set <code>timeout_secs = 900</code> under <code>[reviewer]</code> and restart <code>kansa watch</code>. An explicit timeout overrides both defaults.</p>
       <p>With <code>dry_run = true</code>, the same PR can trigger another model call on the next poll. For a single preview, use <code>review --dry-run</code>. To resume posting, set <code>dry_run = false</code> and restart <code>watch</code>.</p>
 
       <h3 id="permissions">GitHub permissions</h3>

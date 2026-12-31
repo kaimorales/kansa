@@ -36,6 +36,7 @@ fn generates_automatic_config_and_refuses_overwrites() {
         assert!(!cmd.output().unwrap().status.success());
         let cfg: toml::Value = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(cfg["github"]["owners"][0].as_str(), Some("example"));
+        assert!(cfg["reviewer"].get("mode").is_none());
         assert_eq!(cfg["reviewer"]["backend"].as_str(), Some(bin));
         assert_eq!(cfg["reviewer"]["bin"].as_str(), Some(bin));
         assert_eq!(cfg["reviewer"]["suppress_repeats"].as_bool(), Some(true));
@@ -441,4 +442,14 @@ fn upgraded_store_keeps_legacy_database_and_refuses_ambiguous_state() {
     let error = status();
     assert!(!error.status.success());
     assert!(String::from_utf8_lossy(&error.stderr).contains("Both kansa.db and verdict.db"));
+}
+
+#[test]
+fn review_help_has_no_presets() {
+    for command in ["check", "once", "watch", "review"] {
+        let out = cli().args([command, "--help"]).output().unwrap();
+        assert!(out.status.success());
+        let help = String::from_utf8(out.stdout).unwrap();
+        assert!(!help.contains("--mode") && !help.contains("verified") && !help.contains("deep"));
+    }
 }

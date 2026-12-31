@@ -126,17 +126,17 @@ print(json.dumps(dict(summary="Checked",verdict="approve",findings=[])))
         self.review("--worktree", error="mode or base changed")
         self.review(base="HEAD", error="mode or base changed")
 
-    def test_review_budget_is_applied_and_pinned(self):
+    def test_legacy_review_flag_uses_standard(self):
         report = self.review("--worktree", "--mode", "verified")
-        self.assertEqual(report["mode"], "verified")
+        self.assertEqual(report["mode"], "standard")
         calls = self.root / "calls"
-        self.assertEqual(len(calls.read_text().splitlines()), 2)
+        self.assertEqual(len(calls.read_text().splitlines()), 1)
         self.file.write_text("another edit")
         self.review("--worktree", "--mode", "fast", error="mode or base changed")
         self.review("--worktree", error="mode or base changed")
-        self.assertEqual(len(calls.read_text().splitlines()), 2)
+        self.assertEqual(len(calls.read_text().splitlines()), 1)
         self.review("--worktree", "--mode", "verified")
-        self.assertEqual(len(calls.read_text().splitlines()), 4)
+        self.assertEqual(len(calls.read_text().splitlines()), 2)
 
     def test_oscillation_and_budget(self):
         for i, name in enumerate(("one", "two", "three"), start=1):

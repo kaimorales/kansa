@@ -304,7 +304,28 @@ impl Config {
             !cfg.reviewer.adaptive || cfg.reviewer.history_context,
             "adaptive investigations require history_context"
         );
-        cfg.reviewer.mode = mode.or(cfg.reviewer.mode);
+        let requested = mode.or(cfg.reviewer.mode);
+        let r = &cfg.reviewer;
+        let custom = r.adaptive
+            || r.specialists > 0
+            || r.trace_mode != crate::trace::Mode::Off
+            || r.second_model.is_some()
+            || cfg.escalation.enabled;
+        // Preserve explicitly configured routing. Historical presets remain reproducible in the lab.
+        cfg.reviewer.mode = if std::env::var("KANSA_LAB_MODES").as_deref() == Ok("1") {
+            requested.or_else(|| (!custom).then_some(ReviewMode::Standard))
+        } else {
+            if matches!(requested, Some(ReviewMode::Verified | ReviewMode::Deep)) {
+                eprintln!("Kansa now uses Standard. Remove the legacy mode setting or --mode flag. A second pass only runs on empty reviews with judge_model configured.");
+            }
+            if matches!(requested, Some(ReviewMode::Verified | ReviewMode::Deep))
+                && cfg.reviewer.judge_model.is_none()
+            {
+                // The old presets allowed a verifier effort without a separate model.
+                cfg.reviewer.judge_effort = None;
+            }
+            (!custom || requested.is_some()).then_some(ReviewMode::Standard)
+        };
         if cfg.reviewer.verify_all()
             && parsed
                 .get("reviewer")
@@ -322,7 +343,7 @@ impl Config {
                     && r.trace_mode == crate::trace::Mode::Off
                     && r.second_model.is_none()
                     && !cfg.escalation.enabled,
-                "Fixed review modes require adaptive, specialists, trace_mode and escalation off. Remove second_model, or omit mode to keep custom routing."
+                "Remove the legacy mode setting or --mode flag to keep custom routing."
             );
         }
         if cfg.reviewer.mode == Some(ReviewMode::Deep) {
@@ -354,7 +375,7 @@ impl Config {
                     && !model.trim().is_empty()
                     && model.trim() == model.as_str()
                     && cfg.reviewer.backend != BackendKind::Custom,
-                "judge_model needs standard/verified/deep mode, adaptive, second_model, specialists or trace verification on a named CLI backend"
+                "judge_model needs a named CLI backend and a review plan that supports verification"
             );
         }
         if let Some(effort) = &cfg.reviewer.judge_effort {
@@ -427,17 +448,12 @@ impl Config {
         );
         let backend = backend.unwrap_or("agy");
         let model = match backend {
-            "codex" => "model = \"gpt-6.2-astra\"\neffort = \"high\"\nmode = \"standard\"\njudge_model = \"gpt-6.2-sol\"\njudge_effort = \"high\"",
+            "codex" => "model = \"gpt-6.2-astra\"\neffort = \"high\"\njudge_model = \"gpt-6.2-sol\"\njudge_effort = \"high\"",
             "claude" => r#"model = "default""#,
             "agy" => "model = \"gemini-helium\"\neffort = \"xhigh\"",
             _ => anyhow::bail!("Unknown backend"),
         };
         let repos = toml::Value::try_from(repo.into_iter().collect::<Vec<_>>())?;
-        let mode_comment = if backend == "codex" {
-            "# Switch mode to \"verified\" (always verify) or \"deep\" (xhigh + verify) when needed."
-        } else {
-            "# One call by default. Uncomment for \"standard\", \"verified\", or \"deep\" (xhigh + verify).\n# mode = \"verified\""
-        };
         let example = format!(
             r#"[github]
 owners = ["{owner}"]
@@ -449,8 +465,7 @@ backend = "{backend}"
 bin = "{backend}"
 {model}
 
-{mode_comment}
-# Per call: 300 seconds by default, 900 for xhigh or Deep. Uncomment to override.
+# Per call: 300 seconds by default, 900 for xhigh. Uncomment to override.
 # timeout_secs = 900
 # Set true to preview automatic reviews without posting to GitHub.
 dry_run = false
@@ -532,18 +547,18 @@ mod tests {
     }
 
     #[test]
-    fn starter_configs_accept_each_budget_without_edits() {
+    fn starter_configs_and_legacy_flags_use_standard() {
         let tmp = tempfile::tempdir().unwrap();
         for backend in ["codex", "claude", "agy"] {
             let path = tmp.path().join(backend);
             Config::write_example(Some(&path), false, None, None, Some(backend)).unwrap();
             for mode in [ReviewMode::Standard, ReviewMode::Verified, ReviewMode::Deep] {
                 let (cfg, _) = Config::load_with_mode(Some(&path), Some(mode)).unwrap();
-                assert_eq!(cfg.reviewer.mode, Some(mode));
-                assert_eq!(cfg.reviewer.verify_all(), mode != ReviewMode::Standard);
+                assert_eq!(cfg.reviewer.mode, Some(ReviewMode::Standard));
+                assert!(!cfg.reviewer.verify_all());
                 assert!(cfg.reviewer.peer().is_none());
             }
-            let expected_default = (backend == "codex").then_some(ReviewMode::Standard);
+            let expected_default = Some(ReviewMode::Standard);
             assert_eq!(
                 Config::load(Some(&path)).unwrap().0.reviewer.mode,
                 expected_default
@@ -565,18 +580,15 @@ mod tests {
             fs::write(&path, format!("[github]\nowners=['test']\n[reviewer]\nbackend='codex'\nmodel='one'\n{setting}")).unwrap();
             for mode in [ReviewMode::Standard, ReviewMode::Verified, ReviewMode::Deep] {
                 let err = Config::load_with_mode(Some(&path), Some(mode)).unwrap_err();
-                assert!(
-                    err.to_string().contains("Fixed review modes"),
-                    "{setting}: {err}"
-                );
+                assert!(err.to_string().contains("legacy mode"), "{setting}: {err}");
             }
         }
-        // judge_model is accepted across standard (empty-review fallback), verified, and deep.
+        // An explicit judge still checks empty reviews after migration.
         fs::write(&path, "[github]\nowners=['test']\n[reviewer]\nbackend='codex'\nmodel='one'\njudge_model='sol'\njudge_effort='high'\n").unwrap();
         for mode in [ReviewMode::Standard, ReviewMode::Verified, ReviewMode::Deep] {
             let (cfg, _) = Config::load_with_mode(Some(&path), Some(mode)).unwrap();
-            assert_eq!(cfg.reviewer.mode, Some(mode));
-            assert_eq!(cfg.reviewer.verify_on_empty(), mode == ReviewMode::Standard);
+            assert_eq!(cfg.reviewer.mode, Some(ReviewMode::Standard));
+            assert!(cfg.reviewer.verify_on_empty());
         }
         // Legacy "fast" alias still deserializes cleanly to Standard.
         fs::write(
@@ -592,8 +604,7 @@ mod tests {
 
     #[test]
     fn parses_example_config() {
-        let cfg: Config = toml::from_str(include_str!("../config.example.toml"))
-            .expect("example config should parse");
+        let (cfg, _) = Config::load(Some(Path::new("config.example.toml"))).unwrap();
         assert_eq!(cfg.github.owners, vec!["your-username"]);
         assert_eq!(cfg.reviewer.backend, BackendKind::Agy);
         assert_eq!(cfg.reviewer.model, "gemini-helium");

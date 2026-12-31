@@ -62,27 +62,21 @@ bin = "agy"
 # Model to use for the first review.
 model = "gemini-helium"
 
-# Optional fixed per-PR budget:
-# - "standard" (alias "fast"): 1 call; if judge_model is set, runs it only when the first pass returns 0 findings.
-# - "verified": 2 calls; runs Stage-2 verification on every PR.
-# - "deep": 2 calls; runs primary at xhigh effort, then verifies with judge_model.
-# Leave unset for custom routing, specialists, trace mode, adaptive or escalation.
-# Preview with kansa check --mode verified --explain
-# mode = "standard"
+# Set judge_model to check for missed bugs when the primary finds nothing.
+# Preview the call budget with kansa check --explain.
 
 # Optional effort for agy and codex ("low", "medium", "high", "xhigh").
-# Deep mode automatically steps primary effort to xhigh.
 effort = "xhigh"
 
 # Automatically step primary effort from high to xhigh on large diffs (>=10 files or >30 KB).
 adaptive_effort = false
 
-# Each call gets 300 seconds, or 900 at xhigh effort or in Deep mode.
+# Each call gets 300 seconds, or 900 at xhigh effort.
 # Uncomment to set a fixed limit for all reviewer calls, including verification.
 # timeout_secs = 900
 
 # Drop findings below this confidence score (0.0 - 1.0).
-# Unset defaults to 0.75 in single-pass reviews and 0.50 in verified/deep modes.
+# Unset defaults to 0.75 for Standard and 0.50 for paired reviews.
 min_confidence = 0.75
 
 # Limit the number of comments per review.

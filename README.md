@@ -57,7 +57,9 @@ kansa doctor
 kansa review owner/project#42 --dry-run
 ```
 
-The preview runs the model without posting. When you're ready for Kansa to **post reviews under your GitHub account**, start the watcher.
+The preview runs the model without posting. Kansa reads and publishes reviews through your active GitHub CLI account. No Kansa server handles your credentials, code or reviews. Your AI CLI may send code to its provider.
+
+When you're ready to post reviews, start the watcher.
 
 ```sh
 kansa watch
