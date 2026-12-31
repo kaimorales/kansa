@@ -927,6 +927,12 @@ fn legacy_settings_migrate_without_losing_the_configured_primary_effort() {
         assert_eq!(plan["mode"], "standard");
         assert_eq!(plan["effort"], "high");
         assert_eq!(plan["max_calls"], 1);
+        // Follow the warning and remove only the preset, leaving judge_effort in place.
+        let saved = fs::read_to_string(&path).unwrap();
+        let migrated = saved.replace(&format!("mode='{preset}'\n"), "");
+        assert_ne!(saved, migrated);
+        fs::write(&path, migrated).unwrap();
+        let reloaded = success(check(dir, &["--explain"]));
         let overridden = success(check(dir, &["--mode", preset, "--explain"]));
         for field in [
             "mode",
@@ -936,6 +942,7 @@ fn legacy_settings_migrate_without_losing_the_configured_primary_effort() {
             "max_calls",
             "stage_timeouts_secs",
         ] {
+            assert_eq!(reloaded["plan"][field], plan[field]);
             assert_eq!(overridden["plan"][field], plan[field]);
         }
     }

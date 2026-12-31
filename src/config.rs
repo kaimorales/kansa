@@ -318,12 +318,6 @@ impl Config {
             if matches!(requested, Some(ReviewMode::Verified | ReviewMode::Deep)) {
                 eprintln!("Kansa now uses Standard. Remove the legacy mode setting or --mode flag. A second pass only runs on empty reviews with judge_model configured.");
             }
-            if matches!(requested, Some(ReviewMode::Verified | ReviewMode::Deep))
-                && cfg.reviewer.judge_model.is_none()
-            {
-                // The old presets allowed a verifier effort without a separate model.
-                cfg.reviewer.judge_effort = None;
-            }
             (!custom || requested.is_some()).then_some(ReviewMode::Standard)
         };
         if cfg.reviewer.verify_all()
@@ -380,11 +374,16 @@ impl Config {
         }
         if let Some(effort) = &cfg.reviewer.judge_effort {
             anyhow::ensure!(
-                has_judge
+                (has_judge || cfg.reviewer.mode == Some(ReviewMode::Standard))
                     && !effort.trim().is_empty()
                     && matches!(cfg.reviewer.backend, BackendKind::Agy | BackendKind::Codex),
-                "judge_effort needs verification enabled on an agy or codex backend"
+                "judge_effort requires a nonempty effort on agy or codex with Standard or verification enabled"
             );
+            // Removing a legacy preset may leave an effort without a judge model.
+            // Keep the same single-call plan before and after that edit.
+            if !has_judge {
+                cfg.reviewer.judge_effort = None;
+            }
         }
         // A backend specified without a binary should use that backend's CLI.
         for (name, backend, bin) in [

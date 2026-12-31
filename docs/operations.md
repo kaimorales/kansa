@@ -260,7 +260,7 @@ Each reviewer call logs its stage and elapsed milliseconds to stderr. The `parse
 
 Kansa runs **Standard** by default. It reviews the change once at the configured effort. If the primary returns no findings and you set `judge_model`, a second reviewer checks the change independently. Each call gets its own timeout. If a required call fails, Kansa stops before publishing. Standard uses a minimum confidence of 0.75 unless you override it.
 
-You can remove the old `mode` field and CLI flag. Older presets now select Standard. Kansa warns when upgrading a preset that previously ran verification on every review. Check your confidence threshold and effort when upgrading.
+You can remove the old `mode` field and CLI flag. Older presets now select Standard. Kansa warns when upgrading a preset that previously ran verification on every review. Standard ignores `judge_effort` when no `judge_model` is configured. Check your confidence threshold and effort when upgrading.
 
 ```sh
 kansa check --base main --explain --json
