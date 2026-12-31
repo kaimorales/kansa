@@ -272,8 +272,12 @@ fn validate(out: &ReviewOutput, names: &[&str], cited: impl Fn(&str) -> bool) ->
         );
         if t.outcome == Outcome::Fails {
             ensure!(
-                (1..=out.findings.len()).contains(&t.finding) && t.observed != t.expected,
+                (1..=out.findings.len()).contains(&t.finding),
                 "traces[{i}].finding: Missing or inconsistent finding for {name}"
+            );
+            ensure!(
+                t.observed != t.expected,
+                "traces[{i}].observed: must differ from expected for a failing example"
             );
         } else {
             ensure!(

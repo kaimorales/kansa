@@ -522,6 +522,11 @@ fn significant_newlines_are_part_of_the_result() {
     let output = success(check(store, &[]));
     assert_eq!(output["traces"][0]["expected"], "row\n");
     assert_eq!(output["traces"][0]["outcome"], "fails");
+    reply["traces"][0]["observed"] = json!("row\n");
+    fs::write(store.join("prompt.md.json"), reply.to_string()).unwrap();
+    let out = check(store, &[]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("traces[0].observed"));
 }
 
 // Run a mock named CLI through the same stdin and schema path as real Codex.
