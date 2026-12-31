@@ -74,6 +74,11 @@ pub fn reconcile(previous: &ReviewOutput, out: &mut ReviewOutput, stage: &str) -
                 "dispositions[{i}].finding: invalid index"
             );
             if row.finding == 0 {
+                let rejected = &previous.findings[row.candidate - 1];
+                ensure!(
+                    !out.findings.iter().any(|f| same_claim(rejected, f)),
+                    "dispositions[{i}].finding: rejected candidate also present in final findings"
+                );
                 ensure!(
                     !row.reason.trim().is_empty()
                         && row.reason.chars().count() <= 600
@@ -84,6 +89,11 @@ pub fn reconcile(previous: &ReviewOutput, out: &mut ReviewOutput, stage: &str) -
                     "dispositions[{i}].reason: expected a short rejection reason"
                 );
                 prune(row.candidate, row.reason);
+            } else {
+                ensure!(
+                    row.reason.is_empty(),
+                    "dispositions[{i}].reason: expected an empty reason for a retained claim"
+                );
             }
         }
     } else {

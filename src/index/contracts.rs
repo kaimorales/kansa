@@ -118,7 +118,11 @@ impl Pairs {
                     .take_while(|&&(start, _)| start <= d.end)
                     .find_map(|&(start, end)| {
                         let i = lines.partition_point(|&n| n < start);
-                        lines.get(i).copied().filter(|&n| n <= end)
+                        lines[i..]
+                            .iter()
+                            .copied()
+                            .take_while(|&n| n <= end)
+                            .find(|&n| diff.code(source, n).is_some_and(|s| usable(&s)))
                     })
             })
             .flatten();
@@ -429,6 +433,11 @@ pub(super) fn whole(file: &File, text: &str, start: u32, end: u32) -> Option<Str
     Some(out)
 }
 
+fn usable(line: &str) -> bool {
+    let line = line.trim();
+    !line.is_empty() && !line.chars().any(|c| c.is_control() && c != '\t')
+}
+
 fn excerpt(file: &File, text: &str, start: u32, focus: u32, after: u32) -> Option<String> {
     let mut rows = Vec::new();
     for (i, raw) in text
@@ -444,7 +453,7 @@ fn excerpt(file: &File, text: &str, start: u32, focus: u32, after: u32) -> Optio
             continue;
         }
         let raw = raw.trim();
-        if raw.is_empty() || raw.chars().any(|c| c.is_control() && c != '\t') {
+        if !usable(raw) {
             if n == focus || n == start {
                 return None;
             }

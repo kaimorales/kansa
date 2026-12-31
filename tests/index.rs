@@ -1104,7 +1104,7 @@ fn unchanged_readers_of_a_changed_return_shape_survive_a_crowded_plan() {
         root.join("ledger.js"),
         initial
             .replace("+ 1", "+ 2")
-            .replace("fees: 2,", "fees: 2,\n    energy: 7,"),
+            .replace("fees: 2,", "fees: 2,\n\n    energy: 7,"),
     )
     .unwrap();
     git(root, &["commit", "-am", "Return energy"]);

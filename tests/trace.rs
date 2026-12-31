@@ -1185,12 +1185,16 @@ fn rejected_claims_stay_local_even_when_the_final_count_is_unchanged() {
         ("candidate", json!(2)),
         ("candidate", json!(0)),
         ("finding", json!(3)),
+        ("finding", json!(1)),
         ("reason", json!(" ")),
     ] {
         let mut invalid = verified.clone();
         invalid["dispositions"][1][field] = bad;
         assert!(!run(&invalid).status.success());
     }
+    let mut contradictory = verified.clone();
+    contradictory["findings"][0] = claim("A");
+    assert!(!run(&contradictory).status.success());
     fs::write(dir.join("judge.md.json"), verified.to_string()).unwrap();
     let text = Command::new(env!("CARGO_BIN_EXE_kansa"))
         .current_dir(dir.join("repo"))
