@@ -86,8 +86,8 @@ enum Commands {
         /// Restrict automatic polling to one owner/repository
         #[arg(long, conflicts_with = "owner")]
         repo: Option<String>,
-        /// Use your installed Codex or Claude CLI with its configured model
-        #[arg(long,value_parser=["codex","claude","agy"])]
+        /// Choose the installed reviewer CLI for the starter config
+        #[arg(long,value_parser=["codex","claude","agy","opencode"])]
         backend: Option<String>,
         #[arg(long)]
         force: bool,

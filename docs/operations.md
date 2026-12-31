@@ -52,18 +52,28 @@ The starter config controls which repositories Kansa watches, which backend revi
 backend = "custom"
 model = "my-reviewer"
 custom_command = ["/opt/bin/review", "{prompt_file}", "{schema_file}", "{worktree}"]
-timeout_secs = 300
+timeout_secs = 900
 min_confidence = 0.8
 max_comments = 5
 ```
 
 Kansa runs the argument array directly in a temporary checkout. Use absolute paths for executables and scripts. Read the prompt and JSON schema from the supplied files, then write one [JSON response](../examples/review.json) to stdout. Send logs to stderr.
 
+For custom commands, a missing field such as `findings[2].severity` is reported by its zero-based path. Kansa keeps the review invalid so a missing verdict cannot turn into an approval. To inspect failed responses, set `KANSA_DEBUG_DIR` to an existing, private absolute directory outside the repository. On a structured review parse or validation error Kansa saves the custom command's raw UTF-8 stdout to a unique file and prints the path. Files may contain sensitive source code. Delete them after debugging and unset the variable. No files are saved by default.
+
 For schema-driven tools, include `source_line` and `suggestion`. Use JSON null for either value when unavailable. Kansa rejects malformed or ambiguous responses, more than 256 findings and stdout above 4 MiB.
+
+### OpenCode
+
+Run `kansa init --repo owner/project --backend opencode` to use OpenCode's default model. You can also set `model = "provider/model#variant"` under `[reviewer]`. Remove any previous backend's `bin` override or point it to your OpenCode executable.
+
+Kansa sends the prompt and the current stage's JSON schema on stdin to `opencode run --agent plan --format json --archived` in the review checkout. Use a version supporting these flags (such as 2.3.0). OpenCode may retain archived sessions. The plan agent does not replace a sandbox. Kansa combines text parts from the final completed message, ignores tool results and rejects errors or incomplete responses. If you previously used a wrapper, remove it and check any explicit `timeout_secs` override.
 
 ## Model timeouts
 
-Kansa allows five minutes per reviewer call by default. A call gets 15 minutes when Kansa requests `xhigh` effort, including when adaptive effort raises it for a large diff. A call that finishes early returns immediately.
+Kansa allows 15 minutes per call for custom commands, `xhigh` effort and large diffs. A large diff touches at least 10 files, exceeds 30,000 bytes or has at least 500 added and deleted lines combined. Other reviewer calls get five minutes. Kansa logs the stage, model, elapsed seconds and timeout to stderr every 30 seconds while waiting. This shows elapsed time, not model activity. Use `RUST_LOG=kansa=warn` to silence these logs.
+
+Check `kansa check --explain` for the planned limits. If your wrapper or provider CLI has its own deadline, make sure it allows at least as long as Kansa does. The shorter deadline takes effect first.
 
 For a slower model, set `timeout_secs = 900` under `[reviewer]` and restart `kansa watch`. An explicit value applies to all reviewer calls. Remove that line to restore automatic limits. Optional escalation has its own `[escalation]` timeout, which defaults to 360 seconds.
 
@@ -269,9 +279,17 @@ kansa review owner/project#42 --dry-run
 
 The first command previews the evidence and maximum call count. Look at `plan.stage_timeouts_secs` for each call's time limit. The second command reviews a PR without posting.
 
-The preview names the CLI in `plan.backend`. For Codex and Antigravity, `plan.effort` shows the requested effort. A null value leaves the choice to the backend, as it does for Claude and custom commands. Kansa can't read the CLI's own defaults.
+The preview names the CLI in `plan.backend`. For Codex and Antigravity, `plan.effort` shows the requested effort. A null value leaves the choice to the backend, as it does for Claude, OpenCode and custom commands. Kansa can't read the CLI's own defaults.
 
 Verification inherits the primary model and effort unless you set `judge_model` or `judge_effort` on the same CLI. With `adaptive_effort = true`, a review configured for `"high"` steps up to `"xhigh"` when the diff touches at least 10 files or exceeds 30 KB. For escalation, see `plan.escalation_backend` and, when forwarded, `plan.escalation_effort`.
+
+### Inspect withheld candidates
+
+When verification or escalation drops a candidate, `check` and `review --dry-run` show the proposed location, original severity, confidence, claim and rejection reason. In `check --json`, inspect `pruned` alongside `items`. Kansa changes an approval to `comment` if any candidates were withheld. Only final findings count toward `--fail-on` or GitHub comments. Automatic runs log counts, including high and critical claims, without logging the claim text. Use a local check to triage the result before relying on it.
+
+For a verifier with submitted findings, read the stage schema and return `dispositions` with one row per input candidate. Both indexes are one-based. For example, `{"candidate":2,"finding":0,"reason":"The caller checks the empty result before reading it."}` rejects the second candidate. Use the same positive output finding number for duplicate claims that were merged. Omit the field on primary calls and when there were no candidates. Incomplete or inconsistent mappings fail validation. For older adapters that omit the array entirely, Kansa marks unmatched claims as unexplained using exact path, line, title and body matches. A reworded finding can appear there too.
+
+Targeted checks now follow changed return fields through unchanged readers and stored versions. The syntax index prioritizes consumers of edited JavaScript and TypeScript object literals and Python dictionaries, including multiline returns. These are leads for inspection. An unchanged version number alone does not establish a bug.
 
 Existing advanced configurations with adaptive investigations, specialists, traces, paired models or escalation retain their own call budgets. Use `--explain` before running these configurations.
 

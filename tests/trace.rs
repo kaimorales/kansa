@@ -109,6 +109,116 @@ fn success(out: Output) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+#[test]
+fn custom_failure_capture_is_private_unique_and_opt_in() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = fixture(None);
+    let dir = temp.path();
+    let cfg = dir.join("config.toml");
+    let raw = r#"{"summary":"private-source","findings":[]}"#;
+    fs::write(dir.join("prompt.md.json"), raw).unwrap();
+    let debug = dir.join("debug");
+    fs::create_dir(&debug).unwrap();
+    for capture in [false, true, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kansa"));
+        cmd.current_dir(dir.join("repo"))
+            .env("FIX", dir)
+            .env_remove("KANSA_DEBUG_DIR");
+        if capture {
+            cmd.env("KANSA_DEBUG_DIR", &debug);
+        }
+        let out = cmd
+            .arg("--config")
+            .arg(&cfg)
+            .args(["check", "--json"])
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(error.contains("verdict: missing"), "{error}");
+        assert!(!error.contains("private-source"));
+        assert_eq!(error.contains("Raw backend output saved"), capture);
+        if !capture {
+            assert_eq!(fs::read_dir(&debug).unwrap().count(), 0);
+        }
+    }
+    let files = fs::read_dir(&debug).unwrap().collect::<Vec<_>>();
+    assert_eq!(files.len(), 2);
+    for file in files {
+        let file = file.unwrap();
+        assert_eq!(fs::read_to_string(file.path()).unwrap(), raw);
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o077, 0);
+    }
+}
+
+#[test]
+fn stage_validation_also_captures_the_custom_response() {
+    let temp = fixture(Some("verify"));
+    let dir = temp.path();
+    let mut review = clean();
+    review["traces"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("observed");
+    for field in ["traces[0].observed", "traces:"] {
+        let raw = review.to_string();
+        fs::write(dir.join("prompt.md.json"), &raw).unwrap();
+        let debug = tempfile::tempdir().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_kansa"))
+            .current_dir(dir.join("repo"))
+            .env("FIX", dir)
+            .env("KANSA_DEBUG_DIR", debug.path())
+            .arg("--config")
+            .arg(dir.join("config.toml"))
+            .args(["check", "--json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(field));
+        let saved = fs::read_dir(debug.path()).unwrap().next().unwrap().unwrap();
+        assert_eq!(fs::read_to_string(saved.path()).unwrap(), raw);
+        review.as_object_mut().unwrap().remove("traces");
+    }
+}
+
+#[test]
+fn specialist_capture_is_visible_when_primary_fails_first() {
+    let tmp = fixture(None);
+    let dir = tmp.path();
+    let cfg = dir.join("config.toml");
+    let settings = fs::read_to_string(&cfg).unwrap();
+    fs::write(&cfg, format!("{settings}\nspecialists=1\n")).unwrap();
+    fs::write(
+        dir.join("specialist-0.md.json"),
+        r#"{"summary":"private","findings":[]}"#,
+    )
+    .unwrap();
+    let debug = tempfile::tempdir().unwrap();
+    let run = |path: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_kansa"))
+            .current_dir(dir.join("repo"))
+            .env("FIX", dir)
+            .env("RUST_LOG", "off")
+            .env("KANSA_DEBUG_DIR", path)
+            .arg("--config")
+            .arg(&cfg)
+            .args(["check", "--json"])
+            .output()
+            .unwrap()
+    };
+    let out = run(debug.path());
+    assert!(!out.status.success());
+    let saved = fs::read_dir(debug.path()).unwrap().next().unwrap().unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains(&saved.path().display().to_string()),
+        "{error}"
+    );
+    assert!(!error.contains("summary"));
+    let failed = run(&debug.path().join("absent"));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("Cannot save raw backend output"));
+}
+
 fn schema(store: &Path, name: &str) -> Value {
     serde_json::from_slice(&fs::read(store.join(format!("{name}.schema"))).unwrap()).unwrap()
 }
@@ -417,6 +527,11 @@ fn significant_newlines_are_part_of_the_result() {
     let output = success(check(store, &[]));
     assert_eq!(output["traces"][0]["expected"], "row\n");
     assert_eq!(output["traces"][0]["outcome"], "fails");
+    reply["traces"][0]["observed"] = json!("row\n");
+    fs::write(store.join("prompt.md.json"), reply.to_string()).unwrap();
+    let out = check(store, &[]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("traces[0].observed"));
 }
 
 // Run a mock named CLI through the same stdin and schema path as real Codex.
@@ -621,7 +736,7 @@ fn paired_verification_blinds_and_deduplicates_evidence_without_losing_distinct_
     }
     let out = success(check(dir, &[]));
     assert_eq!(out["items"], json!([]));
-    assert_eq!(out["verdict"], "approve");
+    assert_eq!(out["verdict"], "comment");
     assert_eq!(
         fs::read_to_string(dir.join("verifier")).unwrap().trim(),
         "first"
@@ -1197,6 +1312,74 @@ fn verified_mode_rechecks_clean_reviews_once_and_fails_without_a_judge() {
 }
 
 #[test]
+fn rejected_claims_stay_local_even_when_the_final_count_is_unchanged() {
+    let tmp = fixture(None);
+    let dir = tmp.path();
+    let claim = |title: &str| json!({"path":"rates.py","line":2,"title":title,"body":"Check rates","confidence":0.98,"severity":"high","source_line":null,"suggestion":null});
+    fs::write(
+        dir.join("prompt.md.json"),
+        json!({"summary":"lead","verdict":"request_changes","findings":[claim("A"),claim("B")]})
+            .to_string(),
+    )
+    .unwrap();
+    let mut verified = json!({"summary":"checked","verdict":"comment","findings":[claim("renamed B"),claim("other")],
+        "dispositions":[{"candidate":2,"finding":1,"reason":""},{"candidate":1,"finding":0,"reason":"The caller rounds before conversion."}]});
+    let run = |v: &Value| {
+        fs::write(dir.join("judge.md.json"), v.to_string()).unwrap();
+        lab_check(dir, &["--mode", "verified"])
+    };
+    let result = success(run(&verified));
+    assert_eq!(result["items"].as_array().unwrap().len(), 2);
+    assert_eq!(result["pruned"].as_array().unwrap().len(), 1);
+    assert_eq!(result["pruned"][0]["finding"], claim("A"));
+    assert_eq!(
+        result["pruned"][0]["reason"],
+        verified["dispositions"][1]["reason"]
+    );
+    assert_eq!(
+        schema(dir, "judge.md")["properties"]["dispositions"]["minItems"],
+        2
+    );
+    assert!(schema(dir, "prompt.md")["properties"]
+        .get("dispositions")
+        .is_none());
+    for (field, bad) in [
+        ("candidate", json!(2)),
+        ("candidate", json!(0)),
+        ("finding", json!(3)),
+        ("finding", json!(1)),
+        ("reason", json!(" ")),
+    ] {
+        let mut invalid = verified.clone();
+        invalid["dispositions"][1][field] = bad;
+        assert!(!run(&invalid).status.success());
+    }
+    let mut contradictory = verified.clone();
+    contradictory["findings"][0] = claim("A");
+    for path in ["rates.py", "./rates.py", "b/rates.py"] {
+        contradictory["findings"][0]["path"] = json!(path);
+        assert!(!run(&contradictory).status.success(), "{path}");
+    }
+    fs::write(dir.join("judge.md.json"), verified.to_string()).unwrap();
+    let text = Command::new(env!("CARGO_BIN_EXE_kansa"))
+        .env("KANSA_LAB_MODES", "1")
+        .current_dir(dir.join("repo"))
+        .env("FIX", dir)
+        .arg("--config")
+        .arg(dir.join("config.toml"))
+        .args(["check", "--mode", "verified"])
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    let printed = String::from_utf8(text.stdout).unwrap();
+    assert!(printed.contains("Withheld by verification"));
+    assert!(printed.contains("The caller rounds before conversion."));
+    verified["dispositions"][1]["finding"] = json!(1);
+    verified["dispositions"][1]["reason"] = json!("");
+    assert!(success(run(&verified)).get("pruned").is_none());
+}
+
+#[test]
 fn verified_mode_sorts_deduplicates_and_blinds_proposals_for_the_judge() {
     let tmp = review_mode("verified");
     let dir = tmp.path();
@@ -1232,8 +1415,14 @@ fn verified_mode_sorts_deduplicates_and_blinds_proposals_for_the_judge() {
     assert!(!dir.join("second.called").exists());
     assert!(dir.join("judge.called").exists());
     assert_eq!(out["summary"], "judge private summary");
-    assert_eq!(out["verdict"], "approve");
+    assert_eq!(out["verdict"], "comment");
     assert_eq!(out["items"], json!([]));
+    assert_eq!(out["pruned"].as_array().unwrap().len(), 2);
+    assert_eq!(out["pruned"][1]["finding"]["severity"], "high");
+    assert!(out["pruned"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("No disposition"));
 
     let evidence_raw = fs::read_to_string(dir.join("evidence")).unwrap();
     let evidence: Value = serde_json::from_str(&evidence_raw).unwrap();
@@ -1395,4 +1584,29 @@ fn verified_mode_supports_separate_judge_model_and_effort() {
     // 0.60 confidence survives verified mode's 0.50 default threshold.
     assert_eq!(out["items"].as_array().unwrap().len(), 1);
     assert!(out["items"][0]["withheld"].is_null());
+}
+
+#[test]
+fn large_diffs_and_custom_commands_get_extended_deadlines_unless_overridden() {
+    let tmp = fixture(None);
+    let dir = tmp.path();
+    let cfg = dir.join("config.toml");
+    let custom = fs::read_to_string(&cfg).unwrap();
+    let named = custom.replace("backend='custom'", "backend='claude'");
+    let limits = || {
+        success(lab_check(dir, &["--mode", "verified", "--explain"]))["plan"]["stage_timeouts_secs"]
+            .clone()
+    };
+    assert_eq!(limits(), json!([900, 900]));
+    fs::write(&cfg, &named).unwrap();
+    assert_eq!(limits(), json!([300, 300]));
+    let repo = dir.join("repo");
+    fs::write(repo.join("lines.txt"), "x\n".repeat(700)).unwrap();
+    git(&repo, &["add", "lines.txt"]);
+    git(&repo, &["commit", "-m", "Large but compact patch"]);
+    assert_eq!(limits(), json!([900, 900]));
+    for settings in [named, custom] {
+        fs::write(&cfg, format!("{settings}\ntimeout_secs=87\n")).unwrap();
+        assert_eq!(limits(), json!([87, 87]));
+    }
 }

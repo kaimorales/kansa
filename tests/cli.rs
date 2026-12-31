@@ -26,7 +26,7 @@ fn demo_classifies_findings_without_credentials() {
 #[test]
 fn generates_automatic_config_and_refuses_overwrites() {
     let tmp = tempfile::tempdir().unwrap();
-    for bin in ["codex", "claude", "agy"] {
+    for bin in ["codex", "claude", "agy", "opencode"] {
         let path = tmp.path().join(bin);
         let mut cmd = cli();
         cmd.arg("--config")

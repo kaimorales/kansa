@@ -71,6 +71,7 @@ pub enum BackendKind {
     Agy,
     Codex,
     Claude,
+    Opencode,
     Custom,
 }
 
@@ -207,8 +208,11 @@ pub fn default_data_dir() -> PathBuf {
 pub const EXTENDED_TIMEOUT_SECS: u64 = 900;
 
 impl ReviewerConfig {
-    pub fn call_timeout_secs(&self, effort: Option<&str>) -> u64 {
-        let extended = self.mode == Some(ReviewMode::Deep) || effort == Some("xhigh");
+    pub fn call_timeout_secs(&self, effort: Option<&str>, large_diff: bool) -> u64 {
+        let extended = large_diff
+            || self.backend == BackendKind::Custom
+            || self.mode == Some(ReviewMode::Deep)
+            || effort == Some("xhigh");
         self.timeout_secs
             .unwrap_or(if extended { EXTENDED_TIMEOUT_SECS } else { 300 })
     }
@@ -353,8 +357,8 @@ impl Config {
             let r = &cfg.reviewer;
             anyhow::ensure!(
                 r.backend != BackendKind::Custom && !r.model.trim().is_empty() && r.model == r.model.trim()
-                    && (r.model != "default" || matches!(r.backend, BackendKind::Codex | BackendKind::Claude)),
-                "deep mode needs a named CLI backend and a model (Codex and Claude also accept default)"
+                    && (r.model != "default" || matches!(r.backend, BackendKind::Codex | BackendKind::Claude | BackendKind::Opencode)),
+                "deep mode needs a named CLI backend and a model (Codex, Claude and OpenCode also accept default)"
             );
         }
         if let Some(model) = &cfg.reviewer.second_model {
@@ -394,6 +398,14 @@ impl Config {
                 cfg.reviewer.judge_effort = None;
             }
         }
+        if cfg.escalation.backend == BackendKind::Opencode
+            && parsed
+                .get("escalation")
+                .and_then(|v| v.get("model"))
+                .is_none()
+        {
+            cfg.escalation.model = "default".into();
+        }
         // A backend specified without a binary should use that backend's CLI.
         for (name, backend, bin) in [
             ("reviewer", cfg.reviewer.backend, &mut cfg.reviewer.bin),
@@ -405,6 +417,7 @@ impl Config {
         ] {
             if parsed.get(name).and_then(|v| v.get("bin")).is_none() {
                 match backend {
+                    BackendKind::Opencode => *bin = "opencode".into(),
                     BackendKind::Claude => *bin = "claude".into(),
                     BackendKind::Codex => *bin = "codex".into(),
                     _ => {}
@@ -457,7 +470,7 @@ impl Config {
         let backend = backend.unwrap_or("agy");
         let model = match backend {
             "codex" => "model = \"gpt-6.2-astra\"\neffort = \"high\"\njudge_model = \"gpt-6.2-sol\"\njudge_effort = \"high\"",
-            "claude" => r#"model = "default""#,
+            "claude" | "opencode" => r#"model = "default""#,
             "agy" => "model = \"gemini-helium\"\neffort = \"xhigh\"",
             _ => anyhow::bail!("Unknown backend"),
         };
@@ -473,7 +486,7 @@ backend = "{backend}"
 bin = "{backend}"
 {model}
 
-# Per call: 300 seconds by default, 900 for xhigh. Uncomment to override.
+# Per call: 300 seconds by default, 900 for large diffs, custom commands or xhigh. Uncomment to override.
 # timeout_secs = 900
 # Set true to preview automatic reviews without posting to GitHub.
 dry_run = false
@@ -523,6 +536,16 @@ mod tests {
         assert_eq!(cfg.escalation.bin, "claude");
         assert_eq!(cfg.escalation.effort, None);
         assert_eq!(cfg.escalation.timeout_secs, 360);
+        for (setting, model) in [("", "default"), ("model='provider/test'", "provider/test")] {
+            fs::write(
+                &path,
+                format!("{base}[escalation]\nbackend='opencode'\n{setting}"),
+            )
+            .unwrap();
+            let (cfg, _) = Config::load(Some(&path)).unwrap();
+            assert_eq!(cfg.escalation.bin, "opencode");
+            assert_eq!(cfg.escalation.model, model);
+        }
         fs::write(&path, format!("{base}bin='override'")).unwrap();
         assert_eq!(
             Config::load(Some(&path)).unwrap().0.reviewer.bin,
@@ -557,7 +580,7 @@ mod tests {
     #[test]
     fn starter_configs_and_legacy_flags_use_standard() {
         let tmp = tempfile::tempdir().unwrap();
-        for backend in ["codex", "claude", "agy"] {
+        for backend in ["codex", "claude", "agy", "opencode"] {
             let path = tmp.path().join(backend);
             Config::write_example(Some(&path), false, None, None, Some(backend)).unwrap();
             for mode in [ReviewMode::Standard, ReviewMode::Verified, ReviewMode::Deep] {

@@ -22,6 +22,8 @@ pub struct Decision {
     pub verdict: String,
     pub items: Vec<Item>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pruned: Vec<crate::panel::audit::Pruned>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub traces: Vec<crate::trace::Example>,
 }
 
@@ -47,6 +49,10 @@ impl Decision {
         diff: &DiffMap,
         threshold: f64,
     ) -> Self {
+        let mut verdict = output.verdict;
+        if verdict == "approve" && !output.pruned.is_empty() {
+            verdict = "comment".into();
+        }
         let mut indexed: Vec<_> = output.findings.into_iter().enumerate().collect();
         indexed.sort_by(|(_, a), (_, b)| {
             rank(&a.severity)
@@ -95,7 +101,8 @@ impl Decision {
             mode: None,
             escalated,
             summary: output.summary,
-            verdict: output.verdict,
+            verdict,
+            pruned: output.pruned,
             items,
             traces,
         }
@@ -275,7 +282,10 @@ impl Decision {
     // A verifier can have no publishable claim and still withhold approval.
     // Use the same rule for delivery and the local review history.
     pub fn is_clean(&self) -> bool {
-        self.verdict == "approve" && self.items.is_empty() && !self.inconclusive()
+        self.verdict == "approve"
+            && self.items.is_empty()
+            && self.pruned.is_empty()
+            && !self.inconclusive()
     }
 
     fn inconclusive(&self) -> bool {
@@ -336,7 +346,10 @@ impl Decision {
         }
         if self.inconclusive() {
             body.push_str("\n\nSome targeted checks were inconclusive.");
-        } else if self.items.len() == count && !self.summary.trim().is_empty() {
+        } else if self.pruned.is_empty()
+            && self.items.len() == count
+            && !self.summary.trim().is_empty()
+        {
             body.push_str(&format!("\n\n{}", self.summary.trim()));
         }
         if !folded.is_empty() {
@@ -383,6 +396,15 @@ impl Decision {
                 }
             }
             println!();
+        }
+        if !self.pruned.is_empty() {
+            println!("  Withheld by verification · unverified candidates for local review");
+            for entry in &self.pruned {
+                let f = &entry.finding;
+                println!("  {} #{} · {} {:.0}% · {}:{} (proposed)\n      {}\n      {}\n      Reason: {}\n",
+                    entry.stage, entry.candidate, f.severity.to_uppercase(), f.confidence * 100.,
+                    f.path, f.line, f.title, f.body, entry.reason);
+            }
         }
         println!(
             "  {} eligible  ·  {} withheld  ·  local only\n",
@@ -473,7 +495,7 @@ fn repair_citations<'a>(
     }
 }
 
-fn rank(s: &str) -> usize {
+pub(crate) fn rank(s: &str) -> usize {
     ["critical", "high", "medium", "low"]
         .iter()
         .position(|v| v.eq_ignore_ascii_case(s))
@@ -530,6 +552,25 @@ mod tests {
         d.verdict = "approve".into();
         d.summary = "All good.".into();
         assert!(d.render().0.contains("**No findings**\n\nAll good."));
+    }
+
+    #[test]
+    fn pruned_candidates_are_never_public_or_eligible() {
+        let mut d = demo();
+        let mut finding = d.items[0].finding.clone();
+        finding.title = "PRIVATE CLAIM".into();
+        d.pruned.push(crate::panel::audit::Pruned {
+            stage: "verification".into(),
+            candidate: 1,
+            finding,
+            reason: "PRIVATE REASON".into(),
+        });
+        d.items.clear();
+        d.verdict = "approve".into();
+        assert!(!d.is_clean());
+        assert!(!d.blocks("low"));
+        assert!(!d.render().0.contains("PRIVATE"));
+        assert!(d.render().1.is_empty());
     }
 
     #[test]
@@ -604,6 +645,8 @@ mod tests {
         }))
         .unwrap();
         let output = ReviewOutput {
+            dispositions: None,
+            pruned: vec![],
             questions: None,
             summary: "Test".into(),
             verdict: "comment".into(),

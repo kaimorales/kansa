@@ -1,5 +1,6 @@
 //! Independent functional investigations followed by a required verification pass.
 //! All responses remain local candidates until the usual decision checks run.
+pub mod audit;
 use crate::investigations::Investigation;
 use crate::runner::{ReviewOutput, RunnerSpec};
 use crate::trace::{Mode, Session};
@@ -111,11 +112,14 @@ pub fn run(
         // With examples the finding order carries one-based trace references.
         // Otherwise remove first-pass ordering and collapse exact duplicate claims.
         primary.findings.sort_by(|a, b| {
-            (&a.path, a.line, &a.title, &a.body).cmp(&(&b.path, b.line, &b.title, &b.body))
+            (&a.path, a.line, &a.title, &a.body)
+                .cmp(&(&b.path, b.line, &b.title, &b.body))
+                .then_with(|| {
+                    crate::decision::rank(&a.severity).cmp(&crate::decision::rank(&b.severity))
+                })
+                .then_with(|| b.confidence.total_cmp(&a.confidence))
         });
-        primary.findings.dedup_by(|a, b| {
-            a.path == b.path && a.line == b.line && a.title == b.title && a.body == b.body
-        });
+        primary.findings.dedup_by(|a, b| audit::same_claim(a, b));
     }
     let questions = primary.questions.take().unwrap_or_default();
     let verify = plan.verify_all
@@ -195,7 +199,7 @@ pub fn run(
     let candidates = primary.findings.len();
     tracing::info!(candidates, model = %judge.model, "checking proposals against the source");
     let verified = session
-        .review(&judge, &question, "judge.md", checks)
+        .verify(&judge, &question, "judge.md", checks, &primary)
         .context("Verifying review evidence")?;
     // The verifier can split or merge findings and can discover new ones.
     // A difference in counts is not the number of rejected proposals.

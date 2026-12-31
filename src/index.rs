@@ -183,7 +183,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v5:{}:{}", self.grammar, self.oid)
+        format!("v6:{}:{}", self.grammar, self.oid)
     }
 }
 #[derive(Default, Debug)]
@@ -693,7 +693,11 @@ pub fn inspect(
                         (patch, definitions.get(&(lang, name)).map(Vec::as_slice))
                     {
                         if local || changed.contains(files[provider.0].path.as_str()) {
-                            pairs.consider(&files, diff, (i, r), *provider);
+                            let returns = &facts[provider.0]
+                                .as_ref()
+                                .expect("indexed definition")
+                                .returned_objects;
+                            pairs.consider(&files, diff, (i, r), *provider, returns);
                         }
                     }
                 }

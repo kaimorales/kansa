@@ -563,8 +563,10 @@ impl ReviewEngine {
             || trace_mode == crate::trace::Mode::Verify;
         let escalation = &self.cfg.escalation;
         let escalation_backend = escalation.enabled.then_some(escalation.backend);
+        let large_diff = diff_map.file_count >= 10 || diff.len() > 30_000;
+        let extended_timeout = large_diff || diff_map.additions + diff_map.deletions >= 500;
         let boost_for_size = cfg.adaptive_effort
-            && (diff_map.file_count >= 10 || diff.len() > 30_000)
+            && large_diff
             && matches!(cfg.effort.as_deref(), None | Some("high"));
         let primary_effort = if matches!(cfg.backend, BackendKind::Agy | BackendKind::Codex)
             && (cfg.mode == Some(crate::config::ReviewMode::Deep) || boost_for_size)
@@ -583,9 +585,11 @@ impl ReviewEngine {
             .flatten();
         // The primary, peer and specialists run concurrently. They share one
         // timeout window, while the judge and escalation run sequentially.
-        let mut stage_timeouts_secs = vec![cfg.call_timeout_secs(primary_effort.as_deref())];
+        let mut stage_timeouts_secs =
+            vec![cfg.call_timeout_secs(primary_effort.as_deref(), extended_timeout)];
         if verify {
-            stage_timeouts_secs.push(cfg.call_timeout_secs(judge_effort.as_deref()));
+            stage_timeouts_secs
+                .push(cfg.call_timeout_secs(judge_effort.as_deref(), extended_timeout));
         }
         if self.cfg.escalation.enabled {
             stage_timeouts_secs.push(self.cfg.escalation.timeout_secs);
@@ -704,7 +708,13 @@ impl ReviewEngine {
             if !output.traces.is_empty() {
                 esc_prompt.push_str(&crate::panel::focus(&plan.checks));
             }
-            match session.review(&esc_spec, &esc_prompt, "escalation-prompt.md", &plan.checks) {
+            match session.verify(
+                &esc_spec,
+                &esc_prompt,
+                "escalation-prompt.md",
+                &plan.checks,
+                &output,
+            ) {
                 Ok(esc_out) => {
                     output = esc_out;
                     escalated = true;
@@ -720,7 +730,7 @@ impl ReviewEngine {
                         .context(ModelFailure))
                 }
                 Err(e) => {
-                    warn!(repo, pr = detail.number, error = %e, "escalation reviewer failed; falling back to primary review");
+                    warn!(repo, pr = detail.number, error = %format!("{e:#}"), "escalation reviewer failed; falling back to primary review");
                 }
             }
         }
@@ -735,6 +745,11 @@ impl ReviewEngine {
             self.cfg.reviewer.min_confidence,
         );
 
+        if !decision.pruned.is_empty() {
+            warn!(repo, pr = detail.number, pruned = decision.pruned.len(),
+                serious = decision.pruned.iter().filter(|p| matches!(p.finding.severity.as_str(), "high" | "critical")).count(),
+                "Verifier withheld candidates. Inspect the local review before relying on the verdict.");
+        }
         decision.mode = self.cfg.reviewer.mode;
         decision.validate_sources(&self.cfg.github.git_bin, path, &diff_map);
         Ok(decision)
@@ -851,7 +866,7 @@ fn forwarded_effort(backend: BackendKind, configured: Option<&str>) -> Option<St
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned),
-        BackendKind::Claude | BackendKind::Custom => None,
+        BackendKind::Claude | BackendKind::Opencode | BackendKind::Custom => None,
     }
 }
 
