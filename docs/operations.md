@@ -50,6 +50,8 @@ max_comments = 5
 
 Kansa runs the argument array directly in a temporary checkout. Use absolute paths for executables and scripts. Read the prompt and JSON schema from the supplied files, then write one [JSON response](../examples/review.json) to stdout. Send logs to stderr.
 
+For custom commands, a missing field such as `findings[2].severity` is reported by its zero-based path. Kansa keeps the review invalid so a missing verdict cannot turn into an approval. To inspect failed responses, set `KANSA_DEBUG_DIR` to an existing, private absolute directory outside the repository. On a structured review parse or validation error Kansa saves the custom command's raw UTF-8 stdout to a unique file and prints the path. Files may contain sensitive source code. Delete them after debugging and unset the variable. No files are saved by default.
+
 For schema-driven tools, include `source_line` and `suggestion`. Use JSON null for either value when unavailable. Kansa rejects malformed or ambiguous responses, more than 256 findings and stdout above 4 MiB.
 
 ## Model timeouts

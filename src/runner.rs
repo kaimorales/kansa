@@ -5,6 +5,8 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+mod diagnostics;
+
 pub const REVIEW_JSON_SCHEMA: &str = r#"{
   "type": "object",
   "additionalProperties": false,
@@ -174,7 +176,21 @@ pub fn run_reviewer(
         BackendKind::Custom => run_custom(spec, worktree, prompt_file, schema_path)?,
     };
 
-    parse_review_output(&raw_stdout).context("invalid structured review from backend")
+    parse_review_output(&raw_stdout).map_err(|mut error| {
+        if spec.backend == BackendKind::Custom {
+            if let Some(dir) = std::env::var_os("KANSA_DEBUG_DIR") {
+                error = match diagnostics::save(Path::new(&dir), &raw_stdout) {
+                    Ok(path) => {
+                        error.context(format!("Raw backend output saved to {}", path.display()))
+                    }
+                    Err(e) => error.context(format!(
+                        "Cannot save raw backend output in KANSA_DEBUG_DIR ({e})"
+                    )),
+                };
+            }
+        }
+        error.context("invalid structured review from backend")
+    })
 }
 
 const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
@@ -332,32 +348,46 @@ fn run_custom(
 }
 
 pub fn parse_review_output(raw: &str) -> Result<ReviewOutput> {
-    let out = decode(raw)?;
+    let out = decode(raw).map_err(|e| match diagnostics::describe(raw) {
+        Some(fields) => e.context(fields),
+        None => e,
+    })?;
     fn text(s: &str) -> bool {
         !s.trim().is_empty()
             && !s
                 .chars()
                 .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
     }
+    anyhow::ensure!(text(&out.summary), "summary: expected nonempty text");
     anyhow::ensure!(
-        text(&out.summary)
-            && matches!(
-                out.verdict.as_str(),
-                "approve" | "comment" | "request_changes"
-            ),
-        "Invalid summary or verdict"
+        matches!(
+            out.verdict.as_str(),
+            "approve" | "comment" | "request_changes"
+        ),
+        "verdict: expected approve, comment or request_changes"
     );
-    // Verification scans committed source for each citation. Bound the work
-    // independently of the byte limit, even for very terse findings.
-    anyhow::ensure!(out.findings.len() <= 256, "Review exceeds 256 findings");
-    for f in &out.findings {
+    // Bound source verification independently of the byte limit.
+    anyhow::ensure!(out.findings.len() <= 256, "findings: maximum 256 entries");
+    for (i, f) in out.findings.iter().enumerate() {
         anyhow::ensure!(
-            matches!(f.severity.as_str(), "critical" | "high" | "medium" | "low")
-                && (0.0..=1.0).contains(&f.confidence)
-                && f.line > 0
-                && text(&f.title)
-                && text(&f.body)
-                && text(&f.path)
+            matches!(f.severity.as_str(), "critical" | "high" | "medium" | "low"),
+            "findings[{i}].severity: expected critical, high, medium or low"
+        );
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&f.confidence),
+            "findings[{i}].confidence: expected 0 to 1"
+        );
+        anyhow::ensure!(
+            f.line > 0,
+            "findings[{i}].line: expected a positive integer"
+        );
+        anyhow::ensure!(
+            text(&f.title),
+            "findings[{i}].title: expected nonempty text"
+        );
+        anyhow::ensure!(text(&f.body), "findings[{i}].body: expected nonempty text");
+        anyhow::ensure!(
+            text(&f.path)
                 && f.path.trim() == f.path
                 && !f.path.chars().any(char::is_control)
                 && !f.path.contains('\\')
@@ -365,14 +395,20 @@ pub fn parse_review_output(raw: &str) -> Result<ReviewOutput> {
                     .path
                     .split('/')
                     .any(|part| part.is_empty() || part == "..")
-                && !matches!(f.path.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..])
-                && f.source_line
-                    .as_deref()
-                    .is_none_or(|s| !s.chars().any(|c| c.is_control() && c != '\t'))
-                && f.suggestion
-                    .as_deref()
-                    .is_none_or(|s| s.is_empty() || text(s)),
-            "Invalid finding in reviewer output"
+                && !matches!(f.path.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..]),
+            "findings[{i}].path: expected a repo-relative POSIX path"
+        );
+        anyhow::ensure!(
+            f.source_line
+                .as_deref()
+                .is_none_or(|s| !s.chars().any(|c| c.is_control() && c != '\t')),
+            "findings[{i}].source_line: expected one line"
+        );
+        anyhow::ensure!(
+            f.suggestion
+                .as_deref()
+                .is_none_or(|s| s.is_empty() || text(s)),
+            "findings[{i}].suggestion: invalid text"
         );
     }
     Ok(out)
@@ -647,6 +683,58 @@ mod envelopes {
             "printf '\\377'".to_owned(),
         ] {
             assert!(execute(Command::new("sh").args(["-c", &body]), 5, None).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod diagnostics_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reports_multiple_missing_fields_without_model_text() {
+        let finding = json!({"path":"f","line":1,"severity":"low","title":"t","body":"private-text","confidence":"0.8"});
+        let mut bad = json!({"findings":[finding, finding, finding]});
+        bad["findings"][2]
+            .as_object_mut()
+            .unwrap()
+            .remove("severity");
+        for raw in [
+            bad.clone(),
+            json!({"result":bad.to_string()}),
+            json!({"structured_output":bad}),
+        ] {
+            let message = format!("{:#}", parse_review_output(&raw.to_string()).unwrap_err());
+            for expected in [
+                "summary: missing",
+                "verdict: missing",
+                "findings[2].severity: missing",
+            ] {
+                assert!(message.contains(expected), "{message}");
+            }
+            assert!(!message.contains("private-text"));
+        }
+    }
+
+    #[test]
+    fn names_invalid_types_and_values() {
+        let mut sample: serde_json::Value =
+            serde_json::from_str(include_str!("../examples/review.json")).unwrap();
+        for (key, value) in [
+            ("line", json!("secret")),
+            ("confidence", json!(1.5)),
+            ("severity", json!("secret")),
+            ("path", json!("../secret")),
+        ] {
+            let old = sample["findings"][0][key].take();
+            sample["findings"][0][key] = value;
+            let message = parse_review_output(&sample.to_string())
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains(&format!("findings[0].{key}")), "{message}");
+            assert!(!message.contains("secret"));
+            sample["findings"][0][key] = old;
         }
     }
 }

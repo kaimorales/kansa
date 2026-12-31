@@ -104,6 +104,48 @@ fn success(out: Output) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+#[test]
+fn custom_failure_capture_is_private_unique_and_opt_in() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = fixture(None);
+    let dir = temp.path();
+    let cfg = dir.join("config.toml");
+    let raw = r#"{"summary":"private-source","findings":[]}"#;
+    fs::write(dir.join("prompt.md.json"), raw).unwrap();
+    let debug = dir.join("debug");
+    fs::create_dir(&debug).unwrap();
+    for capture in [false, true, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kansa"));
+        cmd.current_dir(dir.join("repo"))
+            .env("FIX", dir)
+            .env_remove("KANSA_DEBUG_DIR");
+        if capture {
+            cmd.env("KANSA_DEBUG_DIR", &debug);
+        }
+        let out = cmd
+            .arg("--config")
+            .arg(&cfg)
+            .args(["check", "--json"])
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(error.contains("verdict: missing"), "{error}");
+        assert!(!error.contains("private-source"));
+        assert_eq!(error.contains("Raw backend output saved"), capture);
+        if !capture {
+            assert_eq!(fs::read_dir(&debug).unwrap().count(), 0);
+        }
+    }
+    let files = fs::read_dir(&debug).unwrap().collect::<Vec<_>>();
+    assert_eq!(files.len(), 2);
+    for file in files {
+        let file = file.unwrap();
+        assert_eq!(fs::read_to_string(file.path()).unwrap(), raw);
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o077, 0);
+    }
+}
+
 fn schema(store: &Path, name: &str) -> Value {
     serde_json::from_slice(&fs::read(store.join(format!("{name}.schema"))).unwrap()).unwrap()
 }
