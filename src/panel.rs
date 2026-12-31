@@ -6,6 +6,19 @@ use crate::runner::{ReviewOutput, RunnerSpec};
 use crate::trace::{Mode, Session};
 use anyhow::{ensure, Context, Result};
 
+#[derive(Debug)]
+pub(crate) struct PrimaryNotLaunched(anyhow::Error);
+impl std::fmt::Display for PrimaryNotLaunched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+impl std::error::Error for PrimaryNotLaunched {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
 pub const COUNTEREVIDENCE: &str = "For each rejected claim, cite the specific guard, caller, test or prior behavior that rules out its trigger. Keep concrete locally proven bugs AND real network, retry, concurrency, or external API/SDK contract hazards created by the PR's own code (state any standard external assumption briefly—do not discard real hazards merely because a third-party driver, SDK, or remote service is outside the checkout).";
 
 pub const STAGE1_RECALL: &str = "\n\nStage-1 discovery goal: A separate verification pass will inspect every candidate you report and prune false positives. Maximize recall of real functional defects so no serious bug escapes Stage 1. Do not stop after finding the first bug in a file or hunk; check whether the same change breaks another distinct scenario or consumer. Report every concrete, plausible functional regression with a real code path and trigger, including medium-confidence leads (0.45-0.75).";
@@ -39,13 +52,23 @@ pub fn run(
         prompt.to_owned()
     };
     let first = || {
-        session
+        let res = session
             .primary(
                 spec,
                 &format!("{stage1_prompt}{}", focus(remaining)),
                 remaining,
             )
-            .context("Primary review failed")
+            .context("Primary review failed");
+        match res {
+            Ok(out) => Ok(out),
+            Err(e)
+                if plan.parallel_calls == 1
+                    && e.chain().any(|c| c.is::<crate::process::NotLaunched>()) =>
+            {
+                Err(anyhow::Error::new(PrimaryNotLaunched(e)))
+            }
+            Err(e) => Err(e),
+        }
     };
     // A single pass needs no workers, candidate merging or verification files.
     let Some(judge_model) = &plan.judge else {

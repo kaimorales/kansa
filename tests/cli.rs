@@ -1191,7 +1191,7 @@ custom_command=[{gh:?},"review","agent"]
         "{pending_before_text}"
     );
 
-    // PR #42 merges (so open-PR search returns empty), while GitHub has the accepted review.
+    // PR #42 merges (so open-PR search returns empty), while GitHub has not yet exposed the review.
     let payload: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(dir.join("posted_payload.json")).unwrap())
             .unwrap();
@@ -1200,6 +1200,25 @@ custom_command=[{gh:?},"review","agent"]
         r#"[{"total_count":0,"incomplete_results":false,"items":[]}]"#,
     )
     .unwrap();
+
+    // Poll #2 while the delivery is still unresolved must exit non-zero and skip discovery.
+    let unresolved = cli()
+        .env("FIX", dir)
+        .arg("--config")
+        .arg(&cfg)
+        .arg("once")
+        .output()
+        .unwrap();
+    assert!(!unresolved.status.success());
+    assert_eq!(
+        fs::read_to_string(dir.join("gql_calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    // Once GitHub exposes the accepted review, the next capped poll reconciles it directly.
     fs::write(
         dir.join("reviews.json"),
         serde_json::json!([[{
@@ -1213,8 +1232,6 @@ custom_command=[{gh:?},"review","agent"]
     )
     .unwrap();
 
-    // Poll #2 runs while capped: it reconciles the merged PR's delivery directly
-    // without calling open-PR discovery (`gql_calls` remains 1).
     let second = cli()
         .env("FIX", dir)
         .arg("--config")
@@ -1251,5 +1268,211 @@ custom_command=[{gh:?},"review","agent"]
     assert!(
         pending_after_text.contains("1 posted"),
         "{pending_after_text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn out_of_scope_pending_delivery_and_missing_binary_preserve_polling_and_budget() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let git = |args: &[&str]| {
+        let r = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        String::from_utf8(r.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-b", "main"]);
+    fs::create_dir(dir.join("src")).unwrap();
+    let code = format!(
+        "{}  return retry(async () => {{\n    const key = randomUUID();\n    const response = await charge(order, key);\n    if (!response.ok) return null;\n    return response.receipt;\n  }});",
+        "\n".repeat(36)
+    );
+    fs::write(dir.join("src/checkout.ts"), code).unwrap();
+    git(&["add", "src/checkout.ts"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=local@example.org",
+        "commit",
+        "-m",
+        "base",
+    ]);
+    let base = git(&["rev-parse", "HEAD"]);
+    fs::write(dir.join("flag"), "1").unwrap();
+    git(&["add", "flag"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=local@example.org",
+        "commit",
+        "-m",
+        "pr42",
+    ]);
+    let head42 = git(&["rev-parse", "HEAD"]);
+    git(&["update-ref", "refs/pull/42/head", &head42]);
+    git(&["update-ref", "refs/pull/9/head", &head42]);
+
+    let now = chrono::Utc::now().to_rfc3339();
+    fs::write(
+        dir.join("repos.json"),
+        r#"[{"data":{"repositoryOwner":{"repositories":{"nodes":[{"nameWithOwner":"example/store","isFork":false,"isArchived":false}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}]"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("search.json"),
+        serde_json::json!([{
+            "total_count": 1,
+            "incomplete_results": false,
+            "items": [
+                {"repository_url":"https://api.github.com/repos/example/store","number":42,"draft":false,"updated_at":now,"user":{"login":"alice"}}
+            ]
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("pr42.json"),
+        serde_json::json!({"number":42,"title":"PR 42","headRefName":"b42","headRefOid":head42,"baseRefName":"main","baseRefOid":base,"state":"OPEN","isCrossRepository":false}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("pr9.json"),
+        serde_json::json!({"number":9,"title":"Out of scope","headRefName":"b9","headRefOid":head42,"baseRefName":"main","baseRefOid":base,"state":"OPEN","isCrossRepository":false}).to_string(),
+    )
+    .unwrap();
+    fs::write(dir.join("diff"), include_str!("../examples/payment.diff")).unwrap();
+    fs::write(dir.join("output"), include_str!("../examples/review.json")).unwrap();
+
+    let gh = dir.join("gh-fixture");
+    fs::write(
+        &gh,
+        r#"#!/bin/sh
+set -eu
+case "$1 $2" in
+ "api graphql") cat "$FIX/repos.json";;
+ "api --method")
+  if [ "$3" = "GET" ]; then
+    cat "$FIX/search.json"
+  elif [ -f "$FIX/fail_post" ]; then
+    exit 1
+  else
+    printf '{"id":88,"commit_id":"%s","state":"COMMENTED"}\n' "$(git -C "$FIX" rev-parse refs/pull/42/head)"
+  fi;;
+ "pr view") cat "$FIX/pr$3.json";;
+ "pr diff") cat "$FIX/diff";;
+ "repo clone") git clone --bare "$FIX" "$4";;
+ "api --paginate")
+  case "$4" in
+    *other/private*)
+      if [ -f "$FIX/revoke_other" ]; then exit 1; fi
+      echo '[[]]';;
+    *) echo '[[]]';;
+  esac;;
+ "review agent") echo run >> "$FIX/calls"; cat "$FIX/output";;
+ *) exit 2;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let cfg = dir.join("config.toml");
+    let write_cfg = |cmd: &str, cap: usize| {
+        fs::write(
+            &cfg,
+            format!(
+                r#"[github]
+owners=["example"]
+only_repos=["example/store"]
+seed_existing_on_first_run=false
+max_reviews_per_poll=3
+max_reviews_per_day={cap}
+gh_bin={gh:?}
+[storage]
+data_dir={:?}
+[reviewer]
+backend="custom"
+model="fixture"
+custom_command={cmd}
+"#,
+                dir.join("data")
+            ),
+        )
+        .unwrap();
+    };
+
+    // 1. A missing reviewer binary fails before launch and must not burn the daily cap.
+    write_cfg(r#"["no-such-kansa-fixture-binary"]"#, 1);
+    let missing = cli()
+        .env("FIX", dir)
+        .arg("--config")
+        .arg(&cfg)
+        .arg("once")
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    let st_missing = cli()
+        .env("FIX", dir)
+        .arg("--config")
+        .arg(&cfg)
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(st_missing.status.success());
+    let st_missing_text = String::from_utf8(st_missing.stdout).unwrap();
+    assert!(
+        st_missing_text.contains("Budget: 0/1 reviews in last 24h"),
+        "{st_missing_text}"
+    );
+
+    // 2. Fixing the binary lets automatic polling run cleanly; first create an out-of-scope
+    // pending delivery whose repo later returns 404.
+    let good_cmd = format!("[{gh:?},\"review\",\"agent\"]");
+    write_cfg(&good_cmd, 2);
+    fs::write(dir.join("fail_post"), "1").unwrap();
+    let manual_other = cli()
+        .env("FIX", dir)
+        .arg("--config")
+        .arg(&cfg)
+        .args(["review", "other/private#9"])
+        .output()
+        .unwrap();
+    assert!(!manual_other.status.success());
+    fs::remove_file(dir.join("fail_post")).unwrap();
+    fs::write(dir.join("revoke_other"), "1").unwrap();
+
+    // Ordinary poll (1/2 used -> reviews #42 -> reaches 2/2) ignores out-of-scope pending delivery.
+    let ok_poll = cli()
+        .env("FIX", dir)
+        .arg("--config")
+        .arg(&cfg)
+        .arg("once")
+        .output()
+        .unwrap();
+    assert!(
+        ok_poll.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_poll.stderr)
+    );
+
+    // Capped poll (2/2 used) also ignores the out-of-scope pending delivery and succeeds.
+    let capped_poll = cli()
+        .env("FIX", dir)
+        .arg("--config")
+        .arg(&cfg)
+        .arg("once")
+        .output()
+        .unwrap();
+    assert!(
+        capped_poll.status.success(),
+        "{}",
+        String::from_utf8_lossy(&capped_poll.stderr)
     );
 }

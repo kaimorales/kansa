@@ -16,8 +16,33 @@ use tracing::{error, info, warn};
 #[derive(Default)]
 struct PendingReconcile {
     errors: usize,
-    unconfirmed: HashSet<(String, u64, String)>,
-    failed_prs: HashSet<(String, u64)>,
+    unconfirmed: usize,
+}
+
+fn is_repo_in_scope(cfg: &crate::config::GithubConfig, repo: &str) -> bool {
+    let repo = repo.trim();
+    let Some((owner, _)) = repo.split_once('/') else {
+        return false;
+    };
+    if !cfg
+        .owners
+        .iter()
+        .any(|o| o.trim().eq_ignore_ascii_case(owner))
+    {
+        return false;
+    }
+    if cfg
+        .exclude_repos
+        .iter()
+        .any(|r| r.trim().eq_ignore_ascii_case(repo))
+    {
+        return false;
+    }
+    cfg.only_repos.is_empty()
+        || cfg
+            .only_repos
+            .iter()
+            .any(|r| r.trim().eq_ignore_ascii_case(repo))
 }
 
 #[derive(Debug)]
@@ -164,52 +189,66 @@ impl ReviewEngine {
         Ok(Some(limit.saturating_sub(used)))
     }
 
-    fn reconcile_pending_deliveries(&self) -> Result<PendingReconcile> {
+    fn reconcile_pending_deliveries(
+        &self,
+        skip_prs: &HashSet<(String, u64)>,
+    ) -> Result<PendingReconcile> {
         let mut out = PendingReconcile::default();
         if self.cfg.reviewer.dry_run {
             return Ok(out);
         }
         for item in self.db.pending_deliveries()? {
+            if !is_repo_in_scope(&self.cfg.github, &item.repo) {
+                continue;
+            }
+            if skip_prs.contains(&(item.repo.to_lowercase(), item.pr_number)) {
+                continue;
+            }
             match self.gh.remote_review(
                 &item.repo,
                 item.pr_number,
                 &item.head_sha,
                 Some(&item.token),
             ) {
-                Ok(Some(id)) => {
-                    self.db.confirm_delivery(
-                        &item.repo,
-                        item.pr_number,
-                        &item.head_sha,
-                        &item.token,
-                        id,
-                    )?;
-                    info!(
-                        repo = %item.repo,
-                        pr = item.pr_number,
-                        sha = %item.head_sha,
-                        id,
-                        "Recovered GitHub delivery"
-                    );
-                }
+                Ok(Some(id)) => match self.db.confirm_delivery(
+                    &item.repo,
+                    item.pr_number,
+                    &item.head_sha,
+                    &item.token,
+                    id,
+                ) {
+                    Ok(()) => {
+                        info!(
+                            repo = %item.repo,
+                            pr = item.pr_number,
+                            sha = %item.head_sha,
+                            id,
+                            "Recovered GitHub delivery"
+                        );
+                    }
+                    Err(e) => {
+                        out.errors += 1;
+                        error!(
+                            repo = %item.repo,
+                            pr = item.pr_number,
+                            sha = %item.head_sha,
+                            error = %format!("{e:#}"),
+                            "Cannot confirm delivery"
+                        );
+                    }
+                },
                 Ok(None) => {
+                    out.unconfirmed += 1;
                     warn!(
                         repo = %item.repo,
                         pr = item.pr_number,
                         sha = %item.head_sha,
                         "Delivery still pending on GitHub. Verify before using kansa resolve."
                     );
-                    out.unconfirmed.insert((
-                        item.repo.to_lowercase(),
-                        item.pr_number,
-                        item.head_sha,
-                    ));
                 }
                 Err(e) if e.is::<RateLimited>() => return Err(e),
                 Err(e) => {
                     out.errors += 1;
-                    out.failed_prs
-                        .insert((item.repo.to_lowercase(), item.pr_number));
                     error!(
                         repo = %item.repo,
                         pr = item.pr_number,
@@ -231,17 +270,17 @@ impl ReviewEngine {
             return Ok(0);
         }
 
-        let pending = self.reconcile_pending_deliveries()?;
-        let mut errors = pending.errors;
-
         if self.daily_budget_remaining()? == Some(0) {
+            let pending = self.reconcile_pending_deliveries(&HashSet::new())?;
             info!(
                 limit = self.cfg.github.max_reviews_per_day,
                 "reached max_reviews_per_day rolling 24h budget; skipping poll"
             );
             anyhow::ensure!(
-                errors == 0,
-                "Poll incomplete: {errors} pending delivery check(s) failed. See logs and kansa status --pending."
+                pending.errors == 0 && pending.unconfirmed == 0,
+                "Poll incomplete: {} pending delivery check(s) failed, {} unresolved delivery(s) remain. See logs and kansa status --pending.",
+                pending.errors,
+                pending.unconfirmed
             );
             return Ok(0);
         }
@@ -251,7 +290,9 @@ impl ReviewEngine {
         info!(count = candidates.len(), "fetched open PR candidates");
 
         let mut reviewed = 0;
+        let mut errors = 0;
         let mut attempts = 0;
+        let mut checked_prs: HashSet<(String, u64)> = HashSet::new();
         for cand in candidates {
             if self.daily_budget_remaining()? == Some(0) {
                 info!(
@@ -287,36 +328,14 @@ impl ReviewEngine {
             {
                 continue;
             }
+            checked_prs.insert((cand.repo.to_lowercase(), detail.number));
             if !self.cfg.reviewer.dry_run {
-                let repo_key = cand.repo.to_lowercase();
-                if pending
-                    .failed_prs
-                    .contains(&(repo_key.clone(), detail.number))
-                {
-                    continue;
-                }
-                if self
-                    .db
-                    .pending(&cand.repo, detail.number)?
-                    .iter()
-                    .any(|(sha, _)| sha == &detail.head_ref_oid)
-                {
-                    if pending.unconfirmed.contains(&(
-                        repo_key,
-                        detail.number,
-                        detail.head_ref_oid.clone(),
-                    )) {
-                        errors += 1;
-                        error!(
-                            repo = %cand.repo,
-                            pr = detail.number,
-                            sha = %detail.head_ref_oid,
-                            "Delivery pending for {}#{} at {}. No automatic resend. Verify on GitHub before using kansa resolve.",
-                            cand.repo,
-                            detail.number,
-                            detail.head_ref_oid
-                        );
+                if let Err(e) = self.reconcile(&cand.repo, &detail) {
+                    if e.is::<RateLimited>() {
+                        return Err(e);
                     }
+                    errors += 1;
+                    error!(repo=%cand.repo,pr=detail.number,error=%format!("{e:#}"),"Cannot confirm delivery");
                     continue;
                 }
             }
@@ -369,6 +388,11 @@ impl ReviewEngine {
                     );
                 }
             }
+        }
+
+        if !self.cfg.reviewer.dry_run && self.daily_budget_remaining()? == Some(0) {
+            let pending = self.reconcile_pending_deliveries(&checked_prs)?;
+            errors += pending.errors + pending.unconfirmed;
         }
 
         anyhow::ensure!(
@@ -505,6 +529,7 @@ impl ReviewEngine {
             &detail.head_ref_oid,
         )?;
 
+        *attempts += 1;
         let record_budget = automatic || !dry_run;
         let mut decision = self.analyze_inner(
             repo,
@@ -514,11 +539,14 @@ impl ReviewEngine {
             worktree.path(),
             || {
                 if record_budget {
-                    self.db
-                        .record_review_attempt(repo, detail.number, &detail.head_ref_oid)?;
+                    Ok(Some(self.db.record_review_attempt(
+                        repo,
+                        detail.number,
+                        &detail.head_ref_oid,
+                    )?))
+                } else {
+                    Ok(None)
                 }
-                *attempts += 1;
-                Ok(())
             },
         )?;
         drop(worktree);
@@ -766,7 +794,7 @@ impl ReviewEngine {
         diff_map: DiffMap,
         path: &Path,
     ) -> Result<Decision> {
-        self.analyze_inner(repo, detail, diff, diff_map, path, || Ok(()))
+        self.analyze_inner(repo, detail, diff, diff_map, path, || Ok(None))
     }
 
     fn analyze_inner(
@@ -776,7 +804,7 @@ impl ReviewEngine {
         diff: &str,
         diff_map: DiffMap,
         path: &Path,
-        on_model_start: impl FnOnce() -> Result<()>,
+        on_model_start: impl FnOnce() -> Result<Option<i64>>,
     ) -> Result<Decision> {
         // Write diff inside the ephemeral worktree so read-only CLI tools can read it without extra dir flags.
         let kansa_dir = path.join(".kansa");
@@ -808,7 +836,7 @@ impl ReviewEngine {
             custom_command: cfg.custom_command.clone(),
         };
 
-        on_model_start()?;
+        let attempt_id = on_model_start()?;
 
         info!(
             repo,
@@ -826,7 +854,24 @@ impl ReviewEngine {
             diff: &diff_map,
         };
         let (mut output, panel_label) =
-            crate::panel::run(&primary_spec, &session, &prompt, &plan).context(ModelFailure)?;
+            match crate::panel::run(&primary_spec, &session, &prompt, &plan) {
+                Ok(res) => res,
+                Err(e) => {
+                    if e.chain()
+                        .any(|c| c.is::<crate::panel::PrimaryNotLaunched>())
+                    {
+                        if let Some(id) = attempt_id {
+                            if let Err(release_err) = self.db.release_review_attempt(id) {
+                                warn!(
+                                    error = %release_err,
+                                    "failed to release unlaunched daily review attempt"
+                                );
+                            }
+                        }
+                    }
+                    return Err(e.context(ModelFailure));
+                }
+            };
 
         let mut model_label =
             format_model_label(&primary_spec.model, primary_spec.effort.as_deref());

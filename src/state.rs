@@ -236,13 +236,19 @@ impl StateDb {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn record_review_attempt(&self, repo: &str, pr_number: u64, head_sha: &str) -> Result<()> {
+    pub fn record_review_attempt(&self, repo: &str, pr_number: u64, head_sha: &str) -> Result<i64> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
             "INSERT INTO review_attempts (repo, pr_number, head_sha, created_at)
              VALUES (?1, ?2, ?3, ?4)",
             params![repo, pr_number as i64, head_sha, now],
         )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn release_review_attempt(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM review_attempts WHERE id = ?1", params![id])?;
         Ok(())
     }
 
