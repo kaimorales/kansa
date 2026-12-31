@@ -51,7 +51,7 @@ struct Part {
 fn final_message(raw: &str) -> Result<String> {
     let mut active = String::new();
     let mut text = String::new();
-    let mut finished = false;
+    let mut finish = None;
     for (index, line) in raw.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
@@ -71,7 +71,7 @@ fn final_message(raw: &str) -> Result<String> {
                 if kind == "step_start" {
                     active = id.to_owned();
                     text.clear();
-                    finished = false;
+                    finish = None;
                     continue;
                 }
                 ensure!(id == active, "OpenCode event outside the active message");
@@ -80,7 +80,8 @@ fn final_message(raw: &str) -> Result<String> {
                         matches!(part.reason.as_deref(), Some("stop" | "tool-calls")),
                         "OpenCode did not finish the message successfully"
                     );
-                    finished = part.reason.as_deref() == Some("stop");
+                    ensure!(finish.is_none(), "Duplicate OpenCode step completion");
+                    finish = part.reason;
                 } else {
                     // A late text delta can follow step_finish during reconciliation.
                     text.push_str(part.text.as_deref().context("Missing OpenCode text part")?);
@@ -90,7 +91,7 @@ fn final_message(raw: &str) -> Result<String> {
         }
     }
     ensure!(
-        finished,
+        finish.as_deref() == Some("stop"),
         "OpenCode did not finish the final message successfully"
     );
     ensure!(!text.trim().is_empty(), "Empty final OpenCode message");
@@ -116,6 +117,10 @@ mod tests {
             r#"{"type":"error"}"#,
             r#"{"type":"error","type":"tool_use"}"#,
             r#"{"type":"step_finish","part":{"messageID":"c","messageID":"b","reason":"stop"}}"#,
+            r#"{"type":"step_start","part":{"messageID":"c"}}
+{"type":"text","part":{"messageID":"c","text":"draft"}}
+{"type":"step_finish","part":{"messageID":"c","reason":"tool-calls"}}
+{"type":"step_finish","part":{"messageID":"c","reason":"stop"}}"#,
             "garbage",
             r#"{"type":"step_start","part":{"messageID":"c"}}
 {"type":"text","part":{"messageID":"c","text":"partial"}}
