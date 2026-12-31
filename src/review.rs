@@ -8,9 +8,17 @@ use crate::state::StateDb;
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
 use globset::{Glob, GlobSet, GlobSetBuilder};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use tracing::{error, info, warn};
+
+#[derive(Default)]
+struct PendingReconcile {
+    errors: usize,
+    unconfirmed: HashSet<(String, u64, String)>,
+    failed_prs: HashSet<(String, u64)>,
+}
 
 #[derive(Debug)]
 struct ModelFailure;
@@ -147,18 +155,72 @@ impl ReviewEngine {
         Ok(seeded)
     }
 
-    fn daily_budget_remaining(&self, dry_run_attempts: usize) -> Result<Option<usize>> {
+    fn daily_budget_remaining(&self) -> Result<Option<usize>> {
         let limit = self.cfg.github.max_reviews_per_day;
         if limit == 0 {
             return Ok(None);
         }
-        let used = self.db.recent_attempts(Utc::now() - Duration::hours(24))?
-            + if self.cfg.reviewer.dry_run {
-                dry_run_attempts
-            } else {
-                0
-            };
+        let used = self.db.recent_attempts(Utc::now() - Duration::hours(24))?;
         Ok(Some(limit.saturating_sub(used)))
+    }
+
+    fn reconcile_pending_deliveries(&self) -> Result<PendingReconcile> {
+        let mut out = PendingReconcile::default();
+        if self.cfg.reviewer.dry_run {
+            return Ok(out);
+        }
+        for item in self.db.pending_deliveries()? {
+            match self.gh.remote_review(
+                &item.repo,
+                item.pr_number,
+                &item.head_sha,
+                Some(&item.token),
+            ) {
+                Ok(Some(id)) => {
+                    self.db.confirm_delivery(
+                        &item.repo,
+                        item.pr_number,
+                        &item.head_sha,
+                        &item.token,
+                        id,
+                    )?;
+                    info!(
+                        repo = %item.repo,
+                        pr = item.pr_number,
+                        sha = %item.head_sha,
+                        id,
+                        "Recovered GitHub delivery"
+                    );
+                }
+                Ok(None) => {
+                    warn!(
+                        repo = %item.repo,
+                        pr = item.pr_number,
+                        sha = %item.head_sha,
+                        "Delivery still pending on GitHub. Verify before using kansa resolve."
+                    );
+                    out.unconfirmed.insert((
+                        item.repo.to_lowercase(),
+                        item.pr_number,
+                        item.head_sha,
+                    ));
+                }
+                Err(e) if e.is::<RateLimited>() => return Err(e),
+                Err(e) => {
+                    out.errors += 1;
+                    out.failed_prs
+                        .insert((item.repo.to_lowercase(), item.pr_number));
+                    error!(
+                        repo = %item.repo,
+                        pr = item.pr_number,
+                        sha = %item.head_sha,
+                        error = %format!("{e:#}"),
+                        "Cannot confirm delivery"
+                    );
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn poll_once(&self) -> Result<usize> {
@@ -169,11 +231,17 @@ impl ReviewEngine {
             return Ok(0);
         }
 
-        let mut has_pending = !self.cfg.reviewer.dry_run && self.db.has_pending_deliveries()?;
-        if self.daily_budget_remaining(0)? == Some(0) && !has_pending {
+        let pending = self.reconcile_pending_deliveries()?;
+        let mut errors = pending.errors;
+
+        if self.daily_budget_remaining()? == Some(0) {
             info!(
                 limit = self.cfg.github.max_reviews_per_day,
                 "reached max_reviews_per_day rolling 24h budget; skipping poll"
+            );
+            anyhow::ensure!(
+                errors == 0,
+                "Poll incomplete: {errors} pending delivery check(s) failed. See logs and kansa status --pending."
             );
             return Ok(0);
         }
@@ -183,29 +251,21 @@ impl ReviewEngine {
         info!(count = candidates.len(), "fetched open PR candidates");
 
         let mut reviewed = 0;
-        let mut errors = 0;
         let mut attempts = 0;
         for cand in candidates {
-            let daily_exhausted = self.daily_budget_remaining(attempts)? == Some(0);
-            let poll_exhausted = attempts >= self.cfg.github.max_reviews_per_poll;
-            if daily_exhausted || poll_exhausted {
-                if !has_pending {
-                    if daily_exhausted {
-                        info!(
-                            limit = self.cfg.github.max_reviews_per_day,
-                            "reached max_reviews_per_day rolling 24h budget"
-                        );
-                    } else {
-                        info!(
-                            limit = self.cfg.github.max_reviews_per_poll,
-                            "reached max_reviews_per_poll for this cycle"
-                        );
-                    }
-                    break;
-                }
-                if self.db.pending(&cand.repo, cand.number)?.is_empty() {
-                    continue;
-                }
+            if self.daily_budget_remaining()? == Some(0) {
+                info!(
+                    limit = self.cfg.github.max_reviews_per_day,
+                    "reached max_reviews_per_day rolling 24h budget"
+                );
+                break;
+            }
+            if attempts >= self.cfg.github.max_reviews_per_poll {
+                info!(
+                    limit = self.cfg.github.max_reviews_per_poll,
+                    "reached max_reviews_per_poll for this cycle"
+                );
+                break;
             }
             if cand.updated_at < cutoff {
                 continue;
@@ -228,18 +288,37 @@ impl ReviewEngine {
                 continue;
             }
             if !self.cfg.reviewer.dry_run {
-                if let Err(e) = self.reconcile(&cand.repo, &detail) {
-                    if e.is::<RateLimited>() {
-                        return Err(e);
-                    }
-                    errors += 1;
-                    error!(repo=%cand.repo,pr=detail.number,error=%format!("{e:#}"),"Cannot confirm delivery");
+                let repo_key = cand.repo.to_lowercase();
+                if pending
+                    .failed_prs
+                    .contains(&(repo_key.clone(), detail.number))
+                {
                     continue;
                 }
-                has_pending = self.db.has_pending_deliveries()?;
-            }
-            if daily_exhausted || poll_exhausted {
-                continue;
+                if self
+                    .db
+                    .pending(&cand.repo, detail.number)?
+                    .iter()
+                    .any(|(sha, _)| sha == &detail.head_ref_oid)
+                {
+                    if pending.unconfirmed.contains(&(
+                        repo_key,
+                        detail.number,
+                        detail.head_ref_oid.clone(),
+                    )) {
+                        errors += 1;
+                        error!(
+                            repo = %cand.repo,
+                            pr = detail.number,
+                            sha = %detail.head_ref_oid,
+                            "Delivery pending for {}#{} at {}. No automatic resend. Verify on GitHub before using kansa resolve.",
+                            cand.repo,
+                            detail.number,
+                            detail.head_ref_oid
+                        );
+                    }
+                    continue;
+                }
             }
             if self.db.should_skip(
                 &cand.repo,
@@ -258,7 +337,7 @@ impl ReviewEngine {
                 continue;
             }
 
-            match self.review_pr_detail(&cand.repo, &detail, false, false, &mut attempts) {
+            match self.review_pr_detail(&cand.repo, &detail, false, false, true, &mut attempts) {
                 Ok(did_work) => {
                     if did_work {
                         reviewed += 1;
@@ -314,7 +393,7 @@ impl ReviewEngine {
             return Ok(());
         }
         let mut attempts = 0;
-        self.review_pr_detail(repo, &detail, dry_run, force, &mut attempts)?;
+        self.review_pr_detail(repo, &detail, dry_run, force, false, &mut attempts)?;
         Ok(())
     }
 
@@ -366,6 +445,7 @@ impl ReviewEngine {
         detail: &PrDetail,
         cli_dry_run: bool,
         force: bool,
+        automatic: bool,
         attempts: &mut usize,
     ) -> Result<bool> {
         anyhow::ensure!(
@@ -425,13 +505,22 @@ impl ReviewEngine {
             &detail.head_ref_oid,
         )?;
 
-        *attempts += 1;
-        if !dry_run {
-            self.db
-                .record_review_attempt(repo, detail.number, &detail.head_ref_oid)?;
-        }
-        let mut decision =
-            self.analyze(repo, detail, &diff, DiffMap::parse(&diff), worktree.path())?;
+        let record_budget = automatic || !dry_run;
+        let mut decision = self.analyze_inner(
+            repo,
+            detail,
+            &diff,
+            DiffMap::parse(&diff),
+            worktree.path(),
+            || {
+                if record_budget {
+                    self.db
+                        .record_review_attempt(repo, detail.number, &detail.head_ref_oid)?;
+                }
+                *attempts += 1;
+                Ok(())
+            },
+        )?;
         drop(worktree);
         let previous = if !force && self.cfg.reviewer.suppress_repeats {
             self.db.previous(repo, detail.number)?
@@ -677,6 +766,18 @@ impl ReviewEngine {
         diff_map: DiffMap,
         path: &Path,
     ) -> Result<Decision> {
+        self.analyze_inner(repo, detail, diff, diff_map, path, || Ok(()))
+    }
+
+    fn analyze_inner(
+        &self,
+        repo: &str,
+        detail: &PrDetail,
+        diff: &str,
+        diff_map: DiffMap,
+        path: &Path,
+        on_model_start: impl FnOnce() -> Result<()>,
+    ) -> Result<Decision> {
         // Write diff inside the ephemeral worktree so read-only CLI tools can read it without extra dir flags.
         let kansa_dir = path.join(".kansa");
         fs::create_dir(&kansa_dir)
@@ -706,6 +807,8 @@ impl ReviewEngine {
             timeout_secs: plan.stage_timeouts_secs[0],
             custom_command: cfg.custom_command.clone(),
         };
+
+        on_model_start()?;
 
         info!(
             repo,
