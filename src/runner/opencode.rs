@@ -37,6 +37,8 @@ pub(super) fn run(
 struct Event {
     #[serde(rename = "type")]
     kind: String,
+    #[serde(rename = "sessionID")]
+    session_id: Option<String>,
     part: Option<super::Object<Part>>,
 }
 
@@ -49,7 +51,9 @@ struct Part {
 }
 
 fn final_message(raw: &str) -> Result<String> {
+    let mut started = std::collections::HashSet::new();
     let mut active = String::new();
+    let mut session = None;
     let mut text = String::new();
     let mut finish = None;
     for (index, line) in raw.lines().enumerate() {
@@ -58,6 +62,12 @@ fn final_message(raw: &str) -> Result<String> {
         }
         let super::Object(event): super::Object<Event> = serde_json::from_str(line)
             .map_err(|_| anyhow::anyhow!("Invalid OpenCode event on line {}", index + 1))?;
+        if let Some(id) = event.session_id {
+            ensure!(
+                session.get_or_insert_with(|| id.clone()) == &id,
+                "Mixed OpenCode sessions"
+            );
+        }
         let kind = event.kind.as_str();
         match kind {
             "error" => bail!("OpenCode reported an error"),
@@ -69,6 +79,14 @@ fn final_message(raw: &str) -> Result<String> {
                     .filter(|s| !s.is_empty())
                     .context("Missing OpenCode message ID")?;
                 if kind == "step_start" {
+                    ensure!(
+                        active.is_empty() || finish.is_some(),
+                        "Incomplete OpenCode step"
+                    );
+                    ensure!(
+                        started.insert(id.to_owned()),
+                        "Duplicate OpenCode step start"
+                    );
                     active = id.to_owned();
                     text.clear();
                     finish = None;
@@ -113,6 +131,18 @@ mod tests {
 {"type":"step_finish","part":{"messageID":"b","reason":"stop"}}
 {"type":"text","part":{"messageID":"b","text":"view"}}"#;
         assert_eq!(final_message(events).unwrap(), "review");
+        let interrupted = events.replace(
+            r#"{"type":"step_finish","part":{"messageID":"a","reason":"tool-calls"}}"#,
+            "",
+        );
+        assert!(final_message(&interrupted).is_err());
+        let mixed = events
+            .replace(r#"{"type":"text""#, r#"{"sessionID":"a","type":"text""#)
+            .replace(
+                r#"{"type":"step_start""#,
+                r#"{"sessionID":"b","type":"step_start""#,
+            );
+        assert!(final_message(&mixed).is_err());
         for suffix in [
             r#"{"type":"error"}"#,
             r#"{"type":"error","type":"tool_use"}"#,
@@ -121,6 +151,9 @@ mod tests {
 {"type":"text","part":{"messageID":"c","text":"draft"}}
 {"type":"step_finish","part":{"messageID":"c","reason":"tool-calls"}}
 {"type":"step_finish","part":{"messageID":"c","reason":"stop"}}"#,
+            r#"{"type":"step_start","part":{"messageID":"b"}}
+{"type":"text","part":{"messageID":"b","text":"replacement"}}
+{"type":"step_finish","part":{"messageID":"b","reason":"stop"}}"#,
             "garbage",
             r#"{"type":"step_start","part":{"messageID":"c"}}
 {"type":"text","part":{"messageID":"c","text":"partial"}}
