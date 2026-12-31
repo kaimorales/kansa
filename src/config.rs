@@ -235,6 +235,15 @@ impl Config {
         path: Option<&Path>,
         mode: Option<ReviewMode>,
     ) -> Result<(Self, PathBuf)> {
+        let lab_modes = std::env::var("KANSA_LAB_MODES").as_deref() == Ok("1");
+        Self::load_with_options(path, mode, lab_modes)
+    }
+
+    fn load_with_options(
+        path: Option<&Path>,
+        mode: Option<ReviewMode>,
+        lab_modes: bool,
+    ) -> Result<(Self, PathBuf)> {
         let cfg_path = path.map(PathBuf::from).unwrap_or_else(default_config_path);
         let raw = fs::read_to_string(&cfg_path).with_context(|| {
             format!(
@@ -312,7 +321,7 @@ impl Config {
             || r.second_model.is_some()
             || cfg.escalation.enabled;
         // Preserve explicitly configured routing. Historical presets remain reproducible in the lab.
-        cfg.reviewer.mode = if std::env::var("KANSA_LAB_MODES").as_deref() == Ok("1") {
+        cfg.reviewer.mode = if lab_modes {
             requested.or_else(|| (!custom).then_some(ReviewMode::Standard))
         } else {
             if matches!(requested, Some(ReviewMode::Verified | ReviewMode::Deep)) {
@@ -552,7 +561,7 @@ mod tests {
             let path = tmp.path().join(backend);
             Config::write_example(Some(&path), false, None, None, Some(backend)).unwrap();
             for mode in [ReviewMode::Standard, ReviewMode::Verified, ReviewMode::Deep] {
-                let (cfg, _) = Config::load_with_mode(Some(&path), Some(mode)).unwrap();
+                let (cfg, _) = Config::load_with_options(Some(&path), Some(mode), false).unwrap();
                 assert_eq!(cfg.reviewer.mode, Some(ReviewMode::Standard));
                 assert!(!cfg.reviewer.verify_all());
                 assert!(cfg.reviewer.peer().is_none());
@@ -578,14 +587,14 @@ mod tests {
         ] {
             fs::write(&path, format!("[github]\nowners=['test']\n[reviewer]\nbackend='codex'\nmodel='one'\n{setting}")).unwrap();
             for mode in [ReviewMode::Standard, ReviewMode::Verified, ReviewMode::Deep] {
-                let err = Config::load_with_mode(Some(&path), Some(mode)).unwrap_err();
+                let err = Config::load_with_options(Some(&path), Some(mode), false).unwrap_err();
                 assert!(err.to_string().contains("legacy mode"), "{setting}: {err}");
             }
         }
         // An explicit judge still checks empty reviews after migration.
         fs::write(&path, "[github]\nowners=['test']\n[reviewer]\nbackend='codex'\nmodel='one'\njudge_model='sol'\njudge_effort='high'\n").unwrap();
         for mode in [ReviewMode::Standard, ReviewMode::Verified, ReviewMode::Deep] {
-            let (cfg, _) = Config::load_with_mode(Some(&path), Some(mode)).unwrap();
+            let (cfg, _) = Config::load_with_options(Some(&path), Some(mode), false).unwrap();
             assert_eq!(cfg.reviewer.mode, Some(ReviewMode::Standard));
             assert!(cfg.reviewer.verify_on_empty());
         }

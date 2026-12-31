@@ -19,7 +19,8 @@ class ReviewTests(unittest.TestCase):
         self.root = Path(tmp.name).resolve()
         self.repo = self.root / "work tree"
         self.repo.mkdir()
-        self.env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+        self.env = dict(os.environ, KANSA_LAB_MODES="0",
+                        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                         GIT_ALLOW_PROTOCOL="file", FIXTURE=str(self.root))
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.name", "Example")
