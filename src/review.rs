@@ -704,7 +704,13 @@ impl ReviewEngine {
             if !output.traces.is_empty() {
                 esc_prompt.push_str(&crate::panel::focus(&plan.checks));
             }
-            match session.review(&esc_spec, &esc_prompt, "escalation-prompt.md", &plan.checks) {
+            match session.verify(
+                &esc_spec,
+                &esc_prompt,
+                "escalation-prompt.md",
+                &plan.checks,
+                &output,
+            ) {
                 Ok(esc_out) => {
                     output = esc_out;
                     escalated = true;
@@ -735,6 +741,11 @@ impl ReviewEngine {
             self.cfg.reviewer.min_confidence,
         );
 
+        if !decision.pruned.is_empty() {
+            warn!(repo, pr = detail.number, pruned = decision.pruned.len(),
+                serious = decision.pruned.iter().filter(|p| matches!(p.finding.severity.as_str(), "high" | "critical")).count(),
+                "Verifier withheld candidates. Inspect the local review before relying on the verdict.");
+        }
         decision.mode = self.cfg.reviewer.mode;
         decision.validate_sources(&self.cfg.github.git_bin, path, &diff_map);
         Ok(decision)

@@ -616,7 +616,7 @@ fn paired_verification_blinds_and_deduplicates_evidence_without_losing_distinct_
     }
     let out = success(check(dir, &[]));
     assert_eq!(out["items"], json!([]));
-    assert_eq!(out["verdict"], "approve");
+    assert_eq!(out["verdict"], "comment");
     assert_eq!(
         fs::read_to_string(dir.join("verifier")).unwrap().trim(),
         "first"
@@ -1185,8 +1185,14 @@ fn verified_mode_sorts_deduplicates_and_blinds_proposals_for_the_judge() {
     assert!(!dir.join("second.called").exists());
     assert!(dir.join("judge.called").exists());
     assert_eq!(out["summary"], "judge private summary");
-    assert_eq!(out["verdict"], "approve");
+    assert_eq!(out["verdict"], "comment");
     assert_eq!(out["items"], json!([]));
+    assert_eq!(out["pruned"].as_array().unwrap().len(), 2);
+    assert_eq!(out["pruned"][1]["finding"]["severity"], "high");
+    assert!(out["pruned"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("No disposition"));
 
     let evidence_raw = fs::read_to_string(dir.join("evidence")).unwrap();
     let evidence: Value = serde_json::from_str(&evidence_raw).unwrap();
@@ -1348,4 +1354,51 @@ fn verified_mode_supports_separate_judge_model_and_effort() {
     // 0.60 confidence survives verified mode's 0.50 default threshold.
     assert_eq!(out["items"].as_array().unwrap().len(), 1);
     assert!(out["items"][0]["withheld"].is_null());
+}
+
+#[test]
+fn rejected_claims_stay_local_even_when_the_final_count_is_unchanged() {
+    let tmp = fixture(None);
+    let dir = tmp.path();
+    let claim = |title: &str| json!({"path":"rates.py","line":2,"title":title,"body":"Check rates","confidence":0.98,"severity":"high"});
+    fs::write(
+        dir.join("prompt.md.json"),
+        json!({"summary":"lead","verdict":"request_changes","findings":[claim("A"),claim("B")]})
+            .to_string(),
+    )
+    .unwrap();
+    let mut verified = json!({"summary":"checked","verdict":"comment","findings":[claim("renamed B"),claim("other")],
+        "dispositions":[{"candidate":2,"finding":1,"reason":""},{"candidate":1,"finding":0,"reason":"The caller rounds before conversion."}]});
+    let run = |v: &Value| {
+        fs::write(dir.join("judge.md.json"), v.to_string()).unwrap();
+        check(dir, &["--mode", "verified"])
+    };
+    let result = success(run(&verified));
+    assert_eq!(result["items"].as_array().unwrap().len(), 2);
+    assert_eq!(result["pruned"].as_array().unwrap().len(), 1);
+    assert_eq!(result["pruned"][0]["finding"], claim("A"));
+    assert_eq!(
+        result["pruned"][0]["reason"],
+        verified["dispositions"][1]["reason"]
+    );
+    assert_eq!(
+        schema(dir, "judge.md")["properties"]["dispositions"]["minItems"],
+        2
+    );
+    assert!(schema(dir, "prompt.md")["properties"]
+        .get("dispositions")
+        .is_none());
+    for (field, bad) in [
+        ("candidate", json!(2)),
+        ("candidate", json!(0)),
+        ("finding", json!(3)),
+        ("reason", json!(" ")),
+    ] {
+        let mut invalid = verified.clone();
+        invalid["dispositions"][1][field] = bad;
+        assert!(!run(&invalid).status.success());
+    }
+    verified["dispositions"][1]["finding"] = json!(1);
+    verified["dispositions"][1]["reason"] = json!("");
+    assert!(success(run(&verified)).get("pruned").is_none());
 }

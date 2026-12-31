@@ -42,6 +42,10 @@ pub const REVIEW_JSON_SCHEMA: &str = r#"{
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewOutput {
+    #[serde(default, skip_serializing, deserialize_with = "dispositions")]
+    pub dispositions: Option<Vec<crate::panel::audit::Disposition>>,
+    #[serde(skip)]
+    pub pruned: Vec<crate::panel::audit::Pruned>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -105,6 +109,12 @@ fn objects<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 ) -> Result<Vec<T>, D::Error> {
     let rows = Vec::<Object<T>>::deserialize(de)?;
     Ok(rows.into_iter().map(|Object(row)| row).collect())
+}
+
+fn dispositions<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<Vec<crate::panel::audit::Disposition>>, D::Error> {
+    objects(de).map(Some)
 }
 
 fn questions<'de, D: serde::Deserializer<'de>>(
@@ -448,9 +458,15 @@ fn decode(raw: &str) -> Result<ReviewOutput> {
                     s.to_ascii_lowercase().as_str(),
                     "success" | "ok" | "completed"
                 ))
-            && !["summary", "verdict", "findings", "questions"]
-                .iter()
-                .any(|k| env.extra.contains_key(*k)),
+            && ![
+                "summary",
+                "verdict",
+                "findings",
+                "questions",
+                "dispositions"
+            ]
+            .iter()
+            .any(|k| env.extra.contains_key(*k)),
         "Reviewer returned an unsuccessful or ambiguous result"
     );
     // Claude may also include a prose result alongside structured_output.
