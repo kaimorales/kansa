@@ -135,12 +135,37 @@ impl Session<'_> {
         ask: bool,
         previous: Option<&ReviewOutput>,
     ) -> Result<ReviewOutput> {
+        let candidates = previous.map_or(0, |r| r.findings.len());
+        let mut out = self.request(spec, prompt, file, checks, ask, candidates)?;
+        ensure!(
+            candidates > 0 || out.dispositions.is_none(),
+            "Unexpected candidate dispositions"
+        );
+        if let Some(previous) = previous {
+            let stage = if file == "judge.md" {
+                "verification"
+            } else {
+                "escalation"
+            };
+            crate::panel::audit::reconcile(previous, &mut out, stage)?;
+        }
+        Ok(out)
+    }
+
+    fn request(
+        &self,
+        spec: &RunnerSpec,
+        prompt: &str,
+        file: &str,
+        checks: &[Investigation],
+        ask: bool,
+        candidates: usize,
+    ) -> Result<ReviewOutput> {
         let prompt_file = self.path.join(".kansa").join(file);
         let tracing = self.mode != Mode::Off && !checks.is_empty();
         let names: Vec<_> = checks.iter().map(|c| c.name).collect();
         let mut request = prompt.to_owned();
         let schema_file = prompt_file.with_extension("schema.json");
-        let candidates = previous.map_or(0, |r| r.findings.len());
         let active_schema = if tracing || ask || candidates > 0 {
             let mut value: serde_json::Value = if tracing {
                 request.push_str(&format!(
@@ -202,13 +227,6 @@ impl Session<'_> {
             out.questions.is_some() == ask,
             "Missing or unexpected adaptive questions"
         );
-        ensure!(
-            candidates > 0 || out.dispositions.is_none(),
-            "Unexpected candidate dispositions"
-        );
-        if let Some(previous) = previous {
-            crate::panel::audit::reconcile(previous, &mut out, stage)?;
-        }
         if !tracing {
             ensure!(out.traces.is_empty(), "Unexpected review examples");
             return Ok(out);

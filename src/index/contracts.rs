@@ -18,6 +18,7 @@ struct Pair {
     deletion_only: bool,
     test: bool,
     caller_changed: bool,
+    ordinary_edit: bool,
     name: String,
     provider: usize,
     caller: usize,
@@ -76,6 +77,7 @@ impl Pairs {
         diff: &DiffMap,
         (caller, r): (usize, &Reference),
         (provider, d): (usize, &Definition),
+        returns: &[(u32, u32)],
     ) {
         if caller == provider || d.name.len() < 4 || r.caller.as_ref() == Some(&d.name) {
             return;
@@ -106,8 +108,24 @@ impl Pairs {
             .edited
             .get(changed)
             .is_some_and(|v| v.binary_search(&edit).is_ok());
+        // An added property can be far from the return keyword. Prefer its
+        // unchanged consumer over routine edits in a crowded evidence budget.
+        let shape_edit = (!caller_changed)
+            .then(|| {
+                let first = returns.partition_point(|&(start, _)| start < d.start);
+                returns[first..]
+                    .iter()
+                    .take_while(|&&(start, _)| start <= d.end)
+                    .find_map(|&(start, end)| {
+                        let i = lines.partition_point(|&n| n < start);
+                        lines.get(i).copied().filter(|&n| n <= end)
+                    })
+            })
+            .flatten();
         // Prefer the observable return over a declaration or a formatting edit.
-        let edit = if caller_changed || deletion_only {
+        let edit = if let Some(n) = shape_edit {
+            n
+        } else if caller_changed || deletion_only {
             edit
         } else {
             lines
@@ -125,6 +143,7 @@ impl Pairs {
             deletion_only,
             test,
             caller_changed,
+            ordinary_edit: shape_edit.is_none(),
             name: d.name.clone(),
             provider,
             caller,
@@ -206,7 +225,12 @@ impl Pairs {
                 } else {
                     "definition"
                 };
-                let header = format!("\n{} ({side} edited)", p.name);
+                let follow = if p.ordinary_edit {
+                    ""
+                } else {
+                    " · Trace returned fields through unchanged readers, forwarding, cache keys and stored versions."
+                };
+                let header = format!("\n{} ({side} edited){follow}", p.name);
                 let cost = header.len() + a.len() + b.len() + 6;
                 if cost > remaining {
                     continue;

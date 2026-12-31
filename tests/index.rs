@@ -1087,3 +1087,33 @@ fn deletion_leads_fill_spare_slots_after_explicit_edits() {
     }
     assert!(!plan.contains("alpha (definition edited)"), "{plan}");
 }
+
+#[test]
+fn unchanged_readers_of_a_changed_return_shape_survive_a_crowded_plan() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let store = tempfile::tempdir().unwrap();
+    git(root, &["init", "-b", "main"]);
+    let initial = "export function alpha(x) { return x + 1; }\nexport function bravo(x) { return x + 1; }\nexport function delta(x) { return x + 1; }\nexport function ledger(cost) {\n  return {\n    cost,\n    tax: 1,\n    paid: true,\n    fees: 2,\n  };\n}\n";
+    fs::write(root.join("ledger.js"), initial).unwrap();
+    fs::write(root.join("reader.js"), "import {alpha, bravo, delta, ledger} from './ledger.js';\nexport function read(x) {\n  const { cost } = ledger(x);\n  return { cost, total: alpha(x) + bravo(x) + delta(x) };\n}\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "Read ledger"]);
+    git(root, &["switch", "-c", "feature"]);
+    fs::write(
+        root.join("ledger.js"),
+        initial
+            .replace("+ 1", "+ 2")
+            .replace("fees: 2,", "fees: 2,\n    energy: 7,"),
+    )
+    .unwrap();
+    git(root, &["commit", "-am", "Return energy"]);
+    for _ in 0..2 {
+        let plan = explain(root, store.path(), "");
+        let (_, links) = plan.split_once("Cross-file contracts").unwrap();
+        assert!(links.contains("ledger (definition edited)"), "{links}");
+        assert!(links.contains("const { cost } = ledger(x)"), "{links}");
+        assert!(links.contains("energy: 7"), "{links}");
+        assert!(links.contains("stored versions"), "{links}");
+    }
+}
