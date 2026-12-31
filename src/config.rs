@@ -71,6 +71,7 @@ pub enum BackendKind {
     Agy,
     Codex,
     Claude,
+    Opencode,
     Custom,
 }
 
@@ -329,8 +330,8 @@ impl Config {
             let r = &cfg.reviewer;
             anyhow::ensure!(
                 r.backend != BackendKind::Custom && !r.model.trim().is_empty() && r.model == r.model.trim()
-                    && (r.model != "default" || matches!(r.backend, BackendKind::Codex | BackendKind::Claude)),
-                "deep mode needs a named CLI backend and a model (Codex and Claude also accept default)"
+                    && (r.model != "default" || matches!(r.backend, BackendKind::Codex | BackendKind::Claude | BackendKind::Opencode)),
+                "deep mode needs a named CLI backend and a model (Codex, Claude and OpenCode also accept default)"
             );
         }
         if let Some(model) = &cfg.reviewer.second_model {
@@ -376,6 +377,7 @@ impl Config {
         ] {
             if parsed.get(name).and_then(|v| v.get("bin")).is_none() {
                 match backend {
+                    BackendKind::Opencode => *bin = "opencode".into(),
                     BackendKind::Claude => *bin = "claude".into(),
                     BackendKind::Codex => *bin = "codex".into(),
                     _ => {}
@@ -428,7 +430,7 @@ impl Config {
         let backend = backend.unwrap_or("agy");
         let model = match backend {
             "codex" => "model = \"gpt-6.2-astra\"\neffort = \"high\"\nmode = \"standard\"\njudge_model = \"gpt-6.2-sol\"\njudge_effort = \"high\"",
-            "claude" => r#"model = "default""#,
+            "claude" | "opencode" => r#"model = "default""#,
             "agy" => "model = \"gemini-helium\"\neffort = \"xhigh\"",
             _ => anyhow::bail!("Unknown backend"),
         };
@@ -534,7 +536,7 @@ mod tests {
     #[test]
     fn starter_configs_accept_each_budget_without_edits() {
         let tmp = tempfile::tempdir().unwrap();
-        for backend in ["codex", "claude", "agy"] {
+        for backend in ["codex", "claude", "agy", "opencode"] {
             let path = tmp.path().join(backend);
             Config::write_example(Some(&path), false, None, None, Some(backend)).unwrap();
             for mode in [ReviewMode::Standard, ReviewMode::Verified, ReviewMode::Deep] {

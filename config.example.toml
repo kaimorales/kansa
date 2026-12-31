@@ -53,7 +53,8 @@ git_bin = "git"
 data_dir = ""
 
 [reviewer]
-# Backend: "agy" | "codex" | "claude" | "custom"
+# Backend: "agy" | "codex" | "claude" | "opencode" | "custom"
+# OpenCode uses model = "default" or a provider/model#variant identifier.
 backend = "agy"
 
 # Path to the CLI binary (e.g. "agy" or full path on Windows).
