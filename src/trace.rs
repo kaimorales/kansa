@@ -162,7 +162,7 @@ impl Session<'_> {
             parsed = response.is_ok(),
             "reviewer call finished"
         );
-        let mut out = response.map_err(|err| {
+        let (mut out, raw) = response.map_err(|err| {
             use crate::config::EXTENDED_TIMEOUT_SECS;
             let timeout = err
                 .downcast_ref::<std::io::Error>()
@@ -179,15 +179,24 @@ impl Session<'_> {
             };
             err.context(hint)
         })?;
-        ensure!(
-            out.questions.is_some() == ask,
-            "Missing or unexpected adaptive questions"
-        );
+        let invalid = |error| crate::runner::invalid_response(spec, &raw, error);
+        if out.questions.is_some() != ask {
+            return Err(invalid(anyhow::anyhow!(
+                "Missing or unexpected adaptive questions"
+            )));
+        }
+        if let Some(questions) = &out.questions {
+            crate::adaptive::validate(questions, self.diff).map_err(invalid)?;
+        }
         if !tracing {
-            ensure!(out.traces.is_empty(), "Unexpected review examples");
+            if !out.traces.is_empty() {
+                return Err(invalid(anyhow::anyhow!(
+                    "Unexpected review examples in traces"
+                )));
+            }
             return Ok(out);
         }
-        validate(&out, &names, |e| self.cited(e))?;
+        validate(&out, &names, |e| self.cited(e)).map_err(invalid)?;
         // A prose mismatch alone does not establish a defect. Withhold a clean
         // result until the same observable can be compared without guessing.
         for example in &mut out.traces {
@@ -232,20 +241,21 @@ impl Session<'_> {
 fn validate(out: &ReviewOutput, names: &[&str], cited: impl Fn(&str) -> bool) -> Result<()> {
     ensure!(
         out.traces.len() == names.len(),
-        "Expected one example per assigned check"
+        "traces: Expected one example per assigned check"
     );
     for name in names {
-        let t = out
+        let (i, t) = out
             .traces
             .iter()
-            .find(|t| t.check == *name)
+            .enumerate()
+            .find(|(_, t)| t.check == *name)
             .context("Missing or duplicate review example")?;
-        for s in [
-            &t.input,
-            &t.intermediate,
-            &t.expected,
-            &t.observed,
-            &t.evidence,
+        for (field, s) in [
+            ("input", &t.input),
+            ("intermediate", &t.intermediate),
+            ("expected", &t.expected),
+            ("observed", &t.observed),
+            ("evidence", &t.evidence),
         ] {
             ensure!(
                 !s.trim().is_empty()
@@ -253,22 +263,26 @@ fn validate(out: &ReviewOutput, names: &[&str], cited: impl Fn(&str) -> bool) ->
                     && !s
                         .chars()
                         .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r')),
-                "Invalid field in {name} example"
+                "traces[{i}].{field}: Invalid field in {name} example"
             );
         }
         ensure!(
             !t.evidence.chars().any(char::is_control) && cited(&t.evidence),
-            "Unverified source location in {name} example"
+            "traces[{i}].evidence: Unverified source location in {name} example"
         );
         if t.outcome == Outcome::Fails {
             ensure!(
-                (1..=out.findings.len()).contains(&t.finding) && t.observed != t.expected,
-                "Missing or inconsistent finding for {name}"
+                (1..=out.findings.len()).contains(&t.finding),
+                "traces[{i}].finding: Missing or inconsistent finding for {name}"
+            );
+            ensure!(
+                t.observed != t.expected,
+                "traces[{i}].observed: must differ from expected for a failing example"
             );
         } else {
             ensure!(
                 t.finding == 0,
-                "Non-failing example links a finding for {name}"
+                "traces[{i}].finding: Non-failing example links a finding for {name}"
             );
         }
     }
