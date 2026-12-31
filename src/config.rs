@@ -207,8 +207,11 @@ pub fn default_data_dir() -> PathBuf {
 pub const EXTENDED_TIMEOUT_SECS: u64 = 900;
 
 impl ReviewerConfig {
-    pub fn call_timeout_secs(&self, effort: Option<&str>) -> u64 {
-        let extended = self.mode == Some(ReviewMode::Deep) || effort == Some("xhigh");
+    pub fn call_timeout_secs(&self, effort: Option<&str>, large_diff: bool) -> u64 {
+        let extended = large_diff
+            || self.backend == BackendKind::Custom
+            || self.mode == Some(ReviewMode::Deep)
+            || effort == Some("xhigh");
         self.timeout_secs
             .unwrap_or(if extended { EXTENDED_TIMEOUT_SECS } else { 300 })
     }
@@ -450,7 +453,7 @@ bin = "{backend}"
 {model}
 
 {mode_comment}
-# Per call: 300 seconds by default, 900 for xhigh or Deep. Uncomment to override.
+# Per call: 300 seconds by default, 900 for large diffs, custom commands, xhigh or Deep. Uncomment to override.
 # timeout_secs = 900
 # Set true to preview automatic reviews without posting to GitHub.
 dry_run = false

@@ -77,7 +77,9 @@ effort = "xhigh"
 # Automatically step primary effort from high to xhigh on large diffs (>=10 files or >30 KB).
 adaptive_effort = false
 
-# Each call gets 300 seconds, or 900 at xhigh effort or in Deep mode.
+# Each call gets 300 seconds, or 900 for custom commands, xhigh, Deep,
+# or diffs with 10+ files, 500+ changed lines or over 30,000 bytes.
+# Match any wrapper timeout to this limit. Progress logs go to stderr every 30s.
 # Uncomment to set a fixed limit for all reviewer calls, including verification.
 # timeout_secs = 900
 
