@@ -453,3 +453,1026 @@ fn review_help_has_no_presets() {
         assert!(!help.contains("--mode") && !help.contains("verified") && !help.contains("deep"));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn daily_review_cap_stops_automatic_polls_but_allows_manual_reviews() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let git = |args: &[&str]| {
+        let r = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        String::from_utf8(r.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-b", "main"]);
+    fs::create_dir(dir.join("src")).unwrap();
+    let code = format!(
+        "{}  return retry(async () => {{\n    const key = randomUUID();\n    const response = await charge(order, key);\n    if (!response.ok) return null;\n    return response.receipt;\n  }});",
+        "\n".repeat(36)
+    );
+    fs::write(dir.join("src/checkout.ts"), code).unwrap();
+    git(&["add", "src/checkout.ts"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=local@example.org",
+        "commit",
+        "-m",
+        "base",
+    ]);
+    let base = git(&["rev-parse", "HEAD"]);
+    fs::write(dir.join("flag"), "1").unwrap();
+    git(&["add", "flag"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=local@example.org",
+        "commit",
+        "-m",
+        "pr41",
+    ]);
+    let head41 = git(&["rev-parse", "HEAD"]);
+    git(&["update-ref", "refs/pull/41/head", &head41]);
+    git(&["reset", "--hard", &base]);
+    fs::write(dir.join("flag"), "2").unwrap();
+    git(&["add", "flag"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=local@example.org",
+        "commit",
+        "-m",
+        "pr42",
+    ]);
+    let head42 = git(&["rev-parse", "HEAD"]);
+    git(&["update-ref", "refs/pull/42/head", &head42]);
+
+    let now = chrono::Utc::now();
+    let t42 = now.to_rfc3339();
+    let t41 = (now - chrono::Duration::minutes(5)).to_rfc3339();
+    fs::write(
+        dir.join("repos.json"),
+        r#"[{"data":{"repositoryOwner":{"repositories":{"nodes":[{"nameWithOwner":"example/store","isFork":false,"isArchived":false}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}]"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("search.json"),
+        serde_json::json!([{
+            "total_count": 2,
+            "incomplete_results": false,
+            "items": [
+                {"repository_url":"https://api.github.com/repos/example/store","number":42,"draft":false,"updated_at":t42,"user":{"login":"alice"}},
+                {"repository_url":"https://api.github.com/repos/example/store","number":41,"draft":false,"updated_at":t41,"user":{"login":"alice"}}
+            ]
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("pr41.json"),
+        serde_json::json!({"number":41,"title":"PR 41","headRefName":"b41","headRefOid":head41,"baseRefName":"main","baseRefOid":base,"state":"OPEN","isCrossRepository":false}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("pr42.json"),
+        serde_json::json!({"number":42,"title":"PR 42","headRefName":"b42","headRefOid":head42,"baseRefName":"main","baseRefOid":base,"state":"OPEN","isCrossRepository":false}).to_string(),
+    )
+    .unwrap();
+    fs::write(dir.join("diff"), include_str!("../examples/payment.diff")).unwrap();
+    fs::write(
+        dir.join("output"),
+        r#"{"summary":"Clean.","verdict":"approve","findings":[]}"#,
+    )
+    .unwrap();
+
+    let gh = dir.join("gh-fixture");
+    fs::write(
+        &gh,
+        r#"#!/bin/sh
+set -eu
+case "$1 $2" in
+ "api graphql") echo gql >> "$FIX/gql_calls"; cat "$FIX/repos.json";;
+ "api --method")
+  if [ "$3" = "GET" ]; then
+    cat "$FIX/search.json"
+  else
+    echo '{"id":99,"commit_id":"unused","state":"COMMENTED"}'
+  fi;;
+ "pr view") cat "$FIX/pr$3.json";;
+ "pr diff") cat "$FIX/diff";;
+ "repo clone") git clone --bare "$FIX" "$4";;
+ "api --paginate") echo '[[]]';;
+ "review agent") echo run >> "$FIX/calls"; cat "$FIX/output";;
+ *) exit 2;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let cfg = dir.join("config.toml");
+    fs::write(
+        &cfg,
+        format!(
+            r#"[github]
+owners=["example"]
+only_repos=["example/store"]
+seed_existing_on_first_run=false
+max_reviews_per_poll=3
+max_reviews_per_day=1
+gh_bin={gh:?}
+[storage]
+data_dir={:?}
+[reviewer]
+backend="custom"
+model="fixture"
+custom_command=[{gh:?},"review","agent"]
+"#,
+            dir.join("data")
+        ),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        let out = cli()
+            .env("FIX", dir)
+            .arg("--config")
+            .arg(&cfg)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // First automatic poll reviews only PR #42 and stops at the daily cap of 1.
+    run(&["once"]);
+    assert_eq!(
+        fs::read_to_string(dir.join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("gql_calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    let st = run(&["status"]);
+    assert!(st.contains("Budget: 1/1 reviews in last 24h"), "{st}");
+
+    // Second automatic poll short-circuits without calling GitHub or the model.
+    run(&["once"]);
+    assert_eq!(
+        fs::read_to_string(dir.join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("gql_calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    // Explicit manual review is not blocked by max_reviews_per_day, and still counts toward usage.
+    run(&["review", "example/store#41"]);
+    assert_eq!(
+        fs::read_to_string(dir.join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    let st2 = run(&["status"]);
+    assert!(st2.contains("Budget: 2/1 reviews in last 24h"), "{st2}");
+}
+
+#[cfg(unix)]
+#[test]
+fn automatic_dry_run_respects_daily_review_cap_across_polls() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let git = |args: &[&str]| {
+        let r = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        String::from_utf8(r.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-b", "main"]);
+    fs::create_dir(dir.join("src")).unwrap();
+    let code = format!(
+        "{}  return retry(async () => {{\n    const key = randomUUID();\n    const response = await charge(order, key);\n    if (!response.ok) return null;\n    return response.receipt;\n  }});",
+        "\n".repeat(36)
+    );
+    fs::write(dir.join("src/checkout.ts"), code).unwrap();
+    git(&["add", "src/checkout.ts"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=local@example.org",
+        "commit",
+        "-m",
+        "base",
+    ]);
+    let base = git(&["rev-parse", "HEAD"]);
+    fs::write(dir.join("flag"), "1").unwrap();
+    git(&["add", "flag"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=local@example.org",
+        "commit",
+        "-m",
+        "pr42",
+    ]);
+    let head42 = git(&["rev-parse", "HEAD"]);
+    git(&["update-ref", "refs/pull/42/head", &head42]);
+
+    let now = chrono::Utc::now().to_rfc3339();
+    fs::write(
+        dir.join("repos.json"),
+        r#"[{"data":{"repositoryOwner":{"repositories":{"nodes":[{"nameWithOwner":"example/store","isFork":false,"isArchived":false}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}]"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("search.json"),
+        serde_json::json!([{
+            "total_count": 1,
+            "incomplete_results": false,
+            "items": [
+                {"repository_url":"https://api.github.com/repos/example/store","number":42,"draft":false,"updated_at":now,"user":{"login":"alice"}}
+            ]
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("pr42.json"),
+        serde_json::json!({"number":42,"title":"PR 42","headRefName":"b42","headRefOid":head42,"baseRefName":"main","baseRefOid":base,"state":"OPEN","isCrossRepository":false}).to_string(),
+    )
+    .unwrap();
+    fs::write(dir.join("diff"), include_str!("../examples/payment.diff")).unwrap();
+    fs::write(
+        dir.join("output"),
+        r#"{"summary":"Clean.","verdict":"approve","findings":[]}"#,
+    )
+    .unwrap();
+
+    let gh = dir.join("gh-fixture");
+    fs::write(
+        &gh,
+        r#"#!/bin/sh
+set -eu
+case "$1 $2" in
+ "api graphql") echo gql >> "$FIX/gql_calls"; cat "$FIX/repos.json";;
+ "api --method") cat "$FIX/search.json";;
+ "pr view") cat "$FIX/pr$3.json";;
+ "pr diff") cat "$FIX/diff";;
+ "repo clone") git clone --bare "$FIX" "$4";;
+ "api --paginate") echo '[[]]';;
+ "review agent") echo run >> "$FIX/calls"; cat "$FIX/output";;
+ *) exit 2;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let cfg = dir.join("config.toml");
+    fs::write(
+        &cfg,
+        format!(
+            r#"[github]
+owners=["example"]
+only_repos=["example/store"]
+seed_existing_on_first_run=false
+max_reviews_per_poll=3
+max_reviews_per_day=1
+gh_bin={gh:?}
+[storage]
+data_dir={:?}
+[reviewer]
+backend="custom"
+model="fixture"
+dry_run=true
+custom_command=[{gh:?},"review","agent"]
+"#,
+            dir.join("data")
+        ),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        let out = cli()
+            .env("FIX", dir)
+            .arg("--config")
+            .arg(&cfg)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // First automatic dry-run poll invokes the model once and persists budget usage.
+    run(&["once"]);
+    assert_eq!(
+        fs::read_to_string(dir.join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("gql_calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    let st = run(&["status"]);
+    assert!(st.contains("Budget: 1/1 reviews in last 24h"), "{st}");
+
+    // Second automatic dry-run poll must stop before scanning GitHub or calling the model again.
+    run(&["once"]);
+    assert_eq!(
+        fs::read_to_string(dir.join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("gql_calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    // Manual dry-run preview remains unrestricted and does not mutate budget usage.
+    run(&["review", "example/store#42", "--dry-run"]);
+    assert_eq!(
+        fs::read_to_string(dir.join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    let st2 = run(&["status"]);
+    assert!(st2.contains("Budget: 1/1 reviews in last 24h"), "{st2}");
+}
+
+#[cfg(unix)]
+#[test]
+fn checkout_prep_failure_does_not_consume_daily_review_budget() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let git = |args: &[&str]| {
+        let r = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        String::from_utf8(r.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-b", "main"]);
+    fs::create_dir(dir.join("src")).unwrap();
+    let code = format!(
+        "{}  return retry(async () => {{\n    const key = randomUUID();\n    const response = await charge(order, key);\n    if (!response.ok) return null;\n    return response.receipt;\n  }});",
+        "\n".repeat(36)
+    );
+    fs::write(dir.join("src/checkout.ts"), code).unwrap();
+    git(&["add", "src/checkout.ts"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=local@example.org",
+        "commit",
+        "-m",
+        "base",
+    ]);
+    let base = git(&["rev-parse", "HEAD"]);
+
+    // PR #41 is a normal eligible PR.
+    fs::write(dir.join("flag"), "1").unwrap();
+    git(&["add", "flag"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=local@example.org",
+        "commit",
+        "-m",
+        "pr41",
+    ]);
+    let head41 = git(&["rev-parse", "HEAD"]);
+    git(&["update-ref", "refs/pull/41/head", &head41]);
+
+    // PR #42 tracks `.kansa/`, so local checkout preparation fails before any model runs.
+    git(&["reset", "--hard", &base]);
+    fs::create_dir(dir.join(".kansa")).unwrap();
+    fs::write(dir.join(".kansa/tracked"), "collision").unwrap();
+    git(&["add", ".kansa/tracked"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=local@example.org",
+        "commit",
+        "-m",
+        "pr42",
+    ]);
+    let head42 = git(&["rev-parse", "HEAD"]);
+    git(&["update-ref", "refs/pull/42/head", &head42]);
+
+    let now = chrono::Utc::now();
+    let t42 = now.to_rfc3339();
+    let t41 = (now - chrono::Duration::minutes(5)).to_rfc3339();
+    fs::write(
+        dir.join("repos.json"),
+        r#"[{"data":{"repositoryOwner":{"repositories":{"nodes":[{"nameWithOwner":"example/store","isFork":false,"isArchived":false}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}]"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("search.json"),
+        serde_json::json!([{
+            "total_count": 2,
+            "incomplete_results": false,
+            "items": [
+                {"repository_url":"https://api.github.com/repos/example/store","number":42,"draft":false,"updated_at":t42,"user":{"login":"alice"}},
+                {"repository_url":"https://api.github.com/repos/example/store","number":41,"draft":false,"updated_at":t41,"user":{"login":"alice"}}
+            ]
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("pr41.json"),
+        serde_json::json!({"number":41,"title":"PR 41","headRefName":"b41","headRefOid":head41,"baseRefName":"main","baseRefOid":base,"state":"OPEN","isCrossRepository":false}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("pr42.json"),
+        serde_json::json!({"number":42,"title":"PR 42","headRefName":"b42","headRefOid":head42,"baseRefName":"main","baseRefOid":base,"state":"OPEN","isCrossRepository":false}).to_string(),
+    )
+    .unwrap();
+    fs::write(dir.join("diff"), include_str!("../examples/payment.diff")).unwrap();
+    fs::write(
+        dir.join("output"),
+        r#"{"summary":"Clean.","verdict":"approve","findings":[]}"#,
+    )
+    .unwrap();
+
+    let gh = dir.join("gh-fixture");
+    fs::write(
+        &gh,
+        r#"#!/bin/sh
+set -eu
+case "$1 $2" in
+ "api graphql") cat "$FIX/repos.json";;
+ "api --method") cat "$FIX/search.json";;
+ "pr view") cat "$FIX/pr$3.json";;
+ "pr diff") cat "$FIX/diff";;
+ "repo clone") git clone --bare "$FIX" "$4";;
+ "api --paginate") echo '[[]]';;
+ "review agent") echo run >> "$FIX/calls"; cat "$FIX/output";;
+ *) exit 2;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let cfg = dir.join("config.toml");
+    fs::write(
+        &cfg,
+        format!(
+            r#"[github]
+owners=["example"]
+only_repos=["example/store"]
+seed_existing_on_first_run=false
+max_reviews_per_poll=3
+max_reviews_per_day=1
+gh_bin={gh:?}
+[storage]
+data_dir={:?}
+[reviewer]
+backend="custom"
+model="fixture"
+custom_command=[{gh:?},"review","agent"]
+"#,
+            dir.join("data")
+        ),
+    )
+    .unwrap();
+
+    // PR #42 fails during `.kansa/` prep (operational error -> non-zero exit),
+    // but must preserve the daily cap of 1 so PR #41 still gets reviewed.
+    let once = cli()
+        .env("FIX", dir)
+        .arg("--config")
+        .arg(&cfg)
+        .arg("once")
+        .output()
+        .unwrap();
+    assert!(!once.status.success());
+    assert_eq!(
+        fs::read_to_string(dir.join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    let status = cli()
+        .env("FIX", dir)
+        .arg("--config")
+        .arg(&cfg)
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let text = String::from_utf8(status.stdout).unwrap();
+    assert!(text.contains("Budget: 1/1 reviews in last 24h"), "{text}");
+    assert!(text.contains("#41"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn capped_poll_reconciles_pending_delivery_on_merged_pr() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let git = |args: &[&str]| {
+        let r = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        String::from_utf8(r.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-b", "main"]);
+    fs::create_dir(dir.join("src")).unwrap();
+    let code = format!(
+        "{}  return retry(async () => {{\n    const key = randomUUID();\n    const response = await charge(order, key);\n    if (!response.ok) return null;\n    return response.receipt;\n  }});",
+        "\n".repeat(36)
+    );
+    fs::write(dir.join("src/checkout.ts"), code).unwrap();
+    git(&["add", "src/checkout.ts"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=local@example.org",
+        "commit",
+        "-m",
+        "base",
+    ]);
+    let base = git(&["rev-parse", "HEAD"]);
+    fs::write(dir.join("flag"), "1").unwrap();
+    git(&["add", "flag"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=local@example.org",
+        "commit",
+        "-m",
+        "pr42",
+    ]);
+    let head42 = git(&["rev-parse", "HEAD"]);
+    git(&["update-ref", "refs/pull/42/head", &head42]);
+
+    let now = chrono::Utc::now().to_rfc3339();
+    fs::write(
+        dir.join("repos.json"),
+        r#"[{"data":{"repositoryOwner":{"repositories":{"nodes":[{"nameWithOwner":"example/store","isFork":false,"isArchived":false}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}]"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("search.json"),
+        serde_json::json!([{
+            "total_count": 1,
+            "incomplete_results": false,
+            "items": [
+                {"repository_url":"https://api.github.com/repos/example/store","number":42,"draft":false,"updated_at":now,"user":{"login":"alice"}}
+            ]
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("pr42.json"),
+        serde_json::json!({"number":42,"title":"PR 42","headRefName":"b42","headRefOid":head42,"baseRefName":"main","baseRefOid":base,"state":"OPEN","isCrossRepository":false}).to_string(),
+    )
+    .unwrap();
+    fs::write(dir.join("diff"), include_str!("../examples/payment.diff")).unwrap();
+    fs::write(dir.join("output"), include_str!("../examples/review.json")).unwrap();
+    fs::write(dir.join("reviews.json"), "[[]]").unwrap();
+
+    let gh = dir.join("gh-fixture");
+    fs::write(
+        &gh,
+        r#"#!/bin/sh
+set -eu
+case "$1 $2" in
+ "api graphql") echo gql >> "$FIX/gql_calls"; cat "$FIX/repos.json";;
+ "api user") echo "reviewer-bot";;
+ "api --method")
+  if [ "$3" = "GET" ]; then
+    cat "$FIX/search.json"
+  else
+    # Simulate GitHub accepting the review while the HTTP response is lost.
+    cat > "$FIX/posted_payload.json"
+    exit 1
+  fi;;
+ "pr view") cat "$FIX/pr$3.json";;
+ "pr diff") cat "$FIX/diff";;
+ "repo clone") git clone --bare "$FIX" "$4";;
+ "api --paginate") cat "$FIX/reviews.json";;
+ "review agent") echo run >> "$FIX/calls"; cat "$FIX/output";;
+ *) exit 2;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let cfg = dir.join("config.toml");
+    fs::write(
+        &cfg,
+        format!(
+            r#"[github]
+owners=["example"]
+only_repos=["example/store"]
+seed_existing_on_first_run=false
+max_reviews_per_poll=3
+max_reviews_per_day=1
+gh_bin={gh:?}
+[storage]
+data_dir={:?}
+[reviewer]
+backend="custom"
+model="fixture"
+custom_command=[{gh:?},"review","agent"]
+"#,
+            dir.join("data")
+        ),
+    )
+    .unwrap();
+
+    // Poll #1 exhausts the daily cap (1/1) and leaves PR #42 as a pending delivery.
+    let first = cli()
+        .env("FIX", dir)
+        .arg("--config")
+        .arg(&cfg)
+        .arg("once")
+        .output()
+        .unwrap();
+    assert!(!first.status.success());
+    assert_eq!(
+        fs::read_to_string(dir.join("gql_calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    let pending_before = cli()
+        .env("FIX", dir)
+        .arg("--config")
+        .arg(&cfg)
+        .args(["status", "--pending"])
+        .output()
+        .unwrap();
+    assert!(pending_before.status.success());
+    let pending_before_text = String::from_utf8(pending_before.stdout).unwrap();
+    assert!(
+        pending_before_text.contains("Budget: 1/1 reviews in last 24h"),
+        "{pending_before_text}"
+    );
+    assert!(
+        pending_before_text.contains("1 pending"),
+        "{pending_before_text}"
+    );
+
+    // PR #42 merges (so open-PR search returns empty), while GitHub has not yet exposed the review.
+    let payload: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("posted_payload.json")).unwrap())
+            .unwrap();
+    fs::write(
+        dir.join("search.json"),
+        r#"[{"total_count":0,"incomplete_results":false,"items":[]}]"#,
+    )
+    .unwrap();
+
+    // Poll #2 while the delivery is still unresolved must exit non-zero and skip discovery.
+    let unresolved = cli()
+        .env("FIX", dir)
+        .arg("--config")
+        .arg(&cfg)
+        .arg("once")
+        .output()
+        .unwrap();
+    assert!(!unresolved.status.success());
+    assert_eq!(
+        fs::read_to_string(dir.join("gql_calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    // Once GitHub exposes the accepted review, the next capped poll reconciles it directly.
+    fs::write(
+        dir.join("reviews.json"),
+        serde_json::json!([[{
+            "id": 314,
+            "commit_id": head42,
+            "state": "COMMENTED",
+            "body": payload["body"],
+            "user": {"login": "reviewer-bot"}
+        }]])
+        .to_string(),
+    )
+    .unwrap();
+
+    let second = cli()
+        .env("FIX", dir)
+        .arg("--config")
+        .arg(&cfg)
+        .arg("once")
+        .output()
+        .unwrap();
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("gql_calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    let pending_after = cli()
+        .env("FIX", dir)
+        .arg("--config")
+        .arg(&cfg)
+        .args(["status", "--pending"])
+        .output()
+        .unwrap();
+    assert!(pending_after.status.success());
+    let pending_after_text = String::from_utf8(pending_after.stdout).unwrap();
+    assert!(
+        pending_after_text.contains("0 pending"),
+        "{pending_after_text}"
+    );
+    assert!(
+        pending_after_text.contains("1 posted"),
+        "{pending_after_text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn out_of_scope_pending_delivery_and_missing_binary_preserve_polling_and_budget() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let git = |args: &[&str]| {
+        let r = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        String::from_utf8(r.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-b", "main"]);
+    fs::create_dir(dir.join("src")).unwrap();
+    let code = format!(
+        "{}  return retry(async () => {{\n    const key = randomUUID();\n    const response = await charge(order, key);\n    if (!response.ok) return null;\n    return response.receipt;\n  }});",
+        "\n".repeat(36)
+    );
+    fs::write(dir.join("src/checkout.ts"), code).unwrap();
+    git(&["add", "src/checkout.ts"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=local@example.org",
+        "commit",
+        "-m",
+        "base",
+    ]);
+    let base = git(&["rev-parse", "HEAD"]);
+    fs::write(dir.join("flag"), "1").unwrap();
+    git(&["add", "flag"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=local@example.org",
+        "commit",
+        "-m",
+        "pr42",
+    ]);
+    let head42 = git(&["rev-parse", "HEAD"]);
+    git(&["update-ref", "refs/pull/42/head", &head42]);
+    git(&["update-ref", "refs/pull/9/head", &head42]);
+
+    let now = chrono::Utc::now().to_rfc3339();
+    fs::write(
+        dir.join("repos.json"),
+        r#"[{"data":{"repositoryOwner":{"repositories":{"nodes":[{"nameWithOwner":"example/store","isFork":false,"isArchived":false}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}]"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("search.json"),
+        serde_json::json!([{
+            "total_count": 1,
+            "incomplete_results": false,
+            "items": [
+                {"repository_url":"https://api.github.com/repos/example/store","number":42,"draft":false,"updated_at":now,"user":{"login":"alice"}}
+            ]
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("pr42.json"),
+        serde_json::json!({"number":42,"title":"PR 42","headRefName":"b42","headRefOid":head42,"baseRefName":"main","baseRefOid":base,"state":"OPEN","isCrossRepository":false}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("pr9.json"),
+        serde_json::json!({"number":9,"title":"Out of scope","headRefName":"b9","headRefOid":head42,"baseRefName":"main","baseRefOid":base,"state":"OPEN","isCrossRepository":false}).to_string(),
+    )
+    .unwrap();
+    fs::write(dir.join("diff"), include_str!("../examples/payment.diff")).unwrap();
+    fs::write(dir.join("output"), include_str!("../examples/review.json")).unwrap();
+
+    let gh = dir.join("gh-fixture");
+    fs::write(
+        &gh,
+        r#"#!/bin/sh
+set -eu
+case "$1 $2" in
+ "api graphql") cat "$FIX/repos.json";;
+ "api --method")
+  if [ "$3" = "GET" ]; then
+    cat "$FIX/search.json"
+  elif [ -f "$FIX/fail_post" ]; then
+    exit 1
+  else
+    printf '{"id":88,"commit_id":"%s","state":"COMMENTED"}\n' "$(git -C "$FIX" rev-parse refs/pull/42/head)"
+  fi;;
+ "pr view") cat "$FIX/pr$3.json";;
+ "pr diff") cat "$FIX/diff";;
+ "repo clone") git clone --bare "$FIX" "$4";;
+ "api --paginate")
+  case "$4" in
+    *other/private*)
+      if [ -f "$FIX/revoke_other" ]; then exit 1; fi
+      echo '[[]]';;
+    *) echo '[[]]';;
+  esac;;
+ "review agent") echo run >> "$FIX/calls"; cat "$FIX/output";;
+ *) exit 2;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let cfg = dir.join("config.toml");
+    let write_cfg = |cmd: &str, cap: usize| {
+        fs::write(
+            &cfg,
+            format!(
+                r#"[github]
+owners=["example"]
+only_repos=["example/store"]
+seed_existing_on_first_run=false
+max_reviews_per_poll=3
+max_reviews_per_day={cap}
+gh_bin={gh:?}
+[storage]
+data_dir={:?}
+[reviewer]
+backend="custom"
+model="fixture"
+custom_command={cmd}
+"#,
+                dir.join("data")
+            ),
+        )
+        .unwrap();
+    };
+
+    // 1. A missing reviewer binary fails before launch and must not burn the daily cap.
+    write_cfg(r#"["no-such-kansa-fixture-binary"]"#, 1);
+    let missing = cli()
+        .env("FIX", dir)
+        .arg("--config")
+        .arg(&cfg)
+        .arg("once")
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    let st_missing = cli()
+        .env("FIX", dir)
+        .arg("--config")
+        .arg(&cfg)
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(st_missing.status.success());
+    let st_missing_text = String::from_utf8(st_missing.stdout).unwrap();
+    assert!(
+        st_missing_text.contains("Budget: 0/1 reviews in last 24h"),
+        "{st_missing_text}"
+    );
+
+    // 2. Fixing the binary lets automatic polling run cleanly; first create an out-of-scope
+    // pending delivery whose repo later returns 404.
+    let good_cmd = format!("[{gh:?},\"review\",\"agent\"]");
+    write_cfg(&good_cmd, 2);
+    fs::write(dir.join("fail_post"), "1").unwrap();
+    let manual_other = cli()
+        .env("FIX", dir)
+        .arg("--config")
+        .arg(&cfg)
+        .args(["review", "other/private#9"])
+        .output()
+        .unwrap();
+    assert!(!manual_other.status.success());
+    fs::remove_file(dir.join("fail_post")).unwrap();
+    fs::write(dir.join("revoke_other"), "1").unwrap();
+
+    // Ordinary poll (1/2 used -> reviews #42 -> reaches 2/2) ignores out-of-scope pending delivery.
+    let ok_poll = cli()
+        .env("FIX", dir)
+        .arg("--config")
+        .arg(&cfg)
+        .arg("once")
+        .output()
+        .unwrap();
+    assert!(
+        ok_poll.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_poll.stderr)
+    );
+
+    // Capped poll (2/2 used) also ignores the out-of-scope pending delivery and succeeds.
+    let capped_poll = cli()
+        .env("FIX", dir)
+        .arg("--config")
+        .arg(&cfg)
+        .arg("once")
+        .output()
+        .unwrap();
+    assert!(
+        capped_poll.status.success(),
+        "{}",
+        String::from_utf8_lossy(&capped_poll.stderr)
+    );
+}

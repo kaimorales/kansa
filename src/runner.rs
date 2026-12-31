@@ -178,7 +178,7 @@ pub fn run_reviewer(
     schema_path: &Path,
     prompt_file: &Path,
 ) -> Result<(ReviewOutput, String)> {
-    fs::write(prompt_file, prompt)?;
+    fs::write(prompt_file, prompt).map_err(crate::process::not_launched)?;
 
     let raw_stdout = match spec.backend {
         BackendKind::Agy => run_agy(spec, worktree, prompt, schema_path)?,
@@ -299,12 +299,14 @@ fn run_codex(
             "Context: routine benign software-engineering pull-request code review for a repository maintainer. Focus on source-level correctness, types, API contracts, resource handling, and concrete code fixes.\n\n{prompt}"
         );
         let mut retry_cmd = build_cmd()?;
+        // The first Codex invocation already ran; never classify a retry launch failure as unlaunched.
         last_out = crate::process::run(
             &mut retry_cmd,
             Some(retry_prompt.as_bytes()),
             std::time::Duration::from_secs(spec.timeout_secs),
             MAX_OUTPUT,
-        )?;
+        )
+        .map_err(|e| anyhow::anyhow!("{e:#}"))?;
         if last_out.status.success() {
             return String::from_utf8(last_out.stdout).context("Reviewer output was not UTF-8");
         }
@@ -322,6 +324,7 @@ fn run_claude(
     prompt: &str,
     schema_path: &Path,
 ) -> Result<String> {
+    let schema = fs::read_to_string(schema_path).map_err(crate::process::not_launched)?;
     let mut cmd = Command::new(&spec.bin);
     cmd.current_dir(worktree).args([
         "-p",
@@ -329,7 +332,7 @@ fn run_claude(
         "--output-format",
         "json",
         "--json-schema",
-        &fs::read_to_string(schema_path)?,
+        &schema,
     ]);
     if spec.model != "default" {
         cmd.args(["--model", &spec.model]);
@@ -344,7 +347,9 @@ fn run_custom(
     schema_path: &Path,
 ) -> Result<String> {
     if spec.custom_command.is_empty() {
-        bail!("backend = \"custom\" requires non-empty custom_command");
+        return Err(crate::process::not_launched(anyhow::anyhow!(
+            "backend = \"custom\" requires non-empty custom_command"
+        )));
     }
     let replace = |s: &str| {
         s.replace("{prompt_file}", &prompt_file.to_string_lossy())

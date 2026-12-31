@@ -23,9 +23,9 @@ pub(super) fn run(
     if spec.model != "default" {
         cmd.args(["--model", &spec.model]);
     }
+    let schema_text = fs::read_to_string(schema).map_err(crate::process::not_launched)?;
     let request = format!(
-        "{prompt}\n\nReturn only one JSON object matching this schema, without commentary:\n{}",
-        fs::read_to_string(schema)?
+        "{prompt}\n\nReturn only one JSON object matching this schema, without commentary:\n{schema_text}"
     );
     let raw = execute(&mut cmd, spec.timeout_secs, Some(&request))?;
     final_message(&raw)

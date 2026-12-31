@@ -8,9 +8,42 @@ use crate::state::StateDb;
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
 use globset::{Glob, GlobSet, GlobSetBuilder};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use tracing::{error, info, warn};
+
+#[derive(Default)]
+struct PendingReconcile {
+    errors: usize,
+    unconfirmed: usize,
+}
+
+fn is_repo_in_scope(cfg: &crate::config::GithubConfig, repo: &str) -> bool {
+    let repo = repo.trim();
+    let Some((owner, _)) = repo.split_once('/') else {
+        return false;
+    };
+    if !cfg
+        .owners
+        .iter()
+        .any(|o| o.trim().eq_ignore_ascii_case(owner))
+    {
+        return false;
+    }
+    if cfg
+        .exclude_repos
+        .iter()
+        .any(|r| r.trim().eq_ignore_ascii_case(repo))
+    {
+        return false;
+    }
+    cfg.only_repos.is_empty()
+        || cfg
+            .only_repos
+            .iter()
+            .any(|r| r.trim().eq_ignore_ascii_case(repo))
+}
 
 #[derive(Debug)]
 struct ModelFailure;
@@ -147,11 +180,108 @@ impl ReviewEngine {
         Ok(seeded)
     }
 
+    fn daily_budget_remaining(&self) -> Result<Option<usize>> {
+        let limit = self.cfg.github.max_reviews_per_day;
+        if limit == 0 {
+            return Ok(None);
+        }
+        let used = self.db.recent_attempts(Utc::now() - Duration::hours(24))?;
+        Ok(Some(limit.saturating_sub(used)))
+    }
+
+    fn reconcile_pending_deliveries(
+        &self,
+        skip_prs: &HashSet<(String, u64)>,
+    ) -> Result<PendingReconcile> {
+        let mut out = PendingReconcile::default();
+        if self.cfg.reviewer.dry_run {
+            return Ok(out);
+        }
+        for item in self.db.pending_deliveries()? {
+            if !is_repo_in_scope(&self.cfg.github, &item.repo) {
+                continue;
+            }
+            if skip_prs.contains(&(item.repo.to_lowercase(), item.pr_number)) {
+                continue;
+            }
+            match self.gh.remote_review(
+                &item.repo,
+                item.pr_number,
+                &item.head_sha,
+                Some(&item.token),
+            ) {
+                Ok(Some(id)) => match self.db.confirm_delivery(
+                    &item.repo,
+                    item.pr_number,
+                    &item.head_sha,
+                    &item.token,
+                    id,
+                ) {
+                    Ok(()) => {
+                        info!(
+                            repo = %item.repo,
+                            pr = item.pr_number,
+                            sha = %item.head_sha,
+                            id,
+                            "Recovered GitHub delivery"
+                        );
+                    }
+                    Err(e) => {
+                        out.errors += 1;
+                        error!(
+                            repo = %item.repo,
+                            pr = item.pr_number,
+                            sha = %item.head_sha,
+                            error = %format!("{e:#}"),
+                            "Cannot confirm delivery"
+                        );
+                    }
+                },
+                Ok(None) => {
+                    out.unconfirmed += 1;
+                    warn!(
+                        repo = %item.repo,
+                        pr = item.pr_number,
+                        sha = %item.head_sha,
+                        "Delivery still pending on GitHub. Verify before using kansa resolve."
+                    );
+                }
+                Err(e) if e.is::<RateLimited>() => return Err(e),
+                Err(e) => {
+                    out.errors += 1;
+                    error!(
+                        repo = %item.repo,
+                        pr = item.pr_number,
+                        sha = %item.head_sha,
+                        error = %format!("{e:#}"),
+                        "Cannot confirm delivery"
+                    );
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn poll_once(&self) -> Result<usize> {
         let _lock = self.lock()?;
         if self.cfg.github.seed_existing_on_first_run && !self.db.is_initialized()? {
             info!("fresh database detected with seed_existing_on_first_run=true; seeding existing open PRs");
             self.seed_locked()?;
+            return Ok(0);
+        }
+
+        if self.daily_budget_remaining()? == Some(0) {
+            let pending = self.reconcile_pending_deliveries(&HashSet::new())?;
+            info!(
+                limit = self.cfg.github.max_reviews_per_day,
+                "reached max_reviews_per_day rolling 24h budget; skipping poll"
+            );
+            anyhow::ensure!(
+                pending.errors == 0 && pending.unconfirmed == 0,
+                "Poll incomplete: {} pending delivery check(s) failed, {} unresolved delivery(s) remain. See logs and kansa status --pending.",
+                pending.errors,
+                pending.unconfirmed
+            );
             return Ok(0);
         }
 
@@ -162,7 +292,15 @@ impl ReviewEngine {
         let mut reviewed = 0;
         let mut errors = 0;
         let mut attempts = 0;
+        let mut checked_prs: HashSet<(String, u64)> = HashSet::new();
         for cand in candidates {
+            if self.daily_budget_remaining()? == Some(0) {
+                info!(
+                    limit = self.cfg.github.max_reviews_per_day,
+                    "reached max_reviews_per_day rolling 24h budget"
+                );
+                break;
+            }
             if attempts >= self.cfg.github.max_reviews_per_poll {
                 info!(
                     limit = self.cfg.github.max_reviews_per_poll,
@@ -190,6 +328,7 @@ impl ReviewEngine {
             {
                 continue;
             }
+            checked_prs.insert((cand.repo.to_lowercase(), detail.number));
             if !self.cfg.reviewer.dry_run {
                 if let Err(e) = self.reconcile(&cand.repo, &detail) {
                     if e.is::<RateLimited>() {
@@ -217,7 +356,7 @@ impl ReviewEngine {
                 continue;
             }
 
-            match self.review_pr_detail(&cand.repo, &detail, false, false, &mut attempts) {
+            match self.review_pr_detail(&cand.repo, &detail, false, false, true, &mut attempts) {
                 Ok(did_work) => {
                     if did_work {
                         reviewed += 1;
@@ -251,6 +390,11 @@ impl ReviewEngine {
             }
         }
 
+        if !self.cfg.reviewer.dry_run && self.daily_budget_remaining()? == Some(0) {
+            let pending = self.reconcile_pending_deliveries(&checked_prs)?;
+            errors += pending.errors + pending.unconfirmed;
+        }
+
         anyhow::ensure!(
             errors == 0,
             "Poll incomplete: {errors} PR(s) failed, {reviewed} reviewed. See logs and kansa status."
@@ -273,7 +417,7 @@ impl ReviewEngine {
             return Ok(());
         }
         let mut attempts = 0;
-        self.review_pr_detail(repo, &detail, dry_run, force, &mut attempts)?;
+        self.review_pr_detail(repo, &detail, dry_run, force, false, &mut attempts)?;
         Ok(())
     }
 
@@ -325,6 +469,7 @@ impl ReviewEngine {
         detail: &PrDetail,
         cli_dry_run: bool,
         force: bool,
+        automatic: bool,
         attempts: &mut usize,
     ) -> Result<bool> {
         anyhow::ensure!(
@@ -385,8 +530,25 @@ impl ReviewEngine {
         )?;
 
         *attempts += 1;
-        let mut decision =
-            self.analyze(repo, detail, &diff, DiffMap::parse(&diff), worktree.path())?;
+        let record_budget = automatic || !dry_run;
+        let mut decision = self.analyze_inner(
+            repo,
+            detail,
+            &diff,
+            DiffMap::parse(&diff),
+            worktree.path(),
+            || {
+                if record_budget {
+                    Ok(Some(self.db.record_review_attempt(
+                        repo,
+                        detail.number,
+                        &detail.head_ref_oid,
+                    )?))
+                } else {
+                    Ok(None)
+                }
+            },
+        )?;
         drop(worktree);
         let previous = if !force && self.cfg.reviewer.suppress_repeats {
             self.db.previous(repo, detail.number)?
@@ -632,6 +794,18 @@ impl ReviewEngine {
         diff_map: DiffMap,
         path: &Path,
     ) -> Result<Decision> {
+        self.analyze_inner(repo, detail, diff, diff_map, path, || Ok(None))
+    }
+
+    fn analyze_inner(
+        &self,
+        repo: &str,
+        detail: &PrDetail,
+        diff: &str,
+        diff_map: DiffMap,
+        path: &Path,
+        on_model_start: impl FnOnce() -> Result<Option<i64>>,
+    ) -> Result<Decision> {
         // Write diff inside the ephemeral worktree so read-only CLI tools can read it without extra dir flags.
         let kansa_dir = path.join(".kansa");
         fs::create_dir(&kansa_dir)
@@ -662,6 +836,8 @@ impl ReviewEngine {
             custom_command: cfg.custom_command.clone(),
         };
 
+        let attempt_id = on_model_start()?;
+
         info!(
             repo,
             pr = detail.number,
@@ -678,7 +854,24 @@ impl ReviewEngine {
             diff: &diff_map,
         };
         let (mut output, panel_label) =
-            crate::panel::run(&primary_spec, &session, &prompt, &plan).context(ModelFailure)?;
+            match crate::panel::run(&primary_spec, &session, &prompt, &plan) {
+                Ok(res) => res,
+                Err(e) => {
+                    if e.chain()
+                        .any(|c| c.is::<crate::panel::PrimaryNotLaunched>())
+                    {
+                        if let Some(id) = attempt_id {
+                            if let Err(release_err) = self.db.release_review_attempt(id) {
+                                warn!(
+                                    error = %release_err,
+                                    "failed to release unlaunched daily review attempt"
+                                );
+                            }
+                        }
+                    }
+                    return Err(e.context(ModelFailure));
+                }
+            };
 
         let mut model_label =
             format_model_label(&primary_spec.model, primary_spec.effort.as_deref());

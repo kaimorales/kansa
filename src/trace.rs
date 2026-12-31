@@ -186,7 +186,8 @@ impl Session<'_> {
                 request.push_str("\n\n");
                 request.push_str(crate::panel::audit::INSTRUCTIONS);
             }
-            std::fs::write(&schema_file, serde_json::to_vec(&value)?)?;
+            std::fs::write(&schema_file, serde_json::to_vec(&value)?)
+                .map_err(crate::process::not_launched)?;
             schema_file.as_path()
         } else {
             self.schema

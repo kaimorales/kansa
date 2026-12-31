@@ -7,6 +7,23 @@ use std::time::{Duration, Instant};
 
 const STDERR_LIMIT: u64 = 32 * 1024;
 
+#[derive(Debug)]
+pub(crate) struct NotLaunched(anyhow::Error);
+impl std::fmt::Display for NotLaunched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+impl std::error::Error for NotLaunched {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+pub(crate) fn not_launched(err: impl Into<anyhow::Error>) -> anyhow::Error {
+    anyhow::Error::new(NotLaunched(err.into()))
+}
+
 /// Preserve non-zero exit statuses for the caller to interpret. Never return
 /// partial stdout as a complete response.
 pub fn run(
@@ -82,9 +99,9 @@ pub(crate) fn capture_with<T: Send + 'static>(
     // never reads. Prompt and review payloads may exceed a pipe buffer.
     let stdin = match input {
         Some(input) => {
-            let mut f = tempfile::tempfile()?;
-            f.write_all(input)?;
-            f.rewind()?;
+            let mut f = tempfile::tempfile().map_err(not_launched)?;
+            f.write_all(input).map_err(not_launched)?;
+            f.rewind().map_err(not_launched)?;
             Stdio::from(f)
         }
         None => Stdio::null(),
@@ -98,11 +115,12 @@ pub(crate) fn capture_with<T: Send + 'static>(
         cmd.process_group(0);
     }
     if remaining().is_zero() {
-        return Err(timed_out());
+        return Err(not_launched(timed_out()));
     }
     let mut child = cmd
         .spawn()
-        .with_context(|| format!("Cannot start {:?}", cmd.get_program()))?;
+        .with_context(|| format!("Cannot start {:?}", cmd.get_program()))
+        .map_err(not_launched)?;
     // Leave the process unreaped until both readers finish. An inherited
     // descriptor in a hung grandchild must not disable the deadline or let
     // the process-group ID be recycled before teardown.
