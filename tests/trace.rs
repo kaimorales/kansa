@@ -1194,7 +1194,10 @@ fn rejected_claims_stay_local_even_when_the_final_count_is_unchanged() {
     }
     let mut contradictory = verified.clone();
     contradictory["findings"][0] = claim("A");
-    assert!(!run(&contradictory).status.success());
+    for path in ["rates.py", "./rates.py", "b/rates.py"] {
+        contradictory["findings"][0]["path"] = json!(path);
+        assert!(!run(&contradictory).status.success(), "{path}");
+    }
     fs::write(dir.join("judge.md.json"), verified.to_string()).unwrap();
     let text = Command::new(env!("CARGO_BIN_EXE_kansa"))
         .current_dir(dir.join("repo"))

@@ -41,6 +41,8 @@ pub(super) fn is_test(path: &str) -> bool {
 #[derive(Default)]
 pub(super) struct Pairs {
     sites: HashMap<(usize, u32), Vec<Pair>>,
+    // The provider's selected line (or lack of one) is independent of the caller.
+    shape_edits: HashMap<(usize, u32, u32), Option<u32>>,
     // Changed files are indexed first. Keep their provisional slots reclaimable
     // when we later discover a call in a completely untouched file.
     provisional: Vec<(usize, u32)>,
@@ -110,22 +112,27 @@ impl Pairs {
             .is_some_and(|v| v.binary_search(&edit).is_ok());
         // An added property can be far from the return keyword. Prefer its
         // unchanged consumer over routine edits in a crowded evidence budget.
-        let shape_edit = (!caller_changed)
-            .then(|| {
-                let first = returns.partition_point(|&(start, _)| start < d.start);
-                returns[first..]
-                    .iter()
-                    .take_while(|&&(start, _)| start <= d.end)
-                    .find_map(|&(start, end)| {
-                        let i = lines.partition_point(|&n| n < start);
-                        lines[i..]
-                            .iter()
-                            .copied()
-                            .take_while(|&n| n <= end)
-                            .find(|&n| diff.code(source, n).is_some_and(|s| usable(&s)))
-                    })
-            })
-            .flatten();
+        let shape_edit = if caller_changed {
+            None
+        } else {
+            *self
+                .shape_edits
+                .entry((provider, d.start, d.end))
+                .or_insert_with(|| {
+                    let first = returns.partition_point(|&(start, _)| start < d.start);
+                    returns[first..]
+                        .iter()
+                        .take_while(|&&(start, _)| start <= d.end)
+                        .find_map(|&(start, end)| {
+                            let i = lines.partition_point(|&n| n < start);
+                            lines[i..]
+                                .iter()
+                                .copied()
+                                .take_while(|&n| n <= end)
+                                .find(|&n| diff.code(source, n).is_some_and(|s| usable(&s)))
+                        })
+                })
+        };
         // Prefer the observable return over a declaration or a formatting edit.
         let edit = if let Some(n) = shape_edit {
             n

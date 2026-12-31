@@ -1,5 +1,6 @@
 //! Preserve first-pass claims for local triage without turning them into
 //! verified findings, publishing them or leaking them into later prompts.
+use crate::diff::{normalize_rel_path, DiffMap};
 use crate::runner::{Finding, ReviewOutput};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -46,7 +47,21 @@ pub fn same_claim(a: &Finding, b: &Finding) -> bool {
     a.path == b.path && a.line == b.line && a.title == b.title && a.body == b.body
 }
 
-pub fn reconcile(previous: &ReviewOutput, out: &mut ReviewOutput, stage: &str) -> Result<()> {
+fn claim_key<'a>(f: &'a Finding, diff: &DiffMap) -> (String, u32, &'a str, &'a str) {
+    let path = diff
+        .right_path(&f.path, f.line)
+        .unwrap_or_else(|| normalize_rel_path(&f.path));
+    (path, f.line, &f.title, &f.body)
+}
+
+pub fn reconcile(
+    previous: &ReviewOutput,
+    out: &mut ReviewOutput,
+    stage: &str,
+    diff: &DiffMap,
+) -> Result<()> {
+    let retained: std::collections::HashSet<_> =
+        out.findings.iter().map(|f| claim_key(f, diff)).collect();
     let count = previous.findings.len();
     out.pruned.clone_from(&previous.pruned);
     let mut prune = |candidate: usize, reason: String| {
@@ -76,7 +91,7 @@ pub fn reconcile(previous: &ReviewOutput, out: &mut ReviewOutput, stage: &str) -
             if row.finding == 0 {
                 let rejected = &previous.findings[row.candidate - 1];
                 ensure!(
-                    !out.findings.iter().any(|f| same_claim(rejected, f)),
+                    !retained.contains(&claim_key(rejected, diff)),
                     "dispositions[{i}].finding: rejected candidate also present in final findings"
                 );
                 ensure!(
@@ -100,7 +115,7 @@ pub fn reconcile(previous: &ReviewOutput, out: &mut ReviewOutput, stage: &str) -
         // Older adapters can ignore the new schema. Don't infer rejection
         // from counts or a shared location. Retain unmatched claims for triage.
         for (i, candidate) in previous.findings.iter().enumerate() {
-            if !out.findings.iter().any(|f| same_claim(candidate, f)) {
+            if !retained.contains(&claim_key(candidate, diff)) {
                 prune(i + 1, "No disposition supplied. This claim may have been reworded, merged or rejected.".into());
             }
         }

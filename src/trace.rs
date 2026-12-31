@@ -147,7 +147,7 @@ impl Session<'_> {
             } else {
                 "escalation"
             };
-            crate::panel::audit::reconcile(previous, &mut out, stage)?;
+            crate::panel::audit::reconcile(previous, &mut out, stage, self.diff)?;
         }
         Ok(out)
     }
