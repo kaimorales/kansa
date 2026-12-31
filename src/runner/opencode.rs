@@ -31,6 +31,23 @@ pub(super) fn run(
     final_message(&raw)
 }
 
+// Decode known fields directly so duplicate event types or message IDs
+// cannot silently replace an error or attach text to the wrong message.
+#[derive(serde::Deserialize)]
+struct Event {
+    #[serde(rename = "type")]
+    kind: String,
+    part: Option<super::Object<Part>>,
+}
+
+#[derive(serde::Deserialize)]
+struct Part {
+    #[serde(rename = "messageID")]
+    message_id: Option<String>,
+    text: Option<String>,
+    reason: Option<String>,
+}
+
 fn final_message(raw: &str) -> Result<String> {
     let mut active = String::new();
     let mut text = String::new();
@@ -39,17 +56,16 @@ fn final_message(raw: &str) -> Result<String> {
         if line.trim().is_empty() {
             continue;
         }
-        let event: serde_json::Value = serde_json::from_str(line)
+        let super::Object(event): super::Object<Event> = serde_json::from_str(line)
             .map_err(|_| anyhow::anyhow!("Invalid OpenCode event on line {}", index + 1))?;
-        let kind = event["type"]
-            .as_str()
-            .context("Missing OpenCode event type")?;
+        let kind = event.kind.as_str();
         match kind {
             "error" => bail!("OpenCode reported an error"),
             "step_start" | "step_finish" | "text" => {
-                let part = &event["part"];
-                let id = part["messageID"]
-                    .as_str()
+                let super::Object(part) = event.part.context("Missing OpenCode event part")?;
+                let id = part
+                    .message_id
+                    .as_deref()
                     .filter(|s| !s.is_empty())
                     .context("Missing OpenCode message ID")?;
                 if kind == "step_start" {
@@ -61,17 +77,13 @@ fn final_message(raw: &str) -> Result<String> {
                 ensure!(id == active, "OpenCode event outside the active message");
                 if kind == "step_finish" {
                     ensure!(
-                        part["reason"] == "stop" || part["reason"] == "tool-calls",
+                        matches!(part.reason.as_deref(), Some("stop" | "tool-calls")),
                         "OpenCode did not finish the message successfully"
                     );
-                    finished = part["reason"] == "stop";
+                    finished = part.reason.as_deref() == Some("stop");
                 } else {
                     // A late text delta can follow step_finish during reconciliation.
-                    text.push_str(
-                        part["text"]
-                            .as_str()
-                            .context("Missing OpenCode text part")?,
-                    );
+                    text.push_str(part.text.as_deref().context("Missing OpenCode text part")?);
                 }
             }
             _ => {}
@@ -102,6 +114,8 @@ mod tests {
         assert_eq!(final_message(events).unwrap(), "review");
         for suffix in [
             r#"{"type":"error"}"#,
+            r#"{"type":"error","type":"tool_use"}"#,
+            r#"{"type":"step_finish","part":{"messageID":"c","messageID":"b","reason":"stop"}}"#,
             "garbage",
             r#"{"type":"step_start","part":{"messageID":"c"}}
 {"type":"text","part":{"messageID":"c","text":"partial"}}
