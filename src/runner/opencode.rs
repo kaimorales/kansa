@@ -123,7 +123,14 @@ fn final_message(raw: &str) -> Result<String> {
                     text.push_str(part.text.as_deref().context("Missing OpenCode text part")?);
                 }
             }
-            "tool_use" | "reasoning" | "retry" | "background_wait" => {}
+            "retry" => {
+                // A retry abandons the current attempt. Its text and stop
+                // cannot satisfy a later attempt, even if the CLI exits zero.
+                active.clear();
+                finish = None;
+                text.clear();
+            }
+            "tool_use" | "reasoning" | "background_wait" => {}
             _ => bail!("Unknown OpenCode event on line {}", index + 1),
         }
     }
@@ -150,6 +157,14 @@ mod tests {
 {"type":"step_finish","part":{"messageID":"b","reason":"stop"}}
 {"type":"text","part":{"messageID":"b","text":"view"}}"#;
         assert_eq!(final_message(events).unwrap(), "review");
+        let recovered = format!(
+            r#"{events}
+{{"type":"retry"}}
+{{"type":"step_start","part":{{"messageID":"next"}}}}
+{{"type":"text","part":{{"messageID":"next","text":"fresh"}}}}
+{{"type":"step_finish","part":{{"messageID":"next","reason":"stop"}}}}"#
+        );
+        assert_eq!(final_message(&recovered).unwrap(), "fresh");
         let interrupted = events.replace(
             r#"{"type":"step_finish","part":{"messageID":"a","reason":"tool-calls"}}"#,
             "",
@@ -184,6 +199,7 @@ mod tests {
 {"type":"step_finish","part":{"messageID":"b","reason":"stop"}}"#,
             r#"{"type":"tool_use","part":{"type":"step-start","messageID":"next"}}"#,
             r#"{"type":"unexpected"}"#,
+            r#"{"type":"retry"}"#,
             "garbage",
             r#"{"type":"step_start","part":{"messageID":"c"}}
 {"type":"text","part":{"messageID":"c","text":"partial"}}
