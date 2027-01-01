@@ -254,6 +254,10 @@ When questions are present, `.kansa/candidates.json` wraps the usual proposals i
 
 `targeted_checks = true` selects up to three distinct questions from changed operations, including parsing, state changes, startup order and recovery. At the default `specialists = 0`, the primary review receives all questions. With no matches Kansa uses its ordinary prompt.
 
+With history and syntax indexing enabled, the `parity` question looks for an untouched implementation near a changed file. Kansa compares callable fingerprints with the merge base and looks for at least two edited names shared with another file in the same language family. For example, a driver and its native adapter may both implement `connect` and `query`. The reviewer checks whether callers can select the adapter and whether it already delegates to the changed code. Matching names alone do not establish a bug. This question competes for one of the three slots.
+
+A diff can start inside a multiline comment or string. For languages with block comments, both declaration discovery and targeted checks can read committed HEAD prefixes to reconstruct the state before each hunk. Each pass allows up to 16 files, 128 KiB per file and three seconds for these reads. Outside that coverage Kansa uses the patch alone and may miss relevant lines.
+
 To experiment, set `specialists = 2` under `[reviewer]` and preview the plan. If two questions match, Kansa runs the primary and two specialist calls in parallel in the same read-only-by-instruction checkout. They use separate prompt files. Providers and custom commands must support concurrent operation. Sandbox untrusted checkouts independently. The instructions alone do not enforce isolation.
 
 Any proposals from a panel trigger a required verifier on the primary backend. Verification and escalation prompts ask for specific counterevidence when rejecting a claim. If the evidence is inconclusive, the reviewer is instructed to note the uncertainty in its summary and avoid approval. Kansa cannot check those explanations independently.
