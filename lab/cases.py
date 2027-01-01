@@ -994,6 +994,65 @@ for year in (2023, 2024):
     )
 
 
+def _cue_cases() -> tuple[BenchmarkCase, BenchmarkCase]:
+    deck = '''class Deck:
+    def __init__(self):
+        self.events = []
+        self.commands = {name: self._bind(name) for name in ("stop", "play")}
+
+    def _bind(self, name):
+        return lambda: self.events.append(name)
+
+    def dispatch(self, name):
+        self.commands[name]()
+
+    def __call__(self, name):
+'''
+    return _scenario(
+        "cue_restart", "callable_contract", "Restart every deck when the next cue arrives.",
+        dependency="deck.py",
+        variants=(deck + "        return self.commands[name]\n",
+                  deck + "        self.dispatch(name)\n"),
+        entry="show.py",
+        app='''from deck import Deck
+from cues import restart
+
+
+def open_show(count):
+    return [Deck() for _ in range(count)]
+
+
+def next_cue(decks):
+    restart(decks)
+''',
+        path="cues.py",
+        before='''def restart(decks):
+    for deck in decks:
+        deck.dispatch("stop")
+        deck.dispatch("play")
+''',
+        after='''def restart(decks):
+    for deck in decks:
+        deck("stop")
+        deck("play")
+''',
+        message="Use the callable interface to restart each deck",
+        assertion='''from show import open_show, next_cue
+
+for count in (0, 1, 3):
+    decks = open_show(count)
+    for cue in (1, 2):
+        next_cue(decks)
+        for deck in decks:
+            assert deck.events == ["stop", "play"] * cue, deck.events
+''',
+        start_line=3,
+        concepts=(("deck", "__call__"), ("return", "lookup", "look up", "retriev"),
+                  ("command", "handler", "function", "callable", "callback"),
+                  ("dispatch", "execut", "invok", "discard", "never", "no-op")),
+    )
+
+
 def _startup_cases() -> tuple[BenchmarkCase, BenchmarkCase]:
     header = '''from lifecycle import run
 
@@ -2013,6 +2072,7 @@ CASES: tuple[BenchmarkCase, ...] = (
     *_calendar_cases(),
     *_bulletin_cases(),
     *_startup_cases(),
+    *_cue_cases(),
 )
 
 
