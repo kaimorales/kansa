@@ -167,6 +167,30 @@ impl Row<'_> {
     }
 }
 
+// A setup callback and a later registration on the same list are a lead,
+// not proof that the runner is sequential or that an error escapes it.
+fn staged_start(rows: &[Row], index: usize) -> bool {
+    fn registration(code: &str) -> Option<&str> {
+        let (callee, _) = code.split_once('(')?;
+        let (receiver, method) = callee.trim().rsplit_once('.')?;
+        (matches!(method, "push" | "append" | "add") && !receiver.is_empty()).then_some(receiver)
+    }
+    let Some(queue) = rows[..=index]
+        .iter()
+        .rev()
+        .filter(|r| !r.removed)
+        .take(4)
+        .find_map(|r| registration(&r.code))
+    else {
+        return false;
+    };
+    rows[index + 1..]
+        .iter()
+        .filter(|r| !r.removed)
+        .take(10)
+        .any(|r| registration(&r.code) == Some(queue))
+}
+
 #[derive(Default)]
 struct Leads(Vec<(u8, Investigation)>);
 
@@ -292,6 +316,14 @@ impl Leads {
                     && (write || has("key id uuid return throw error cursor"))
             {
                 ask("recovery", 8, "Trace a failure immediately after the first successful side effect. Which writes and progress markers survive a retry or restart? Can work be skipped or repeated, or do rollback and deduplication prevent it?");
+            }
+            if !row.removed
+                && call
+                && has("await")
+                && has("start init startup initialize bootstrap")
+                && staged_start(rows, i)
+            {
+                ask("startup", 9, "Trace the earliest supported startup input through the awaited operation and the step runner. If the operation rejects, does a later stage still install the fallback or listener? Check whether the runner catches errors per step, whether a default or missing input reaches that failure, and whether a later event actually retries it. Compare with the prior order.");
             }
             if has("init startup initialize hydrate restore bootstrap migrate")
                 && (call || code.contains('='))
@@ -477,6 +509,51 @@ mod tests {
     fn chooses_distinct_specialties_by_strength_across_files() {
         let patch = "+++ b/app.ts\n@@ -0,0 +1,4 @@\n+setState(x)\n+setState(y)\n+showModal()\n+await initialize()\n+++ b/io.py\n@@ -0,0 +1,2 @@\n+save_checkpoint(cursor)\n+return [x for x in jobs[:limit] if x.ready]";
         assert_eq!(names(patch), ["recovery", "ordering", "navigation"]);
+    }
+
+    #[test]
+    fn startup_failure_can_skip_a_later_stage_even_in_a_crowded_patch() {
+        let patch = "\
++++ b/catalog.ts
+@@ -0,0 +1,3 @@
++return { rows: products.slice(0, limit).filter(ready) };
++await save_checkpoint(cursor);
++setState(page);
++++ b/display.ts
+@@ -0,0 +20,5 @@
++stages.push(async () => {
++    await startFeed(config);
++});
++stages.push(() => subscribeToUpdates());
++return run(stages);";
+        let tasks = plan(patch);
+        assert_eq!(tasks.len(), 3);
+        let startup = tasks.iter().find(|task| task.name == "startup").unwrap();
+        assert!(startup.brief.contains("head location `display.ts:21`"));
+        assert!(startup.brief.contains("later stage"));
+    }
+
+    #[test]
+    fn startup_sequence_requires_a_real_followup_on_the_same_side() {
+        for next in [
+            "+// stages.push(onReconnect);",
+            "+const example = 'stages.push(onReconnect)';",
+            "+logs.push(note);",
+            "-stages.push(onReconnect);",
+        ] {
+            let hunk = if next.starts_with('-') {
+                "-1 +1,2"
+            } else {
+                "-0,0 +1,3"
+            };
+            let patch = format!(
+                "+++ b/display.ts\n@@ {hunk} @@\n+stages.push(async () => {{\n+await startFeed();\n{next}"
+            );
+            assert!(
+                !plan(&patch).iter().any(|t| t.brief.contains("later stage")),
+                "{patch}"
+            );
+        }
     }
 
     #[test]
