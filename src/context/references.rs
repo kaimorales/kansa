@@ -119,22 +119,29 @@ pub(super) fn symbols_with_source(
                 continue;
             }
             if let Some(mut hunk) = Hunk::parse(line) {
-                let path = new.as_deref().or(old.as_deref()).unwrap_or_default();
-                record(&mut headers, line, CodeMask::new(path).line(line).code);
-                if headers.len() == 10 {
-                    return headers;
+                // A rename can enter or leave the set of searchable languages.
+                // Keep pathless snippets usable when no file headers were supplied.
+                let pathless = old.is_none() && new.is_none();
+                let before_path = old.as_deref().filter(|p| !sources(p).is_empty());
+                let after_path = new.as_deref().filter(|p| !sources(p).is_empty());
+                let searchable = pathless || before_path.is_some() || after_path.is_some();
+                if searchable {
+                    let path = after_path.or(before_path).unwrap_or_default();
+                    record(&mut headers, line, CodeMask::new(path).line(line).code);
+                    if headers.len() == 10 {
+                        return headers;
+                    }
                 }
                 // Keep consuming the hunk even when only later headers can
                 // contribute. Reserve HEAD reads for searchable source files.
-                let mut pair = (names.len() < 10 && (path.is_empty() || !sources(path).is_empty()))
-                    .then(|| {
-                        masks.begin(
-                            old.as_deref().unwrap_or(path),
-                            new.as_deref().unwrap_or_default(),
-                            hunk.next_new,
-                            &mut read_head,
-                        )
-                    });
+                let mut pair = (names.len() < 10 && searchable).then(|| {
+                    masks.begin(
+                        before_path.unwrap_or_default(),
+                        after_path.unwrap_or_default(),
+                        hunk.next_new,
+                        &mut read_head,
+                    )
+                });
                 while !hunk.done() {
                     let Some(raw) = lines.next() else { break };
                     if raw.starts_with(r"\ No newline") {
@@ -146,10 +153,10 @@ pub(super) fn symbols_with_source(
                     };
                     let Some(source) = raw.get(1..) else { continue };
                     // A context declaration may be commented out on only one side.
-                    if !raw.starts_with('+') {
+                    if (pathless || before_path.is_some()) && !raw.starts_with('+') {
                         record(&mut names, raw, before.line(source).code);
                     }
-                    if !raw.starts_with('-') {
+                    if (pathless || after_path.is_some()) && !raw.starts_with('-') {
                         record(&mut names, raw, after.line(source).code);
                     }
                 }
@@ -424,6 +431,19 @@ mod tests {
     }
 
     #[test]
+    fn renames_keep_declarations_only_from_supported_revisions() {
+        for (old, new, expected) in [
+            ("client.swift", "client.swift.disabled", "calculateTotal"),
+            ("client.swift.disabled", "client.swift", "computePrice"),
+        ] {
+            let patch = format!(
+                "--- a/{old}\n+++ b/{new}\n@@ -1,2 +1,2 @@\n-func calculateTotal() {{}}\n+func computePrice() {{}}\n // unchanged\n"
+            );
+            assert_eq!(symbols(&patch, ""), BTreeSet::from([expected.to_owned()]));
+        }
+    }
+
+    #[test]
     fn supported_components_and_tests_keep_prefix_masking() {
         for path in [
             "ui/view.vue",
@@ -609,6 +629,53 @@ mod tests {
         assert_eq!(rows[1], "a.ts:4:Checkout();");
         assert!(rows[2].starts_with("b.ts:1:") && rows[2].contains("Checkout();"));
         assert!(rows.iter().all(|row| row.chars().count() <= 170));
+    }
+
+    #[test]
+    fn exact_size_unterminated_caller_is_complete_but_an_overrun_is_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        let fill = 128 * 1024 - "//\nCheckout();".len();
+        for (path, extra) in [("a.ts", ""), ("b.ts", " ")] {
+            let source = format!("//{}\nCheckout();{extra}", "x".repeat(fill));
+            std::fs::write(git.dir.join(path), source).unwrap();
+        }
+        commit_files(&git);
+        let names = BTreeSet::from(["Checkout".to_owned()]);
+        assert_eq!(
+            find(&git, &["model.ts"], &names).unwrap(),
+            ["a.ts:2:Checkout();"]
+        );
+    }
+
+    #[test]
+    fn swift_interpolations_survive_the_line_comment_filter() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        for (i, hashes) in ["", "#", "##"].iter().enumerate() {
+            let source = format!(
+                "let note = {hashes}\"\"\"\n// \\{hashes}(Checkout())\n\"\"\"{hashes}\n// \\{hashes}(Checkout())\n"
+            );
+            std::fs::write(git.dir.join(format!("view{i}.swift")), source).unwrap();
+        }
+        commit_files(&git);
+        let names = BTreeSet::from(["Checkout".to_owned()]);
+        assert_eq!(
+            find(&git, &["model.swift"], &names).unwrap(),
+            [
+                r"view0.swift:2:// \(Checkout())",
+                r"view1.swift:2:// \#(Checkout())",
+                r"view2.swift:2:// \##(Checkout())",
+            ]
+        );
     }
 
     #[test]

@@ -51,6 +51,11 @@ pub(super) fn comment_only(path: &str, text: &str) -> bool {
         && !text.contains("\"\"\"")
         && !text.contains("'''")
         && !(path.ends_with(".rs") && text.contains('"'))
+        && !(path.ends_with(".swift")
+            && text
+                .split('\\')
+                .skip(1)
+                .any(|rest| rest.trim_start_matches('#').starts_with('(')))
         && CodeMask::new(path).has_block_comments()
 }
 
@@ -71,7 +76,7 @@ pub(super) fn scan_head<T: Default + Send + 'static>(
     }
     let path = group[0].0;
     let targets: Vec<_> = group.iter().map(|&(_, number, _)| number).collect();
-    let (status, (matched, remaining), _, stopped) = crate::process::capture_with(
+    let (status, (matched, used), _, stopped) = crate::process::capture_with(
         Command::new(git.bin)
             .current_dir(git.dir)
             .args([
@@ -88,17 +93,26 @@ pub(super) fn scan_head<T: Default + Send + 'static>(
             let mut reader = BufReader::with_capacity(512, input.take(limit as u64));
             let mut bytes = Vec::new();
             let mut stopped = true;
+            let mut lookahead = 0;
             let mut matched = T::default();
             let mut candidate = 0;
             for number in 1.. {
                 bytes.clear();
-                if reader.read_until(b'\n', &mut bytes)? == 0 || !bytes.ends_with(b"\n") {
-                    // Trust an unterminated line only at a successful EOF,
-                    // never when the budget cut the line short.
+                if reader.read_until(b'\n', &mut bytes)? == 0 {
                     stopped = reader.get_ref().limit() == 0;
-                    if stopped || bytes.is_empty() {
-                        break;
+                    break;
+                }
+                if !bytes.ends_with(b"\n") {
+                    // At the limit, Take reports EOF even if the line continues.
+                    // Probe the underlying pipe once, then require successful Git
+                    // completion for an unterminated final line.
+                    if reader.get_ref().limit() == 0 {
+                        lookahead = reader.get_mut().get_mut().read(&mut [0])?;
+                        if lookahead != 0 {
+                            break;
+                        }
                     }
+                    stopped = false;
                 }
                 let line = String::from_utf8_lossy(&bytes);
                 let masked = mask.line(line.trim_end_matches(['\r', '\n']));
@@ -112,16 +126,34 @@ pub(super) fn scan_head<T: Default + Send + 'static>(
                     }
                 }
             }
-            Ok(((matched, reader.get_ref().limit() as usize), stopped))
+            let used = limit - reader.get_ref().limit() as usize + lookahead;
+            Ok(((matched, used), stopped))
         },
     )
     .ok()?;
-    *bytes_left = budget - limit + remaining;
+    *bytes_left = budget.saturating_sub(used);
     (stopped || status.success()).then_some(matched)
 }
 
 fn wrapper_prefix(prefix: &str) -> bool {
     prefix.is_empty() || prefix.ends_with([' ', '=', '.'])
+}
+
+fn without_semicolon(statement: &str) -> &str {
+    statement.strip_suffix(';').unwrap_or(statement).trim_end()
+}
+
+fn wrapper_candidate(text: &str, path: &str, pattern: &str) -> bool {
+    text.match_indices(pattern).any(|(start, _)| {
+        let prefix = &text[..start];
+        if !wrapper_prefix(prefix) && !prefix.trim_end().ends_with("*/") {
+            return false;
+        }
+        // Starting at the wrapper preserves trailing quotes and block closers,
+        // but strips valid trailing comments on either side of a semicolon.
+        let suffix = code_only_for(&text[start..], path);
+        without_semicolon(&suffix.clean) == pattern
+    })
 }
 
 fn shell(path: &str) -> bool {
@@ -192,13 +224,9 @@ pub(super) fn find(git: &Repo<'_>, diff: &str, paths: &[String]) -> Option<Strin
                     *text == bare
                 } else {
                     argv.iter().any(|pattern| text.contains(pattern))
-                        || wrappers.iter().any(|pattern| {
-                            text.match_indices(pattern).any(|(start, _)| {
-                                // A preceding block comment disappears during masking.
-                                let prefix = &text[..start];
-                                wrapper_prefix(prefix) || prefix.trim_end().ends_with("*/")
-                            })
-                        })
+                        || wrappers
+                            .iter()
+                            .any(|pattern| wrapper_candidate(text, path, pattern))
                 }
         })
         .collect();
@@ -206,7 +234,7 @@ pub(super) fn find(git: &Repo<'_>, diff: &str, paths: &[String]) -> Option<Strin
     let tool_len = tool.len();
     let matches_call = move |masked: MaskedLine| {
         let statement = masked.clean.as_str();
-        let wrapper = statement.strip_suffix(';').unwrap_or(statement).trim_end();
+        let wrapper = without_semicolon(statement);
         // Each exact pattern begins its first argument after '(' or '['.
         // Check that quote at this occurrence, even if the same line also
         // contains a different executable call inside an interpolation.
@@ -291,6 +319,40 @@ mod tests {
     }
 
     #[test]
+    fn an_unterminated_hit_must_fit_the_remaining_byte_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        let source = "// job\nnpm('test');";
+        std::fs::write(git.dir.join("job.ts"), source).unwrap();
+        commit_files(&git);
+        for (limit, expected) in [
+            (source.len() - 1, false),
+            (source.len(), true),
+            (source.len() + 1, true),
+        ] {
+            let mut left = limit;
+            let seen = scan_head(
+                &git,
+                &[("job.ts", 2, "npm('test');")],
+                CodeMask::new("job.ts"),
+                |seen: &mut bool, _, _| {
+                    *seen = true;
+                    true
+                },
+                Duration::from_secs(3),
+                &mut left,
+            )
+            .unwrap();
+            assert_eq!(seen, expected, "limit {limit}");
+            assert_eq!(left, limit.saturating_sub(source.len()));
+        }
+    }
+
+    #[test]
     fn unrelated_wrapper_names_cannot_spend_the_command_budget() {
         let temp = tempfile::tempdir().unwrap();
         let git = Repo {
@@ -303,11 +365,21 @@ mod tests {
             format!("// {}\npnpm('test');\n", "x".repeat(129 * 1024)),
         )
         .unwrap();
+        std::fs::write(
+            git.dir.join("ab.ts"),
+            format!(
+                "// {}\nconst help = \"try npm('test')\";\n",
+                "x".repeat(129 * 1024)
+            ),
+        )
+        .unwrap();
         for (path, line) in [
             ("b.ts", "npm('test');"),
             ("c.ts", "pnpm('test'); run(['npm', 'test']);"),
             ("d.ts", "pnpm('test'); runner.npm('test');"),
             ("e.ts", "/* docs */npm('test');"),
+            ("f.ts", "npm('test') /* legacy */ ; // notes"),
+            ("g.py", "npm('test')  # notes"),
         ] {
             std::fs::write(git.dir.join(path), format!("// job\n{line}\n")).unwrap();
         }
@@ -320,6 +392,8 @@ mod tests {
                 "c.ts:2:pnpm('test'); run(['npm', 'test']);",
                 "d.ts:2:pnpm('test'); runner.npm('test');",
                 "e.ts:2:/* docs */npm('test');",
+                "f.ts:2:npm('test') /* legacy */ ; // notes",
+                "g.py:2:npm('test')  # notes",
             ]
         );
     }
@@ -339,6 +413,11 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
+            git.dir.join("00.ts"),
+            format!("// {}\n/* book('list') */\n", "x".repeat(129 * 1024)),
+        )
+        .unwrap();
+        std::fs::write(
             git.dir.join("a.ts"),
             format!(
                 "// job\nbook('list');\n// {}\n/* example */ book('list');\n",
@@ -347,6 +426,11 @@ mod tests {
         )
         .unwrap();
         std::fs::write(git.dir.join("b.ts"), "// job\nbook('list');\n").unwrap();
+        std::fs::write(
+            git.dir.join("bb.ts"),
+            "// job\n/* book('list') */ book('list');\n",
+        )
+        .unwrap();
         std::fs::write(git.dir.join("c.ts"), "/* notes\n// */ book('list');\n").unwrap();
         std::fs::write(
             git.dir.join("d.ts"),
@@ -360,6 +444,7 @@ mod tests {
             [
                 "a.ts:2:book('list');",
                 "b.ts:2:book('list');",
+                "bb.ts:2:/* book('list') */ book('list');",
                 "c.ts:2:// */ book('list');",
                 "d.ts:2:// ${run(['book', 'list'])}`;",
             ]
