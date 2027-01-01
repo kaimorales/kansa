@@ -25,7 +25,10 @@ async function main() {
     // A truncated rollout must not obscure measurements from other passes.
     sessions.push(await usage(file).catch(() => null));
   }
-  console.log(JSON.stringify(sessions));
+  const invocations = fs.existsSync("invocations")
+    ? fs.readFileSync("invocations", "utf8").split("\n").slice(0, -1)
+    : [];
+  console.log(JSON.stringify({ invocations, sessions }));
 }
 
 main();

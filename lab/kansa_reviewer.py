@@ -56,7 +56,9 @@ class KansaReviewer(BaseInstalledAgent):
         # The task's allowlist only permits model APIs. Build once on the host.
         binary = Path(os.environ["KANSA_BIN"]).resolve(strict=True)
         await environment.upload_file(binary, BINARY)
-        await self.exec_as_root(environment, f"chmod 755 {BINARY}")
+        meter = "/installed-agent/counted-codex"
+        await environment.upload_file(Path(__file__).with_name("counted-codex"), meter)
+        await self.exec_as_root(environment, f"chmod 755 {BINARY} {meter}")
         result = await self.exec_as_agent(environment, f"{BINARY} --version && sha256sum {BINARY} && codex --version")
         (self.logs_dir / "versions.txt").write_text(result.stdout)
         self._version = result.stdout.splitlines()[0].removeprefix("kansa ")
@@ -71,7 +73,7 @@ gh_bin = "disabled"
 max_diff_bytes = 0
 [reviewer]
 backend = "codex"
-bin = "codex"
+bin = "counted-codex"
 model = {json.dumps(model)}
 effort = "{self.options.reasoning_effort}"
 adaptive_effort = {json.dumps(self.options.adaptive_effort)}
@@ -81,16 +83,16 @@ timeout_secs = 900
             config += f'judge_model = {json.dumps(self.options.judge_model)}\njudge_effort = "high"\n'
         return config
 
-    async def record_usage(
-        self, environment: BaseEnvironment, context: AgentContext, expected: list[str] | None,
-    ) -> None:
+    async def record_usage(self, environment: BaseEnvironment, context: AgentContext) -> None:
         # Usage is optional. Never turn missing accounting data into a billable retry.
         try:
             script = Path(__file__).with_name("codex_usage.cjs")
             await environment.upload_file(script, f"{WORK}/codex/usage.cjs")
             result = await self.exec_as_agent(environment, "node usage.cjs", cwd=f"{WORK}/codex")
             usage = {}
-            sessions = json.loads(result.stdout)
+            report = json.loads(result.stdout)
+            sessions = report["sessions"]
+            expected = report["invocations"]
             for session in sessions:
                 if session is None:
                     continue
@@ -101,7 +103,7 @@ timeout_secs = 900
                 counts.n_output_tokens += outputs
             if usage:
                 context.model_usage = usage
-            # A missing verifier rollout must not make the primary look like the whole trial.
+            # Repeated launches of the same model need distinct, complete rollouts.
             if expected and None not in sessions and Counter(row[0] for row in sessions) == Counter(expected):
                 context.n_input_tokens = sum(row.n_input_tokens for row in usage.values())
                 context.n_cache_tokens = sum(row.n_cache_tokens for row in usage.values())
@@ -112,7 +114,6 @@ timeout_secs = 900
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         started = time.monotonic()
         attempted = False
-        expected = None
         try:
             task = task_coordinates(instruction)
             # The PR base tip is for the grader. Kansa checks the tagged merge base.
@@ -137,7 +138,7 @@ timeout_secs = 900
             await self.exec_as_agent(
                 environment,
                 f"""printf '%s\\n' 'web_search = "disabled"' > {WORK}/codex/config.toml && """
-                f"{BINARY} --config {WORK}/kansa.toml check --mode standard --base {tag} "
+                f'PATH=/installed-agent:"$PATH" {BINARY} --config {WORK}/kansa.toml check --mode standard --base {tag} '
                 f"--repo {shlex.quote(pr['repo'])} --pr-context {WORK}/pr.json --json > {WORK}/decision.json",
                 cwd=REPO_DIR,
                 env={"CODEX_HOME": f"{WORK}/codex", "CODEX_API_KEY": key},
@@ -145,15 +146,10 @@ timeout_secs = 900
             path = self.logs_dir / "decision.json"
             await environment.download_file(f"{WORK}/decision.json", path)
             decision = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
-            # Standard adds this suffix only when the verifier actually ran.
-            expected = [self._parse_model_name(self.model_name or "")[1]]
-            judge = self.options.judge_model
-            if judge and decision["model"].endswith(f" → {judge} verification"):
-                expected.append(judge)
             rows = validated_comments(decision, pr, "standard")
             await write_review(self, environment, task, started, normalize({"comments": rows}))
         except Exception as error:
             raise ReviewInfraError(f"Kansa did not produce a usable review: {error}") from error
         finally:
             if attempted:
-                await self.record_usage(environment, context, expected)
+                await self.record_usage(environment, context)

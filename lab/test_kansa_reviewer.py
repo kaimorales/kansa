@@ -40,25 +40,27 @@ assert "Keep totals accurate" in sys.stdin.read()
 model = sys.argv[sys.argv.index("--model") + 1]
 with (home / "calls").open("a") as log:
     print(model, file=log)
-if os.environ["RESULT"] in ("clean", "truncated") or (
-    os.environ["RESULT"] == "partial" and model == "gpt-6.2-astra"
+attempt = len((home / "calls").read_text().splitlines())
+result = os.environ["RESULT"]
+if result in ("clean", "truncated", "repeat") or (result == "repeat_partial" and attempt == 1) or (
+    result == "partial" and model == "gpt-6.2-astra"
 ):
     sessions = home / "sessions" / "2026"
     sessions.mkdir(parents=True, exist_ok=True)
-    with (sessions / f"rollout-{model}.jsonl").open("w") as log:
+    with (sessions / f"rollout-{model}-{attempt}.jsonl").open("w") as log:
         print(json.dumps(dict(type="turn_context", payload=dict(model=model))), file=log)
         for n in (5, 100):
             usage = dict(input_tokens=n, cached_input_tokens=2, output_tokens=4)
             print(json.dumps(dict(type="event_msg", payload=dict(type="token_count",
                              info=dict(total_token_usage=usage)))), file=log)
-        if os.environ["RESULT"] == "truncated" and model == "gpt-6.2-sol":
+        if result == "truncated" and model == "gpt-6.2-sol":
             print("{", file=log)
-if os.environ["RESULT"] == "fail":
+if result == "fail":
     sys.exit(1)
 finding = dict(path="order.py", line=1, severity="high", confidence=1.0,
                title="Total", body="Tax omitted", source_line="total = subtotal")
 print(json.dumps(dict(summary="Checked", verdict="comment",
-                      findings=[finding] if os.environ["RESULT"] == "bug" else [])))
+                      findings=[finding] if result in ("bug", "repeat", "repeat_partial") else [])))
 """
 
 
@@ -76,6 +78,9 @@ class LocalTask:
         local = dict(env or {})
         if "CODEX_HOME" in local:
             local["CODEX_HOME"] = str(self.root / local["CODEX_HOME"][1:])
+            if self.env["RESULT"] in ("repeat", "repeat_partial"):
+                # Two invocations of the same model with one final decision.
+                command = f"({command}) && ({command})"
         process = subprocess.run(["bash", "-c", command], cwd=self.root / (cwd or "/")[1:],
                                  env={**self.env, **local}, capture_output=True, text=True, timeout=30)
         return SimpleNamespace(return_code=process.returncode, stdout=process.stdout, stderr=process.stderr)
@@ -181,6 +186,20 @@ class ReviewerTests(unittest.TestCase):
         self.assertEqual(list(self.context.model_usage), ["gpt-6.2-astra"])
         self.assertIsNone(self.context.n_input_tokens)
         self.assertTrue(self.review.exists())
+
+    def test_partial_retry_usage_never_becomes_a_trial_total(self):
+        self.review_task("repeat_partial")
+        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
+        self.assertIsNone(self.context.n_input_tokens)
+        self.assertIsNone(self.context.n_output_tokens)
+        self.assertIsNone(self.context.n_cache_tokens)
+
+    def test_fully_metered_retries_count_each_invocation(self):
+        self.review_task("repeat")
+        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 200)
+        self.assertEqual(self.context.n_input_tokens, 200)
+        self.assertEqual(self.context.n_output_tokens, 8)
+        self.assertEqual(self.context.n_cache_tokens, 4)
 
     def test_failed_artifact_write_preserves_usage_and_error(self):
         with patch("lab.kansa_reviewer.write_review", side_effect=OSError("write failed")):

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Record only the model identifier, once per launch including internal retries.
+set -eu
+model=""
+previous=""
+for arg do
+    if [ "$previous" = --model ]; then
+        model=$arg
+        break
+    fi
+    previous=$arg
+done
+printf '%s\n' "$model" >> "$CODEX_HOME/invocations"
+exec codex "$@"
