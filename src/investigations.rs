@@ -235,6 +235,7 @@ enum StringStyle {
     Component,
     ComponentScript,
     ComponentMarkup,
+    ComponentStyle,
     Go,
     Dart,
     Java,
@@ -247,6 +248,7 @@ enum StringStyle {
 
 #[derive(PartialEq)]
 struct CommentStyle {
+    jsx: bool,
     hash: HashComments,
     line_slash: bool,
     blocks: BlockComments,
@@ -281,6 +283,7 @@ fn comment_style(path: &str) -> CommentStyle {
         _ => (Never, true, Flat),
     };
     CommentStyle {
+        jsx: matches!(ext, "js" | "jsx" | "tsx" | "mjs" | "cjs"),
         hash,
         line_slash,
         blocks,
@@ -435,27 +438,25 @@ impl StringStyle {
 
     // Only switch languages outside literals and comments. A complete script
     // tag starts a fresh JS expression context, even on the same line.
-    fn component_tag(&mut self, rest: &str) -> Option<usize> {
-        use StringStyle::{Component, ComponentMarkup, ComponentScript};
-        let marker = match self {
-            Component | ComponentMarkup => "<script",
-            ComponentScript => "</script",
-            _ => return None,
+    fn component_tag(&mut self, rest: &str, at_start: bool) -> Option<usize> {
+        use StringStyle::{Component, ComponentMarkup, ComponentScript, ComponentStyle};
+        let tag = |name: &str| {
+            rest.get(..name.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(name))
+                && rest[name.len()..].starts_with(|c: char| c == '>' || c.is_whitespace())
         };
-        if !rest
-            .get(..marker.len())
-            .is_some_and(|name| name.eq_ignore_ascii_case(marker))
-            || !rest[marker.len()..].starts_with(|c: char| c == '>' || c.is_whitespace())
-        {
-            if *self == Component {
+        *self = match self {
+            Component | ComponentMarkup if tag("<script") => ComponentScript,
+            Component | ComponentMarkup if tag("<style") => ComponentStyle,
+            ComponentScript if tag("</script") => ComponentMarkup,
+            ComponentStyle if tag("</style") => ComponentMarkup,
+            Component
+                if at_start && rest[1..].starts_with(|c: char| c.is_alphabetic() || c == '/') =>
+            {
                 *self = ComponentMarkup;
+                return None;
             }
-            return None;
-        }
-        *self = if *self == ComponentScript {
-            ComponentMarkup
-        } else {
-            ComponentScript
+            _ => return None,
         };
         Some(rest.find('>').map_or(rest.len(), |pos| pos + 1))
     }
@@ -472,28 +473,85 @@ fn jsx_closing_tag(prefix: &str, after_slash: &str) -> bool {
             .starts_with('>')
 }
 
-// A slash in JSX text can otherwise consume the next expression up to
-// the closing tag. Inspect masked tokens so quoted attributes do not
-// look like tags. Stop at the preceding angle to exclude comparisons.
-fn jsx_tag_end(code: &str) -> bool {
-    let Some(prefix) = code.trim_end().strip_suffix('>') else {
+#[derive(PartialEq)]
+enum Jsx {
+    Tag,
+    Text,
+    Closing,
+    Expression(usize),
+}
+
+fn jsx_opener(code: &str, tag: &str) -> bool {
+    if !js_expression_start(code) {
         return false;
-    };
-    let Some(angle) = prefix.rfind(['<', '>']) else {
-        return false;
-    };
-    let (before, tag) = prefix.split_at(angle);
-    let Some(body) = tag.strip_prefix('<') else {
-        return false;
-    };
-    let name = body.strip_prefix('/').unwrap_or(body).trim_start();
-    if name.is_empty() {
+    }
+    if tag.starts_with('>') {
         return true; // Fragment.
     }
-    let rest = name.trim_start_matches(|c: char| c.is_alphanumeric() || "_$.-:".contains(c));
-    rest.len() < name.len()
-        && (rest.is_empty() || rest == "/" || rest.starts_with(char::is_whitespace))
-        && (body.starts_with('/') || js_expression_start(before))
+    if !tag.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '$')) {
+        return false;
+    }
+    let suffix = tag.trim_start_matches(|c: char| c.is_alphanumeric() || "_$.-:".contains(c));
+    let tail = suffix.trim_start();
+    // TSX generic arrows disambiguate their type parameters with a comma,
+    // constraint or default. A comparison also cannot open a tag after a value.
+    suffix.is_empty()
+        || suffix.starts_with('>')
+        || suffix.starts_with("/>")
+        || (suffix.starts_with(char::is_whitespace)
+            && !tail.starts_with([',', '='])
+            && !tail.starts_with("extends "))
+}
+
+// Enter JS for balanced attribute and child expressions. In particular the
+// angle in an arrow function cannot end a tag, and child text cannot open a
+// comment, regex or template literal.
+fn jsx_markup(stack: &mut Vec<Jsx>, code: &str, rest: &str, c: char) -> bool {
+    use Jsx::{Closing, Expression, Tag, Text};
+    match stack.last_mut() {
+        Some(Tag | Text) if c == '{' => {
+            stack.push(Expression(1));
+            false
+        }
+        Some(mode @ Text) => {
+            if rest.starts_with("</") {
+                *mode = Closing;
+            } else if c == '<' {
+                stack.push(Tag);
+            }
+            true
+        }
+        Some(mode @ Tag) => {
+            if rest.starts_with("/>") {
+                *mode = Closing;
+            } else if c == '>' {
+                *mode = Text;
+            }
+            !matches!(c, '"' | '\'')
+        }
+        Some(Closing) => {
+            if c == '>' {
+                stack.pop();
+            }
+            true
+        }
+        _ if c == '<' && jsx_opener(code, &rest[1..]) => {
+            stack.push(Tag);
+            true
+        }
+        Some(Expression(depth)) => {
+            if c == '{' {
+                *depth += 1;
+            } else if c == '}' {
+                *depth -= 1;
+                if *depth == 0 {
+                    stack.pop();
+                }
+            }
+            false
+        }
+        None => false,
+    }
 }
 
 // Commit the lookahead only for a closed literal. A slash in JSX markup
@@ -685,6 +743,7 @@ pub(crate) struct CodeMask {
     js_after_keyword: bool,
     // Each open parenthesis records whether it introduces a control condition.
     js_parens: Vec<bool>,
+    jsx: Vec<Jsx>,
     // Delimiter depth for each active interpolation, including nested templates.
     interpolations: Vec<(MultilineQuote, usize)>,
 }
@@ -698,6 +757,7 @@ impl CodeMask {
             js_after_value: false,
             js_after_keyword: false,
             js_parens: Vec::new(),
+            jsx: Vec::new(),
             interpolations: Vec::new(),
         }
     }
@@ -746,6 +806,8 @@ impl CodeMask {
         let trimmed = text.trim_start();
         // Only real openers persist across lines, not a guessed continuation at a hunk edge.
         let mut continuation = block_slash
+            && self.style.strings != StringStyle::ComponentMarkup
+            && !matches!(self.jsx.last(), Some(Jsx::Text | Jsx::Tag))
             && self.multiline.is_none()
             && self.depth == 0
             && (trimmed == "*" || trimmed.starts_with("* ") || trimmed.starts_with("*/"));
@@ -766,10 +828,11 @@ impl CodeMask {
         let mut regex_possible = javascript;
         let mut after_condition = false;
         let mut after_postfix = false;
+        let mut after_jsx = false;
         while let Some((i, c)) = chars.next() {
             let rest = &text[i..];
             if c == '<' && self.depth == 0 {
-                if let Some(len) = self.style.strings.component_tag(rest) {
+                if let Some(len) = self.style.strings.component_tag(rest, start.is_none()) {
                     while chars.next_if(|(pos, _)| *pos < i + len).is_some() {}
                     self.js_after_keyword = false;
                     self.js_after_value = false;
@@ -792,7 +855,9 @@ impl CodeMask {
                 }
                 continue;
             }
-            if opener {
+            let markup = self.style.jsx && jsx_markup(&mut self.jsx, &code, rest, c);
+            let slash_text = markup || self.style.strings == StringStyle::ComponentMarkup;
+            if !slash_text && opener {
                 self.depth = 1;
                 chars.next();
                 // Treat surrounding whitespace as part of the comment gap.
@@ -809,7 +874,7 @@ impl CodeMask {
                     break;
                 }
             }
-            if (self.style.line_slash && rest.starts_with("//"))
+            if (!slash_text && self.style.line_slash && rest.starts_with("//"))
                 || (matches!(self.style.hash, HashComments::Sql) && rest.starts_with("--"))
             {
                 break;
@@ -853,14 +918,16 @@ impl CodeMask {
                 && (c == '!' || update)
                 && !after_condition
                 && (after_postfix || js_ends_value(code.trim_end()));
-            if c == '/'
+            if markup {
+                code.push(c);
+            } else if c == '/'
                 && javascript
                 && regex_possible
                 && !after_postfix
                 && (!clean.is_empty() || !self.js_after_value)
                 && (after_condition || js_expression_start(&clean))
                 && !jsx_closing_tag(&clean, &rest[1..])
-                && !jsx_tag_end(&code)
+                && !after_jsx
             {
                 // A failed scan has already reached the end of this line.
                 // Avoid repeatedly scanning an unterminated character class.
@@ -923,6 +990,9 @@ impl CodeMask {
                 }
             }
             if javascript && !c.is_whitespace() {
+                after_jsx = markup && c == '>';
+            }
+            if javascript && !markup && !c.is_whitespace() {
                 if update {
                     chars.next();
                     code.push(c);
@@ -948,7 +1018,7 @@ impl CodeMask {
         if javascript && !code.is_empty() {
             self.js_after_keyword = js_control_keyword(&code);
             self.js_after_value = after_postfix
-                || jsx_tag_end(&code)
+                || after_jsx
                 || (!self.js_after_keyword && !after_condition && js_ends_value(&code));
         }
         MaskedLine {
@@ -1353,6 +1423,10 @@ mod tests {
 
             let mut mask = CodeMask::new(path);
             mask.line("<template><span>unpaired `</span></template>");
+            mask.line("<code>assets/*.png</code>");
+            mask.line("<style>/* example");
+            assert!(mask.line("hidden()").code.is_empty());
+            mask.line("*/</style>");
             mask.line("<script lang='ts'>");
             assert_eq!(mask.line("/[/*]/.test(data);").code, "_.test(data);");
             mask.line("const paths = `");
@@ -1371,6 +1445,7 @@ mod tests {
 
             // A clipped hunk can begin after the script tag.
             let mut partial = CodeMask::new(path);
+            partial.line("const small = a < b;");
             partial.line("const pattern = /[/*]/;");
             assert_eq!(partial.line("run()").code, "run()");
         }
@@ -1432,7 +1507,48 @@ mod tests {
     }
 
     #[test]
+    fn jsx_text_cannot_open_comments_but_expressions_can() {
+        let patch = "+++ b/app.tsx\n@@ -1 +1,2 @@\n const hint = <code>src/*.ts</code>;\n+const result = retry(parse(data));";
+        let checks = names(patch);
+        assert!(checks.contains(&"recovery") && checks.contains(&"boundaries"));
+        let mut mask = CodeMask::new("app.jsx");
+        mask.line("return <section>");
+        mask.line("<code>src/*.ts</code>");
+        let line = mask.line("<span>https://site/{retry(data)}</span>");
+        assert!(line.code.contains("retry(data)"));
+        mask.line("{/* example");
+        assert!(mask.line("hidden()").code.is_empty());
+        let line = mask.line("*/ render(data)}</section>;");
+        assert!(line.code.contains("render(data)"));
+        assert_eq!(mask.line("run();").code, "run();");
+
+        for (path, line) in [
+            ("app.ts", "const r = <RegExp>/[/*]/;"),
+            ("app.tsx", "const f = <T,>(x: T) => /[/*]/.test(x);"),
+            (
+                "app.tsx",
+                "const f = <T extends {}>(x: T) => /[/*]/.test(x);",
+            ),
+            ("app.tsx", "const r = a<b && count > /[/*]/.test(x);"),
+        ] {
+            let mut mask = CodeMask::new(path);
+            assert!(!mask.line(line).code.contains("[/*]"), "{line}");
+            mask.line("/* real comment");
+            assert!(mask.line("hidden()").code.is_empty(), "{line}");
+            assert_eq!(mask.line("*/ run();").code, "run();", "{line}");
+        }
+    }
+
+    #[test]
     fn jsx_text_slashes_keep_commands_visible_without_unmasking_regexes() {
+        let button = "return <button onClick={() => toggle()}>/{retry(parse(data))}</button>";
+        let checks = names(&format!("+++ b/app.tsx\n@@ -0,0 +1 @@\n+{button}"));
+        assert!(checks.contains(&"recovery") && checks.contains(&"boundaries"));
+        let mut multiline = CodeMask::new("app.tsx");
+        multiline.line("return <Button");
+        multiline.line(" onClick={() => { if (value > 0) toggle(); }}");
+        let line = multiline.line(">/{retry(parse(data))}</Button>");
+        assert!(line.code.contains("retry(parse(data))"));
         let source = "return <code>/{run(['parcel', 'pack'])}</code>;";
         let line = code_only_for(source, "app.js");
         assert!(line.starts_literal(source.find("'parcel'").unwrap()));

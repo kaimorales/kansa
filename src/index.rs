@@ -618,7 +618,8 @@ fn find_siblings(
         } else {
             let old = match old_by_path.get(diff.previous_path(src)) {
                 Some(&(grammar, old))
-                    if grammar == file.grammar && old.definitions.len() < syntax::MAX_DEFINITIONS =>
+                    if grammar == file.grammar
+                        && old.definitions.len() < syntax::MAX_DEFINITIONS =>
                 {
                     callable_hashes(old)
                 }
@@ -2066,7 +2067,8 @@ mod tests {
             grammar: "javascript",
             size: 0,
         });
-        let client = syntax::parse("client.js", b"function connect() {} function query() {}").unwrap();
+        let client =
+            syntax::parse("client.js", b"function connect() {} function query() {}").unwrap();
         let facts = [None, Some(client.clone()), Some(client)];
         let changed = BTreeSet::from(["client.js"]);
         for (header, has_head, expected) in [
