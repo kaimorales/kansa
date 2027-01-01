@@ -160,6 +160,25 @@ struct Row<'a> {
 }
 
 impl Row<'_> {
+    // A pair of string commands can suggest a dispatch API. A plain function
+    // mock may accept both even if the production callable has a different role.
+    fn command_target(&self) -> Option<&str> {
+        if !self.changed || self.removed || self.has("log debug trace print warn info error") {
+            return None;
+        }
+        let (name, args) = self.code.split_once('(')?;
+        let name = name.trim_end();
+        let args = args.trim_end_matches(';').trim();
+        let (_, raw) = self.text.split_once('(')?;
+        (!name.is_empty()
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_$".contains(&c))
+            && args.strip_suffix(')')?.trim() == "_"
+            && raw.trim_start().starts_with(['\'', '"']))
+        .then_some(name)
+    }
+
     fn has(&self, terms: &str) -> bool {
         self.words
             .split_ascii_whitespace()
@@ -255,6 +274,17 @@ impl Leads {
             let write = has("write save persist commit flush publish enqueue send");
             let mut ask = |name, score, question| self.ask(row, name, score, question);
 
+            if matches!(
+                row.path.rsplit_once('.'),
+                Some((_, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py"))
+            ) && row.command_target().is_some_and(|name| {
+                rows.get(i + 1).is_some_and(|next| {
+                    row.number.checked_add(1) == Some(next.number)
+                        && next.command_target() == Some(name)
+                })
+            }) {
+                ask("callable", 9, "Trace the callee of these adjacent calls back to its production constructor or registration. Compare its real argument contract and side effects with the way existing callers use it. A permissive mock may accept arbitrary arguments. Check wrappers and overloads before reporting a concrete failure.");
+            }
             if has("infinity unlimited unbounded")
                 || has("limit attempts retries timeout iterations")
                     && has("0 none null disabled")
@@ -373,6 +403,29 @@ mod tests {
 
     fn names(diff: &str) -> Vec<&'static str> {
         plan(diff).into_iter().map(|t| t.name).collect()
+    }
+
+    #[test]
+    fn repeated_commands_check_the_real_callable_contract() {
+        let plan_for = |body| plan(&format!("+++ b/src/worker.ts\n@@ -0,0 +7,2 @@\n+{body}"));
+        let py = "+++ b/src/job.py\n@@ -0,0 +1,2 @@\n+job('start')\n+job('stop')";
+        assert!(names(py).contains(&"callable"));
+        let tasks = plan_for("worker('pause');\n+worker('resume');");
+        let task = tasks.iter().find(|t| t.name == "callable").unwrap();
+        assert!(task.brief.contains("src/worker.ts:7"));
+        assert!(!task.brief.contains("pause"));
+        for body in [
+            "worker('pause');\n+other('resume');",
+            "worker('pause');\n+worker(payload);",
+            "worker.pause();\n+worker.resume();",
+            "// worker('pause');\n+worker('resume');",
+            "log('pause');\n+log('resume');",
+        ] {
+            assert!(
+                !plan_for(body).iter().any(|t| t.name == "callable"),
+                "{body}"
+            );
+        }
     }
 
     #[test]
