@@ -289,11 +289,11 @@ fn call_end(mut node: Node<'_>) -> u32 {
 }
 
 impl Facts {
-    pub fn direct_call_lines(&self) -> std::collections::BTreeSet<u32> {
+    pub fn direct_calls(&self) -> std::collections::BTreeSet<(u32, String)> {
         self.references
             .iter()
             .filter(|r| r.direct)
-            .map(|r| r.line)
+            .map(|r| (r.line, r.name.clone()))
             .collect()
     }
 

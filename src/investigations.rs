@@ -281,8 +281,9 @@ impl Leads {
                 rows.get(i + 1).is_some_and(|next| {
                     row.number.checked_add(1) == Some(next.number)
                         && next.command_target() == Some(name)
-                        && calls.get(row.path).is_some_and(|lines| {
-                            lines.contains(&row.number) && lines.contains(&next.number)
+                        && calls.get(row.path).is_some_and(|sites| {
+                            sites.contains(&(row.number, name.to_owned()))
+                                && sites.contains(&(next.number, name.to_owned()))
                         })
                 })
             }) {
@@ -411,7 +412,7 @@ mod tests {
     fn indexed_plan(path: &str, prefix: &str, body: &str, suffix: &str) -> Vec<Investigation> {
         let source = format!("{prefix}{}{suffix}", body.replace("\n+", "\n"));
         let facts = crate::syntax::parse(path, source.as_bytes()).unwrap();
-        let calls = DirectCalls::from([(path.to_owned(), facts.direct_call_lines())]);
+        let calls = DirectCalls::from([(path.to_owned(), facts.direct_calls())]);
         let line = prefix.lines().count() + 1;
         super::plan(
             &format!("+++ b/{path}\n@@ -0,0 +{line},2 @@\n+{body}"),
@@ -421,6 +422,15 @@ mod tests {
 
     #[test]
     fn command_examples_outside_executable_code_stay_quiet() {
+        // A helper inside an interpolation can be a direct call on the same
+        // line as a literal example of a different call.
+        let examples = indexed_plan(
+            "app.py",
+            "f'''\n",
+            "worker('pause') # {pause_help()}\n+worker('resume') # {resume_help()}",
+            "\n'''",
+        );
+        assert!(!examples.iter().any(|task| task.name == "callable"));
         for (path, before, after) in [
             ("app.py", "\"\"\"\n", "\n\"\"\""),
             ("app.js", "/*\n", "\n*/"),

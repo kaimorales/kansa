@@ -186,7 +186,7 @@ impl File {
         format!("v6:{}:{}", self.grammar, self.oid)
     }
 }
-pub type DirectCalls = BTreeMap<String, BTreeSet<u32>>;
+pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, String)>>;
 
 #[derive(Default, Debug)]
 pub struct Evidence {
@@ -653,9 +653,7 @@ pub fn inspect(
                 "javascript" | "typescript" | "tsx" | "python"
             )
         {
-            stats
-                .direct_calls
-                .insert(path.to_owned(), f.direct_call_lines());
+            stats.direct_calls.insert(path.to_owned(), f.direct_calls());
         }
         let old = (heads..base_end).contains(&i);
         let edits = patch
