@@ -26,8 +26,10 @@ pub struct Member {
 
 fn member(node: Node<'_>, source: &str, role: Role) -> Option<Member> {
     let field = match node.kind() {
+        // Python field writes bind the attribute but still touch the field.
+        // A JS callable assignment binds the method being declared instead.
         "attribute" => "attribute",
-        "member_expression" => "property",
+        "member_expression" if role != Role::Binding => "property",
         _ => return None,
     };
     let object = node.child_by_field_name("object")?;
@@ -669,7 +671,7 @@ impl Facts {
             }
             return;
         }
-        if role != Role::Binding && self.members.len() < 128 {
+        if self.members.len() < 128 {
             if let Some(access) = member(node, source, role) {
                 self.members.push(access);
             }
@@ -1127,6 +1129,23 @@ impl Request {
             .references
             .iter()
             .any(|r| matches!(r.name.as_str(), "pretend" | "run")));
+    }
+
+    #[test]
+    fn python_attribute_writes_are_members_without_becoming_field_reads() {
+        let src = b"def reset(self):\n    self.cards = []\n    self.refresh()\n";
+        let facts = parse("board.py", src).unwrap();
+        let accesses: Vec<_> = facts
+            .members
+            .iter()
+            .map(|m| (m.receiver.as_str(), m.name.as_str(), m.call))
+            .collect();
+        assert_eq!(
+            accesses,
+            [("self", "cards", false), ("self", "refresh", true)]
+        );
+        assert!(!facts.references.iter().any(|r| r.name == "cards"));
+        assert_eq!(calls(&facts), [("refresh", 3, Some("reset"))]);
     }
 
     #[test]

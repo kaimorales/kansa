@@ -827,7 +827,9 @@ fn a_shared_receiver_links_the_edited_read_to_a_unique_method_in_the_caller() {
         "def panel(board):\n    return lambda: board.cards[0]\n",
     )
     .unwrap();
-    fs::write(dir.join("screen.py"), "from view import panel\ndef screen(board, other):\n    read = panel(board)\n    other.erase()\n    board.advance()\n    return read()\n").unwrap();
+    // erase only writes the field. A read on the right-hand side would
+    // hide missing assignment-target evidence when linking the method.
+    fs::write(dir.join("screen.py"), "from view import panel\ndef screen(board, other):\n    read = panel(board)\n    other.advance()\n    board.erase()\n    return read()\n").unwrap();
     fs::write(dir.join("board.py"), "class Board:\n    def erase(self):\n        self.cards = []\n    def advance(self):\n        self.cards = self.cards[1:]\n").unwrap();
     git(dir, &["add", "."]);
     git(dir, &["commit", "-m", "Show the first card"]);
@@ -843,17 +845,17 @@ fn a_shared_receiver_links_the_edited_read_to_a_unique_method_in_the_caller() {
     let cold = read();
     let links = cold.split_once("Cross-file contracts").unwrap().1;
     assert!(
-        links.contains("board.py:4 |     def advance(self):"),
+        links.contains("board.py:2 |     def erase(self):"),
         "{links}"
     );
-    assert!(links.contains("self.cards = self.cards[1:]"));
-    assert!(!links.contains("def erase") && !links.contains("uncommitted"));
+    assert!(links.contains("self.cards = []"));
+    assert!(!links.contains("def advance") && !links.contains("uncommitted"));
     assert!(links.len() < 1800);
     assert!(read().ends_with(links));
     assert!(!explain(dir, store.path(), "syntax_index=false").contains("Possible related method"));
     fs::write(
         dir.join("second.py"),
-        "class Folder:\n    def advance(self):\n        self.cards.sort()\n",
+        "class Folder:\n    def erase(self):\n        self.cards.sort()\n",
     )
     .unwrap();
     git(dir, &["add", "second.py"]);
