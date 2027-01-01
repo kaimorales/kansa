@@ -171,7 +171,7 @@ python3 -m lab.reviewbench --checkout "$checkout" --pr "$pr" \
   --decision "$run/decision.json" --agent kansa "$run/findings.json"
 ```
 
-Pass the prepared merge base to `--base` because Kansa records that exact revision in its decision. The exporter checks it against the common ancestor and preserves the original base tip in the output. Each visible finding needs a verified head line, including findings outside the diff. An unlocated finding fails the conversion so it cannot disappear from scoring. A completed review with no visible findings produces an empty array. Each conversion requires a new output path.
+Preparation requires a unique merge base. A missing or null PR body produces an empty description. Pass the prepared merge base to `--base` because Kansa records that exact revision in its decision. The exporter checks it against the common ancestor and preserves the original base tip in the output. Each visible finding needs a verified head line, including findings outside the diff. An unlocated finding fails the conversion so it cannot disappear from scoring. A completed review with no visible findings produces an empty array. Each conversion requires a new output path.
 
 ## Run Kansa on Validation Bench
 

@@ -63,6 +63,35 @@ class ConversionTests(unittest.TestCase):
             findings=[dict(file="order.py", start_line=1, end_line=1, producer="test-agent",
                            message="Tax omitted\n\nTotal excludes tax")]))
 
+    def test_title_only_metadata_does_not_require_a_pr_body(self):
+        del self.pr["body"]
+        result = self.convert()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.out.read_bytes())["description"], "")
+
+    def test_rejects_metadata_the_cli_cannot_review(self):
+        for update in (dict(pr_number=2**63), dict(title="bad\ntitle"), dict(body="bad\0body"),
+                       dict(body=42), dict(body="x" * (512 * 1024))):
+            with self.subTest(field=next(iter(update))):
+                self.pr.update(update)
+                self.assertNotEqual(self.convert().returncode, 0)
+                self.assertFalse(self.out.exists())
+                self.pr.update(pr_number=17, title="Update totals", body=None)
+
+    def test_ambiguous_merge_bases_cannot_pin_a_review(self):
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=self.root, text=True, env=self.env).strip()
+
+        a, b = self.pr["base"], self.pr["head"]
+        tree = git("rev-parse", "HEAD^{tree}")
+        self.pr["base"] = git("commit-tree", tree, "-m", "left", "-p", a, "-p", b)
+        self.pr["head"] = git("commit-tree", tree, "-m", "right", "-p", b, "-p", a)
+        git("checkout", "-q", "--detach", self.pr["head"])
+        result = self.convert()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"unique merge base", result.stderr)
+        self.assertFalse(self.out.exists())
+
     def test_empty_success_and_no_overwrite(self):
         result = self.convert(self.decision)
         self.assertEqual(result.returncode, 0, result.stderr)

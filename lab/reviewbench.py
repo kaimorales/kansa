@@ -14,7 +14,7 @@ def context(pr, checkout):
     repo = pr["nwo"]
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or pr["repo"] != f"https://github.com/{repo}":
         raise ValueError("inconsistent GitHub repository")
-    if type(pr["pr_number"]) is not int or pr["pr_number"] <= 0:
+    if type(pr["pr_number"]) is not int or not 0 < pr["pr_number"] < 2**63:
         raise ValueError("invalid PR number")
     for key in ("base", "head"):
         if not re.fullmatch("[0-9a-f]{40}", pr[key]):
@@ -22,7 +22,11 @@ def context(pr, checkout):
 
     if not isinstance(pr["title"], str) or not pr["title"].strip():
         raise ValueError("missing PR title")
-    if pr["body"] is not None and not isinstance(pr["body"], str):
+    title = pr["title"].strip()
+    if re.search(r"[\x00-\x1f\x7f-\x9f]", title):
+        raise ValueError("invalid PR title")
+    body = pr.get("body")
+    if body is not None and (not isinstance(body, str) or "\0" in body):
         raise ValueError("invalid PR body")
 
     def git(*args):
@@ -32,8 +36,11 @@ def context(pr, checkout):
 
     if git("rev-parse", "HEAD") != pr["head"]:
         raise ValueError("checkout does not match PR head")
-    return dict(repo=repo, pr=pr["pr_number"], title=pr["title"].strip(), description=pr["body"] or "",
-                head_sha=pr["head"], merge_base_sha=git("merge-base", pr["base"], pr["head"]))
+    bases = git("merge-base", "--all", pr["base"], pr["head"]).splitlines()
+    if len(bases) != 1:
+        raise ValueError("expected a unique merge base")
+    return dict(repo=repo, pr=pr["pr_number"], title=title, description=body or "",
+                head_sha=pr["head"], merge_base_sha=bases[0])
 
 
 def findings(pr, pinned, decision, agent):
@@ -66,9 +73,12 @@ def main():
             if not args.agent.strip():
                 raise ValueError("missing agent name")
             data = findings(pr, data, decision, args.agent)
+        encoded = json.dumps(data, ensure_ascii=False, indent=2).encode()
+        if args.decision is None and len(encoded) > 512 * 1024:
+            raise ValueError("PR context exceeds 512 KiB")
         # A failed attempt must not leave partial output or replace a previous review.
         with tempfile.NamedTemporaryFile(dir=args.output.parent) as tmp:
-            tmp.write(json.dumps(data, ensure_ascii=False, indent=2).encode())
+            tmp.write(encoded)
             tmp.flush()
             os.link(tmp.name, args.output)
     except (OSError, KeyError, ValueError, TypeError, subprocess.CalledProcessError) as error:
