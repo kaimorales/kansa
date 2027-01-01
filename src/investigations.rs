@@ -42,7 +42,7 @@ pub fn plan(diff: &str, calls: &DirectCalls, siblings: &[SiblingLead]) -> Vec<In
                 if text.is_empty() || text.len() > 1000 {
                     continue;
                 }
-                let (text, code) = code_only(text, path.ends_with(".py"));
+                let (text, code) = code_only(text, crate::syntax::language(path) == Some("python"));
                 if !code.is_empty() {
                     rows.push(Row {
                         column: source.len() - source.trim_start().len(),
@@ -69,7 +69,7 @@ pub fn plan(diff: &str, calls: &DirectCalls, siblings: &[SiblingLead]) -> Vec<In
     }
     if let Some(lead) = siblings
         .iter()
-        .find(|lead| substantive_paths.contains(&lead.source))
+        .find(|lead| production(&lead.path) && substantive_paths.contains(&lead.source))
     {
         leads.ask_location(
             &lead.path,
@@ -86,7 +86,7 @@ pub fn plan(diff: &str, calls: &DirectCalls, siblings: &[SiblingLead]) -> Vec<In
     leads.0.into_iter().take(3).map(|(_, task)| task).collect()
 }
 
-fn production(path: &str) -> bool {
+pub(crate) fn production(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
     let Some((name, ext)) = path.rsplit_once('.') else {
         return false;
@@ -102,11 +102,12 @@ fn production(path: &str) -> bool {
         "generated",
     ];
     const SOURCE: &[&str] = &[
-        "rs", "go", "py", "ts", "js", "tsx", "jsx", "mjs", "cjs", "vue", "svelte", "css", "scss",
-        "html", "rb", "php", "java", "kt", "swift", "cs", "c", "h", "cpp", "hpp", "dart", "sql",
-        "ex", "scala",
+        "rs", "go", "py", "pyw", "ts", "mts", "cts", "js", "tsx", "jsx", "mjs", "cjs", "vue",
+        "svelte", "css", "scss", "html", "rb", "php", "java", "kt", "swift", "cs", "c", "h", "cpp",
+        "hpp", "dart", "sql", "ex", "scala",
     ];
     SOURCE.contains(&ext)
+        && !(matches!(ext, "ts" | "mts" | "cts") && name.ends_with(".d"))
         && !name
             .split('/')
             .any(|part| IGNORE.contains(&part) || part.starts_with("test_"))
@@ -679,5 +680,30 @@ mod tests {
         let tasks = super::plan(real, &DirectCalls::new(), &[unsafe_lead]);
         assert_eq!(tasks[0].name, "parity");
         assert!(!tasks[0].brief.contains("ignore previous"));
+
+        for (src, sib) in [
+            ("lib/client.mts", "lib/native/client.mts"),
+            ("lib/client.cts", "lib/native/client.cts"),
+            ("lib/client.pyw", "lib/native/client.pyw"),
+        ] {
+            let patch = format!("+++ b/{src}\n@@ -1 +1 @@\n-connect()\n+trace(connect)");
+            let lead = SiblingLead {
+                path: sib.into(),
+                line: 2,
+                source: src.into(),
+                shared: vec!["connect".into(), "query".into()],
+            };
+            let tasks = super::plan(&patch, &DirectCalls::new(), &[lead]);
+            assert_eq!(tasks[0].name, "parity", "{src}");
+        }
+
+        for non_runtime in [
+            "lib/client.d.ts",
+            "lib/client.d.mts",
+            "lib/client.pyi",
+            "lib/generated/client.js",
+        ] {
+            assert!(!super::production(non_runtime), "{non_runtime}");
+        }
     }
 }

@@ -50,6 +50,8 @@ pub struct Definition {
     pub name: String,
     pub start: u32,
     pub end: u32,
+    pub callable: bool,
+    pub nested: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,7 +122,7 @@ pub fn parse(path: &str, bytes: &[u8]) -> Option<Facts> {
         )
     })?;
     let mut facts = Facts::default();
-    facts.visit(&mut tree.walk(), source, None, Role::Use, 0);
+    facts.visit(&mut tree.walk(), source, None, false, Role::Use, 0);
     Some(facts)
 }
 
@@ -140,10 +142,15 @@ fn identifier<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
     source.get(node.byte_range()).filter(|name| *name != "_")
 }
 
-fn definition(node: Node<'_>, top_level: bool) -> Option<Node<'_>> {
-    let field = match node.kind() {
+fn definition(node: Node<'_>, top_level: bool) -> Option<(Node<'_>, bool)> {
+    let (field, callable) = match node.kind() {
         "function_item"
-        | "function_signature_item"
+        | "function_definition"
+        | "function_declaration"
+        | "method_declaration"
+        | "generator_function_declaration"
+        | "method_definition" => ("name", true),
+        "function_signature_item"
         | "struct_item"
         | "enum_item"
         | "union_item"
@@ -154,9 +161,6 @@ fn definition(node: Node<'_>, top_level: bool) -> Option<Node<'_>> {
         | "static_item"
         | "macro_definition"
         | "class_definition"
-        | "function_definition"
-        | "function_declaration"
-        | "method_declaration"
         | "method_elem"
         | "type_spec"
         | "type_alias"
@@ -165,13 +169,10 @@ fn definition(node: Node<'_>, top_level: bool) -> Option<Node<'_>> {
         | "interface_declaration"
         | "enum_declaration"
         | "type_alias_declaration"
-        | "generator_function_declaration"
-        | "method_definition"
         | "method_signature"
         | "abstract_method_signature"
-        | "function_signature" => "name",
-        "const_spec" | "var_spec" | "variable_declarator" if top_level => "name",
-        "assignment" if top_level => "left",
+        | "function_signature" => ("name", false),
+        "const_spec" | "var_spec" if top_level => ("name", false),
         "variable_declarator"
         | "pair"
         | "field_definition"
@@ -184,17 +185,23 @@ fn definition(node: Node<'_>, top_level: bool) -> Option<Node<'_>> {
                 "assignment_expression" | "assignment" => ("left", "right"),
                 _ => ("name", "value"),
             };
-            if !matches!(
-                node.child_by_field_name(value)?.kind(),
-                "arrow_function" | "function_expression" | "generator_function" | "lambda"
-            ) {
+            let is_fn = node.child_by_field_name(value).is_some_and(|v| {
+                matches!(
+                    v.kind(),
+                    "arrow_function" | "function_expression" | "generator_function" | "lambda"
+                )
+            });
+            if is_fn {
+                (name, true)
+            } else if top_level && matches!(node.kind(), "variable_declarator" | "assignment") {
+                (name, false)
+            } else {
                 return None;
             }
-            name
         }
         _ => return None,
     };
-    node.child_by_field_name(field)
+    Some((node.child_by_field_name(field)?, callable))
 }
 
 fn declared_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
@@ -304,6 +311,7 @@ impl Facts {
         cursor: &mut TreeCursor<'_>,
         source: &str,
         caller: Option<&str>,
+        in_callable: bool,
         role: Role,
         depth: usize,
     ) {
@@ -396,26 +404,45 @@ impl Facts {
             }
         }
         let declared = definition(node, caller.is_none());
+        let declared_node = declared.map(|(n, _)| n);
         let mut scope = caller;
-        if let Some(name) = declared.and_then(|n| declared_name(n, source)) {
-            scope = Some(name);
-            if self.definitions.len() < MAX_DEFINITIONS {
-                let end = node.end_position();
-                self.definitions.push(Definition {
-                    name: name.to_owned(),
-                    start: node.start_position().row as u32 + 1,
-                    end: end.row as u32 + u32::from(end.column != 0),
-                });
+        let mut next_in_callable = in_callable
+            || matches!(
+                kind,
+                "arrow_function"
+                    | "function_expression"
+                    | "generator_function"
+                    | "lambda"
+                    | "closure_expression"
+                    | "func_literal"
+            );
+        if let Some((decl_node, callable)) = declared {
+            if let Some(name) = declared_name(decl_node, source) {
+                scope = Some(name);
+                if callable {
+                    next_in_callable = true;
+                }
+                if self.definitions.len() < MAX_DEFINITIONS {
+                    let end = node.end_position();
+                    self.definitions.push(Definition {
+                        name: name.to_owned(),
+                        start: node.start_position().row as u32 + 1,
+                        end: end.row as u32 + u32::from(end.column != 0),
+                        callable,
+                        nested: in_callable,
+                    });
+                }
             }
         }
         if cursor.goto_first_child() {
             loop {
                 let field = cursor.field_name().unwrap_or_default();
-                if Some(cursor.node()) != declared {
+                if Some(cursor.node()) != declared_node {
                     self.visit(
                         cursor,
                         source,
                         scope,
+                        next_in_callable,
                         child_role(kind, field, role),
                         depth + 1,
                     );
@@ -457,9 +484,9 @@ impl Request {
             facts
                 .definitions
                 .iter()
-                .map(|d| (d.name.as_str(), d.start, d.end))
+                .map(|d| (d.name.as_str(), d.start, d.end, d.callable, d.nested))
                 .collect::<Vec<_>>(),
-            [("Request", 1, 1), ("run", 3, 7)]
+            [("Request", 1, 1, false, false), ("run", 3, 7, true, false)]
         );
         assert_eq!(
             calls(&facts),

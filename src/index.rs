@@ -183,7 +183,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v7:{}:{}", self.grammar, self.oid)
+        format!("v8:{}:{}", self.grammar, self.oid)
     }
 }
 pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, usize)>>;
@@ -364,6 +364,13 @@ impl<'a> Edits<'a> {
         }
     }
 
+    fn substantive(diff: &'a DiffMap, path: &str) -> Self {
+        Self {
+            lines: diff.substantive_edited.get(path).map_or(&[], Vec::as_slice),
+            gaps: diff.substantive_gaps.get(path).map_or(&[], Vec::as_slice),
+        }
+    }
+
     fn within(&self, start: u32, end: u32) -> &'a [u32] {
         let lines = &self.lines[self.lines.partition_point(|n| *n < start)..];
         let added = &lines[..lines.partition_point(|n| *n <= end)];
@@ -429,11 +436,15 @@ fn file_basename(path: &str) -> &str {
 }
 
 fn is_non_runtime(path: &str) -> bool {
+    if !crate::investigations::production(path) {
+        return true;
+    }
     let base = file_basename(path).to_ascii_lowercase();
     let stem = base.rsplit_once('.').map_or(base.as_str(), |(s, _)| s);
     base.ends_with(".d.ts")
         || base.ends_with(".d.mts")
         || base.ends_with(".d.cts")
+        || base.ends_with(".pyi")
         || stem == "types"
         || stem.ends_with(".types")
         || stem.ends_with("_types")
@@ -442,6 +453,7 @@ fn is_non_runtime(path: &str) -> bool {
         || stem.ends_with("_generated")
         || stem.ends_with(".generated")
         || stem.ends_with(".pb")
+        || stem.ends_with(".min")
 }
 
 fn nearby_sibling(src: &str, sib: &str) -> bool {
@@ -474,127 +486,140 @@ fn find_siblings(
     base_end: usize,
     changed: &BTreeSet<&str>,
     diff: &DiffMap,
+    start: Instant,
 ) -> Vec<SiblingLead> {
-    let mut best = BTreeMap::<String, (bool, usize, u32, String, Vec<String>)>::new();
-    for i in 0..heads {
+    if start.elapsed() >= MAX_TIME {
+        return Vec::new();
+    }
+    struct Source<'a> {
+        path: &'a str,
+        lang: &'a str,
+        edited: BTreeSet<&'a str>,
+    }
+    let mut sources = Vec::new();
+    for (i, file) in files.iter().enumerate().take(heads) {
+        if start.elapsed() >= MAX_TIME {
+            return Vec::new();
+        }
         let Some(f) = facts.get(i).and_then(Option::as_ref) else {
             continue;
         };
-        let src = files[i].path.as_str();
+        let src = file.path.as_str();
         if contracts::is_test(src) || is_non_runtime(src) {
             continue;
         }
-        let edits = Edits::file(diff, src, false);
-        let edited: Vec<_> = f
+        let edits = Edits::substantive(diff, src);
+        let edited: BTreeSet<&str> = f
             .definitions
             .iter()
             .filter(|d| {
-                d.name.len() >= 4
+                d.callable
+                    && !d.nested
+                    && d.name.len() >= 4
                     && !is_generic_symbol(&d.name)
                     && !edits.within(d.start, d.end).is_empty()
             })
+            .map(|d| d.name.as_str())
             .collect();
-        if edited.len() < 2 {
-            continue;
-        }
-        let lang = family(files[i].grammar);
-        for (j, file) in files.iter().enumerate().skip(base_end) {
-            let Some(other) = facts.get(j).and_then(Option::as_ref) else {
-                continue;
-            };
-            let sib = file.path.as_str();
-            if changed.contains(sib)
-                || contracts::is_test(sib)
-                || is_non_runtime(sib)
-                || family(file.grammar) != lang
-                || !nearby_sibling(src, sib)
-            {
-                continue;
-            }
-            let other_defs: BTreeMap<&str, u32> =
-                other
-                    .definitions
-                    .iter()
-                    .fold(BTreeMap::new(), |mut map, d| {
-                        map.entry(d.name.as_str())
-                            .and_modify(|line| *line = (*line).min(d.start))
-                            .or_insert(d.start);
-                        map
-                    });
-            // Require at least two non-overlapping edited definitions in `src`
-            // to match definitions in `sib`. Drop container definitions (such as
-            // a class) that wrap multiple non-overlapping matches, then prefer
-            // the outermost method over nested local helpers like arrow callbacks.
-            let matched_src: Vec<_> = edited
-                .iter()
-                .copied()
-                .filter(|d| other_defs.contains_key(d.name.as_str()))
-                .collect();
-            let mut filtered: Vec<_> = matched_src
-                .iter()
-                .copied()
-                .filter(|c| {
-                    let mut inner: Vec<_> = matched_src
-                        .iter()
-                        .copied()
-                        .filter(|o| {
-                            c.start <= o.start
-                                && o.end <= c.end
-                                && (c.start < o.start || o.end < c.end)
-                        })
-                        .collect();
-                    inner.sort_by_key(|o| (o.end, o.start));
-                    let mut count = 0usize;
-                    let mut end = 0u32;
-                    for o in inner {
-                        if o.start > end {
-                            end = o.end;
-                            count += 1;
-                        }
-                    }
-                    count < 2
-                })
-                .collect();
-            filtered.sort_by_key(|d| (d.start, std::cmp::Reverse(d.end), d.name.as_str()));
-            let mut shared = BTreeMap::<&str, u32>::new();
-            let mut last_end = 0u32;
-            for d in filtered {
-                if d.start > last_end && !shared.contains_key(d.name.as_str()) {
-                    last_end = d.end;
-                    shared.insert(d.name.as_str(), other_defs[d.name.as_str()]);
-                }
-            }
-            if shared.len() < 2 {
-                continue;
-            }
-            let same_name = file_basename(src) == file_basename(sib);
-            let line = shared.values().copied().min().unwrap_or(1);
-            let names: Vec<String> = shared.keys().take(4).map(|s| (*s).to_owned()).collect();
-            let count = shared.len();
-            let replace = best.get(sib).is_none_or(|(prev_same, prev_count, ..)| {
-                (same_name, count) > (*prev_same, *prev_count)
+        if edited.len() >= 2 {
+            sources.push(Source {
+                path: src,
+                lang: family(file.grammar),
+                edited,
             });
-            if replace {
-                best.insert(
-                    sib.to_owned(),
-                    (same_name, count, line, src.to_owned(), names),
-                );
-            }
         }
     }
-    let mut ranked: Vec<_> = best.into_iter().collect();
-    ranked.sort_by(|(a, (sa, ca, ..)), (b, (sb, cb, ..))| {
-        sb.cmp(sa).then_with(|| cb.cmp(ca)).then_with(|| a.cmp(b))
+    if sources.is_empty() {
+        return Vec::new();
+    }
+    let mut ranked = Vec::new();
+    for (j, file) in files.iter().enumerate().skip(base_end) {
+        if start.elapsed() >= MAX_TIME {
+            break;
+        }
+        let Some(other) = facts.get(j).and_then(Option::as_ref) else {
+            continue;
+        };
+        let sib = file.path.as_str();
+        if changed.contains(sib) || contracts::is_test(sib) || is_non_runtime(sib) {
+            continue;
+        }
+        let lang = family(file.grammar);
+        if !sources
+            .iter()
+            .any(|s| s.lang == lang && nearby_sibling(s.path, sib))
+        {
+            continue;
+        }
+        let mut other_defs = HashMap::<&str, u32>::new();
+        for d in &other.definitions {
+            if d.callable && !d.nested && d.name.len() >= 4 && !is_generic_symbol(&d.name) {
+                other_defs
+                    .entry(d.name.as_str())
+                    .and_modify(|line| *line = (*line).min(d.start))
+                    .or_insert(d.start);
+            }
+        }
+        if other_defs.len() < 2 {
+            continue;
+        }
+        let mut best: Option<(bool, usize, u32, &str, Vec<String>)> = None;
+        for source in &sources {
+            if start.elapsed() >= MAX_TIME {
+                break;
+            }
+            if source.lang != lang || !nearby_sibling(source.path, sib) {
+                continue;
+            }
+            let mut count = 0usize;
+            let mut line = u32::MAX;
+            let mut names = Vec::new();
+            for &name in &source.edited {
+                if let Some(&sib_line) = other_defs.get(name) {
+                    count += 1;
+                    line = line.min(sib_line);
+                    if names.len() < 4 {
+                        names.push(name.to_owned());
+                    }
+                }
+            }
+            if count < 2 {
+                continue;
+            }
+            let same_name = file_basename(source.path) == file_basename(sib);
+            let replace = best
+                .as_ref()
+                .is_none_or(|(prev_same, prev_count, _, prev_src, _)| {
+                    (same_name, count) > (*prev_same, *prev_count)
+                        || ((same_name, count) == (*prev_same, *prev_count)
+                            && source.path < *prev_src)
+                });
+            if replace {
+                best = Some((same_name, count, line, source.path, names));
+            }
+        }
+        if let Some((same_name, count, line, source, shared)) = best {
+            ranked.push((
+                same_name,
+                count,
+                SiblingLead {
+                    path: sib.to_owned(),
+                    line,
+                    source: source.to_owned(),
+                    shared,
+                },
+            ));
+        }
+    }
+    ranked.sort_by(|(sa, ca, a), (sb, cb, b)| {
+        sb.cmp(sa)
+            .then_with(|| cb.cmp(ca))
+            .then_with(|| a.path.cmp(&b.path))
     });
     ranked
         .into_iter()
         .take(2)
-        .map(|(path, (_, _, line, source, shared))| SiblingLead {
-            path,
-            line,
-            source,
-            shared,
-        })
+        .map(|(_, _, lead)| lead)
         .collect()
 }
 
@@ -1046,7 +1071,7 @@ pub fn inspect(
         }
     }
     if let Some((diff, _)) = patch {
-        stats.siblings = find_siblings(&files, &facts, heads, base_end, &changed, diff);
+        stats.siblings = find_siblings(&files, &facts, heads, base_end, &changed, diff, git.start);
     }
     for lead in &stats.siblings {
         text.push(format!(
@@ -1456,5 +1481,213 @@ mod tests {
         )
         .unwrap();
         assert!(both_ev.siblings.is_empty(), "{:?}", both_ev.siblings);
+    }
+
+    #[test]
+    fn parallel_sibling_filters_non_callables_nested_callbacks_comments_and_stubs() {
+        let repo = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        git(dir, &["init", "-b", "main"]);
+        for sub in ["lib/native", "lib/generated"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let client_js = "const version = 1;\nclass Client {\n  connect(cb) {\n    const encode = (x) => x + 1;\n    const decode = (x) => x - 1;\n    return decode(encode(cb()));\n  }\n  query(sql) {\n    return sql;\n  }\n}\n";
+        let alt_js = "class Alternate {\n  connect(cb) {\n    return cb();\n  }\n  query(sql) {\n    return sql;\n  }\n}\n";
+        let native_js = "function Client() {}\nClient.prototype.connect = function (cb) {\n  const encode = (x) => x + 1;\n  const decode = (x) => x - 1;\n  return decode(encode(cb()));\n}\nClient.prototype.query = function (sql) { return sql }\n";
+        let config_a = "const region = 'us';\nconst currency = 'USD';\n";
+        let config_b = "const region = 'eu';\nconst currency = 'EUR';\n";
+        let client_py = "class Client:\n    def connect(self):\n        return 1\n    def query(self, sql):\n        return sql\n";
+        let stub_pyi = "class Client:\n    def connect(self) -> int: ...\n    def query(self, sql: str) -> str: ...\n";
+        let native_py = "class NativeClient:\n    def connect(self):\n        return 2\n    def query(self, sql):\n        return sql\n";
+        for (path, text) in [
+            ("lib/client.js", client_js),
+            ("lib/alternate.js", alt_js),
+            ("lib/native/client.js", native_js),
+            ("lib/generated/client.js", native_js),
+            ("lib/config.js", config_a),
+            ("lib/fallback.js", config_b),
+            ("lib/client.py", client_py),
+            ("lib/client.pyi", stub_pyi),
+            ("lib/native.py", native_py),
+        ] {
+            fs::write(dir.join(path), text).unwrap();
+        }
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "initial"]);
+
+        // 1. Two edited nested callbacks inside one method must not count as two methods.
+        git(dir, &["switch", "-c", "nested-callbacks", "main"]);
+        fs::write(
+            dir.join("lib/client.js"),
+            client_js
+                .replace("x + 1", "x + 2")
+                .replace("x - 1", "x - 2"),
+        )
+        .unwrap();
+        git(
+            dir,
+            &["commit", "-am", "edit two nested callbacks in connect"],
+        );
+        let diff = DiffMap::parse(&git(dir, &["diff", "main...HEAD"]));
+        let ev = inspect(
+            "git",
+            dir,
+            cache.path(),
+            diff.changed_files(),
+            Some((&diff, "main")),
+            false,
+        )
+        .unwrap();
+        assert!(ev.siblings.is_empty(), "{:?}", ev.siblings);
+
+        // 2. Non-callable top-level constants must not qualify as parallel methods.
+        git(dir, &["switch", "-c", "non-callables", "main"]);
+        fs::write(
+            dir.join("lib/config.js"),
+            "const region = 'ap';\nconst currency = 'JPY';\n",
+        )
+        .unwrap();
+        git(dir, &["commit", "-am", "edit top-level constants"]);
+        let diff = DiffMap::parse(&git(dir, &["diff", "main...HEAD"]));
+        let ev = inspect(
+            "git",
+            dir,
+            cache.path(),
+            diff.changed_files(),
+            Some((&diff, "main")),
+            false,
+        )
+        .unwrap();
+        assert!(ev.siblings.is_empty(), "{:?}", ev.siblings);
+
+        // 3. Unrelated code change + comment-only edits in connect/query must not qualify,
+        // and a comment-only source must not displace a substantive sibling source.
+        git(dir, &["switch", "-c", "comment-displacement", "main"]);
+        fs::write(
+            dir.join("lib/client.js"),
+            client_js
+                .replace("const version = 1;", "const version = 2;")
+                .replace(
+                    "return decode(encode(cb()));",
+                    "return decode(encode(cb())); // note",
+                )
+                .replace("return sql;", "return sql; // note"),
+        )
+        .unwrap();
+        git(
+            dir,
+            &[
+                "commit",
+                "-am",
+                "comment-only method edits plus version bump",
+            ],
+        );
+        let diff = DiffMap::parse(&git(dir, &["diff", "main...HEAD"]));
+        let ev = inspect(
+            "git",
+            dir,
+            cache.path(),
+            diff.changed_files(),
+            Some((&diff, "main")),
+            false,
+        )
+        .unwrap();
+        assert!(ev.siblings.is_empty(), "{:?}", ev.siblings);
+
+        fs::write(
+            dir.join("lib/alternate.js"),
+            alt_js
+                .replace("return cb();", "return cb(1);")
+                .replace("return sql;", "return trace(sql);"),
+        )
+        .unwrap();
+        git(dir, &["commit", "-am", "substantive edits in alternate.js"]);
+        let diff = DiffMap::parse(&git(dir, &["diff", "main...HEAD"]));
+        let ev = inspect(
+            "git",
+            dir,
+            cache.path(),
+            diff.changed_files(),
+            Some((&diff, "main")),
+            false,
+        )
+        .unwrap();
+        assert_eq!(ev.siblings.len(), 1, "{:?}", ev.siblings);
+        assert_eq!(ev.siblings[0].path, "lib/native/client.js");
+        assert_eq!(ev.siblings[0].source, "lib/alternate.js");
+
+        // 4. Python .pyi stub and generated/ files are skipped in favor of runtime sibling.
+        git(dir, &["switch", "-c", "python-stub", "main"]);
+        fs::write(
+            dir.join("lib/client.py"),
+            client_py
+                .replace("return 1", "return 10")
+                .replace("return sql", "return trace(sql)"),
+        )
+        .unwrap();
+        git(dir, &["commit", "-am", "edit python client"]);
+        let diff = DiffMap::parse(&git(dir, &["diff", "main...HEAD"]));
+        let ev = inspect(
+            "git",
+            dir,
+            cache.path(),
+            diff.changed_files(),
+            Some((&diff, "main")),
+            false,
+        )
+        .unwrap();
+        assert_eq!(ev.siblings.len(), 1, "{:?}", ev.siblings);
+        assert_eq!(ev.siblings[0].path, "lib/native.py");
+
+        // 5. Pure code deletions inside two methods still qualify via substantive gaps.
+        git(dir, &["switch", "-c", "pure-deletions", "main"]);
+        fs::write(
+            dir.join("lib/client.js"),
+            "const version = 1;\nclass Client {\n  connect(cb) {\n    const encode = (x) => x + 1;\n    return encode(cb());\n  }\n  query(sql) {\n  }\n}\n",
+        )
+        .unwrap();
+        git(
+            dir,
+            &["commit", "-am", "delete statements in connect and query"],
+        );
+        let diff = DiffMap::parse(&git(dir, &["diff", "main...HEAD"]));
+        let ev = inspect(
+            "git",
+            dir,
+            cache.path(),
+            diff.changed_files(),
+            Some((&diff, "main")),
+            false,
+        )
+        .unwrap();
+        assert_eq!(ev.siblings.len(), 2, "{:?}", ev.siblings);
+        assert_eq!(ev.siblings[0].path, "lib/native/client.js");
+        assert_eq!(ev.siblings[1].path, "lib/alternate.js");
+
+        // 6. Expired deadline stops sibling matching immediately even with matching facts.
+        let expired = Instant::now()
+            .checked_sub(MAX_TIME + Duration::from_secs(1))
+            .unwrap();
+        let files = vec![
+            File {
+                path: "lib/client.js".into(),
+                oid: "a".into(),
+                grammar: "javascript",
+                size: client_js.len(),
+            },
+            File {
+                path: "lib/native/client.js".into(),
+                oid: "b".into(),
+                grammar: "javascript",
+                size: native_js.len(),
+            },
+        ];
+        let facts = vec![
+            syntax::parse("lib/client.js", client_js.as_bytes()),
+            syntax::parse("lib/native/client.js", native_js.as_bytes()),
+        ];
+        let changed: BTreeSet<&str> = ["lib/client.js"].into_iter().collect();
+        assert!(find_siblings(&files, &facts, 1, 1, &changed, &diff, expired).is_empty());
     }
 }
