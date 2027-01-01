@@ -188,9 +188,18 @@ impl File {
 }
 pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, usize)>>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiblingLead {
+    pub path: String,
+    pub line: u32,
+    pub source: String,
+    pub shared: Vec<String>,
+}
+
 #[derive(Default, Debug)]
 pub struct Evidence {
     pub direct_calls: DirectCalls,
+    pub siblings: Vec<SiblingLead>,
     pub parsed: usize,
     pub reused: usize,
     pub skipped: usize,
@@ -371,6 +380,201 @@ fn family(name: &str) -> &str {
         "javascript" | "typescript" | "tsx" => "web",
         _ => name,
     }
+}
+
+fn is_generic_symbol(name: &str) -> bool {
+    matches!(
+        name,
+        "constructor"
+            | "__init__"
+            | "__new__"
+            | "__repr__"
+            | "__str__"
+            | "__eq__"
+            | "__hash__"
+            | "__len__"
+            | "__iter__"
+            | "__enter__"
+            | "__exit__"
+            | "default"
+            | "clone"
+            | "drop"
+            | "from"
+            | "into"
+            | "main"
+            | "init"
+            | "setup"
+            | "teardown"
+            | "render"
+            | "toString"
+            | "valueOf"
+            | "equals"
+            | "hashCode"
+            | "dispose"
+            | "destroy"
+            | "callback"
+    )
+}
+
+fn parent_dir(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
+fn file_basename(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, f)| f)
+}
+
+fn nearby_sibling(src: &str, sib: &str) -> bool {
+    let (da, db) = (parent_dir(src), parent_dir(sib));
+    if da == db {
+        return true;
+    }
+    let child_of = |parent: &str, child: &str| {
+        if parent.is_empty() {
+            !child.contains('/')
+        } else {
+            child
+                .strip_prefix(parent)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .is_some_and(|rest| !rest.contains('/'))
+        }
+    };
+    if child_of(da, db) || child_of(db, da) {
+        return true;
+    }
+    let pa = parent_dir(da);
+    let pb = parent_dir(db);
+    !pa.is_empty() && pa == pb
+}
+
+fn find_siblings(
+    files: &[File],
+    facts: &[Option<Facts>],
+    heads: usize,
+    base_end: usize,
+    changed: &BTreeSet<&str>,
+    diff: &DiffMap,
+) -> Vec<SiblingLead> {
+    let mut best = BTreeMap::<String, (bool, usize, u32, String, Vec<String>)>::new();
+    for i in 0..heads {
+        let Some(f) = facts.get(i).and_then(Option::as_ref) else {
+            continue;
+        };
+        let src = files[i].path.as_str();
+        if contracts::is_test(src) {
+            continue;
+        }
+        let edits = Edits::file(diff, src, false);
+        let edited: Vec<_> = f
+            .definitions
+            .iter()
+            .filter(|d| {
+                d.name.len() >= 4
+                    && !is_generic_symbol(&d.name)
+                    && !edits.within(d.start, d.end).is_empty()
+            })
+            .collect();
+        if edited.len() < 2 {
+            continue;
+        }
+        let lang = family(files[i].grammar);
+        for (j, file) in files.iter().enumerate().skip(base_end) {
+            let Some(other) = facts.get(j).and_then(Option::as_ref) else {
+                continue;
+            };
+            let sib = file.path.as_str();
+            if changed.contains(sib)
+                || contracts::is_test(sib)
+                || family(file.grammar) != lang
+                || !nearby_sibling(src, sib)
+            {
+                continue;
+            }
+            let other_defs: BTreeMap<&str, u32> =
+                other
+                    .definitions
+                    .iter()
+                    .fold(BTreeMap::new(), |mut map, d| {
+                        map.entry(d.name.as_str())
+                            .and_modify(|line| *line = (*line).min(d.start))
+                            .or_insert(d.start);
+                        map
+                    });
+            // Require at least two non-overlapping edited definitions in `src`
+            // to match definitions in `sib`. Drop container definitions (such as
+            // a class) that wrap multiple non-overlapping matches, then prefer
+            // the outermost method over nested local helpers like arrow callbacks.
+            let matched_src: Vec<_> = edited
+                .iter()
+                .copied()
+                .filter(|d| other_defs.contains_key(d.name.as_str()))
+                .collect();
+            let mut filtered: Vec<_> = matched_src
+                .iter()
+                .copied()
+                .filter(|c| {
+                    let mut inner: Vec<_> = matched_src
+                        .iter()
+                        .copied()
+                        .filter(|o| {
+                            c.start <= o.start
+                                && o.end <= c.end
+                                && (c.start < o.start || o.end < c.end)
+                        })
+                        .collect();
+                    inner.sort_by_key(|o| (o.end, o.start));
+                    let mut count = 0usize;
+                    let mut end = 0u32;
+                    for o in inner {
+                        if o.start > end {
+                            end = o.end;
+                            count += 1;
+                        }
+                    }
+                    count < 2
+                })
+                .collect();
+            filtered.sort_by_key(|d| (d.start, std::cmp::Reverse(d.end), d.name.as_str()));
+            let mut shared = BTreeMap::<&str, u32>::new();
+            let mut last_end = 0u32;
+            for d in filtered {
+                if d.start > last_end && !shared.contains_key(d.name.as_str()) {
+                    last_end = d.end;
+                    shared.insert(d.name.as_str(), other_defs[d.name.as_str()]);
+                }
+            }
+            if shared.len() < 2 {
+                continue;
+            }
+            let same_name = file_basename(src) == file_basename(sib);
+            let line = shared.values().copied().min().unwrap_or(1);
+            let names: Vec<String> = shared.keys().take(4).map(|s| (*s).to_owned()).collect();
+            let count = shared.len();
+            let replace = best.get(sib).is_none_or(|(prev_same, prev_count, ..)| {
+                (same_name, count) > (*prev_same, *prev_count)
+            });
+            if replace {
+                best.insert(
+                    sib.to_owned(),
+                    (same_name, count, line, src.to_owned(), names),
+                );
+            }
+        }
+    }
+    let mut ranked: Vec<_> = best.into_iter().collect();
+    ranked.sort_by(|(a, (sa, ca, ..)), (b, (sb, cb, ..))| {
+        sb.cmp(sa).then_with(|| cb.cmp(ca)).then_with(|| a.cmp(b))
+    });
+    ranked
+        .into_iter()
+        .take(2)
+        .map(|(path, (_, _, line, source, shared))| SiblingLead {
+            path,
+            line,
+            source,
+            shared,
+        })
+        .collect()
 }
 
 fn limit_files(files: &mut Vec<File>, bytes: &mut usize, limit: usize, stats: &mut Evidence) {
@@ -820,6 +1024,18 @@ pub fn inspect(
             break;
         }
     }
+    if let Some((diff, _)) = patch {
+        stats.siblings = find_siblings(&files, &facts, heads, base_end, &changed, diff);
+    }
+    for lead in &stats.siblings {
+        text.push(format!(
+            "HEAD {}:{}  parallel definitions ({}) also edited in {}",
+            lead.path,
+            lead.line,
+            lead.shared.join(", "),
+            lead.source
+        ));
+    }
     if !text.is_empty() {
         stats.text=format!("Tree-sitter symbol leads (possible matches only, verify scope and guards). {} files analyzed, {} skipped by budget or parser.\n{}",
             stats.parsed+stats.reused,stats.skipped,text.join("\n").chars().take(3400).collect::<String>());
@@ -1123,5 +1339,99 @@ mod tests {
             "{evidence}"
         );
         assert!(!evidence.contains("unrelated.py"), "{evidence}");
+    }
+
+    #[test]
+    fn parallel_sibling_requires_two_distinct_edited_methods_in_a_nearby_file() {
+        let repo = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        git(dir, &["init", "-b", "main"]);
+        for sub in ["lib/native", "other/pkg"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let client_v1 = "class Client {\n  connect(cb) {\n    const helper = () => cb()\n    return helper()\n  }\n  query(sql) {\n    return sql\n  }\n}\n";
+        let native = "function Client() {}\nClient.prototype.connect = function (cb) { const helper = () => cb(); return helper() }\nClient.prototype.query = function (sql) { return sql }\n";
+        for (path, text) in [
+            ("lib/client.js", client_v1),
+            ("lib/native/client.js", native),
+            ("other/pkg/client.js", native),
+            ("lib/client.test.js", native),
+        ] {
+            fs::write(dir.join(path), text).unwrap();
+        }
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "initial"]);
+
+        // Editing only one method inside class Client must not double-count Client + connect.
+        git(dir, &["switch", "-c", "one-method"]);
+        fs::write(
+            dir.join("lib/client.js"),
+            client_v1.replace("return helper()", "return helper(1)"),
+        )
+        .unwrap();
+        git(dir, &["commit", "-am", "edit connect only"]);
+        let one = DiffMap::parse(&git(dir, &["diff", "main...HEAD"]));
+        let one_ev = inspect(
+            "git",
+            dir,
+            cache.path(),
+            one.changed_files(),
+            Some((&one, "main")),
+            false,
+        )
+        .unwrap();
+        assert!(one_ev.siblings.is_empty(), "{:?}", one_ev.siblings);
+
+        // Editing two distinct methods flags only the untouched nearby sibling with method names.
+        git(dir, &["switch", "-c", "two-methods", "main"]);
+        fs::write(
+            dir.join("lib/client.js"),
+            client_v1
+                .replace("return helper()", "return helper(1)")
+                .replace("return sql", "return trace(sql)"),
+        )
+        .unwrap();
+        git(dir, &["commit", "-am", "edit connect and query"]);
+        let two = DiffMap::parse(&git(dir, &["diff", "main...HEAD"]));
+        let two_ev = inspect(
+            "git",
+            dir,
+            cache.path(),
+            two.changed_files(),
+            Some((&two, "main")),
+            false,
+        )
+        .unwrap();
+        assert_eq!(two_ev.siblings.len(), 1, "{:?}", two_ev.siblings);
+        assert_eq!(two_ev.siblings[0].path, "lib/native/client.js");
+        assert_eq!(two_ev.siblings[0].line, 2);
+        assert_eq!(two_ev.siblings[0].shared, vec!["connect", "query"]);
+        assert!(
+            two_ev
+                .text
+                .contains("HEAD lib/native/client.js:2  parallel definitions (connect, query) also edited in lib/client.js"),
+            "{}",
+            two_ev.text
+        );
+
+        // Updating the sibling in the same PR clears the lead.
+        fs::write(
+            dir.join("lib/native/client.js"),
+            native.replace("return sql", "return trace(sql)"),
+        )
+        .unwrap();
+        git(dir, &["commit", "-am", "update native sibling too"]);
+        let both = DiffMap::parse(&git(dir, &["diff", "main...HEAD"]));
+        let both_ev = inspect(
+            "git",
+            dir,
+            cache.path(),
+            both.changed_files(),
+            Some((&both, "main")),
+            false,
+        )
+        .unwrap();
+        assert!(both_ev.siblings.is_empty(), "{:?}", both_ev.siblings);
     }
 }
