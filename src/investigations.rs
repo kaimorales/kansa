@@ -42,22 +42,24 @@ pub fn plan(diff: &str, calls: &DirectCalls, siblings: &[SiblingLead]) -> Vec<In
                 };
                 let input = source.trim_start();
                 let added = raw.starts_with('+');
-                // Context advances both revisions, even across a language rename.
+                // A context line can open a return object on just one side.
+                let base_context = (!removed && !added).then(|| old_mask.line(input).code);
                 let (path, masked) = if removed {
                     (old_path, old_mask.line(input))
                 } else {
-                    if !added {
-                        old_mask.line(input);
-                    }
                     (path, new_mask.line(input))
                 };
-                if !masked.code.is_empty() && input.trim_end().len() <= 1000 {
+                let base_context = base_context.filter(|code| code != &masked.code);
+                if (!masked.code.is_empty() || base_context.is_some())
+                    && input.trim_end().len() <= 1000
+                {
                     rows.push(Row {
                         column: source.len() - input.len() + masked.column,
                         path,
                         number,
                         removed,
                         changed: removed || added,
+                        base_context,
                         text: masked.clean,
                         words: words(&masked.code),
                         code: masked.code,
@@ -489,6 +491,7 @@ struct Row<'a> {
     number: u32,
     removed: bool,
     changed: bool,
+    base_context: Option<String>,
     text: String,
     code: String,
     words: String,
@@ -577,7 +580,12 @@ impl Leads {
         for removed in [false, true] {
             let mut depth = 0usize;
             for row in rows.iter().filter(|r| !r.changed || r.removed == removed) {
-                let compact = row.code.split_whitespace().collect::<String>();
+                let code = if removed {
+                    row.base_context.as_deref().unwrap_or(&row.code)
+                } else {
+                    &row.code
+                };
+                let compact = code.split_whitespace().collect::<String>();
                 if depth == 0 && !(compact.contains("return{") || compact.contains("=>({")) {
                     continue;
                 }
@@ -1298,6 +1306,16 @@ mod tests {
             names("+++ b/lib.ts\n@@ -1 +1 @@\n-const fallback = 'x'\n+const fallback = 'y'"),
             ["contracts"]
         );
+    }
+
+    #[test]
+    fn return_shape_context_is_masked_on_each_revision() {
+        let patch =
+            "--- a/cart.js\n+++ b/cart.js\n@@ -1,3 +1,4 @@\n+/*\n return {\n-  total,\n };\n+*/";
+        assert_eq!(names(patch), ["contracts"]);
+        let patch =
+            "--- a/cart.js\n+++ b/cart.js\n@@ -1,5 +1,2 @@\n-/*\n return {\n-  total,\n };\n-*/";
+        assert!(names(patch).is_empty());
     }
 
     #[test]

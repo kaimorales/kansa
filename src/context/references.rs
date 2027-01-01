@@ -119,15 +119,13 @@ pub(super) fn symbols(text: &str, path: &str) -> BTreeSet<String> {
                     }
                     hunk.consume(raw);
                     let Some(source) = raw.get(1..) else { continue };
-                    let masked = if raw.starts_with('-') {
-                        before.line(source)
-                    } else {
-                        if !raw.starts_with('+') {
-                            before.line(source);
-                        }
-                        after.line(source)
-                    };
-                    record(raw, masked.code, false);
+                    // A context declaration may be commented out on only one side.
+                    if !raw.starts_with('+') {
+                        record(raw, before.line(source).code, false);
+                    }
+                    if !raw.starts_with('-') {
+                        record(raw, after.line(source).code, false);
+                    }
                 }
                 continue;
             }
@@ -297,6 +295,16 @@ mod tests {
         assert!(symbols("/* outer\n/* inner */ fn hidden() {}\n*/", "lib.rs").is_empty());
         let patch = format!("--- a/lib.rs\n+++ b/lib.rs\n@@ -1,2 +1,2 @@\n /* {}\n-*/ fn visible() {{}}\n+/* inner */ fn hidden() {{}}", "x".repeat(2048));
         assert_eq!(symbols(&patch, ""), BTreeSet::from(["visible".to_owned()]));
+    }
+
+    #[test]
+    fn both_revisions_keep_declarations_on_context_lines() {
+        for patch in [
+            "--- a/cart.js\n+++ b/cart.js\n@@ -1 +1,3 @@\n+/*\n export function calculateCart() {}\n+*/",
+            "--- a/cart.js\n+++ b/cart.js\n@@ -1,3 +1 @@\n-/*\n export function calculateCart() {}\n-*/",
+        ] {
+            assert_eq!(symbols(patch, ""), BTreeSet::from(["calculateCart".to_owned()]));
+        }
     }
 
     #[test]
