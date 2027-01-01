@@ -306,38 +306,54 @@ pub(crate) fn code_only_for(text: &str, path: &str) -> MaskedLine {
     CodeMask::new(path).line(text)
 }
 
-// A comma can introduce another temporary table, but not in a SELECT
-// list. Walk masked tokens in the same clause, skipping completed subqueries.
-fn sql_table_list(mut code: &str) -> bool {
-    let mut depth = 0usize;
-    while let Some(c) = code.chars().next_back() {
-        if c.is_ascii_alphanumeric() || c == '_' {
-            let head = code.trim_end_matches(|x: char| x.is_ascii_alphanumeric() || x == '_');
-            if depth == 0 && !head.ends_with(['.', '#']) {
-                match code[head.len()..].to_ascii_lowercase().as_str() {
-                    "from" | "table" | "update" => return true,
-                    "select" | "where" | "order" | "group" | "having" | "limit" | "values"
-                    | "set" | "returning" | "on" => return false,
+// Only inspect masked SQL up to a comma when a # follows it. Resume
+// at that comma on the next hit rather than rescanning a long table list.
+#[derive(Default)]
+struct SqlClause {
+    scanned: usize,
+    tables: bool,
+    outer: Vec<bool>,
+}
+
+impl SqlClause {
+    fn table_list(&mut self, code: &str) -> bool {
+        let mut rest = &code[self.scanned..];
+        self.scanned = code.len();
+        while let Some(c) = rest.chars().next() {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                let tail = rest.trim_start_matches(|x: char| x.is_ascii_alphanumeric() || x == '_');
+                if !code[..code.len() - rest.len()].ends_with(['.', '#']) {
+                    match rest[..rest.len() - tail.len()]
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "from" | "table" | "update" => self.tables = true,
+                        "select" | "where" | "order" | "group" | "having" | "limit" | "values"
+                        | "set" | "returning" | "on" => self.tables = false,
+                        _ => {}
+                    }
+                }
+                rest = tail;
+            } else {
+                match c {
+                    '(' => self.outer.push(std::mem::take(&mut self.tables)),
+                    ')' => self.tables = self.outer.pop().unwrap_or_default(),
+                    ';' => {
+                        self.outer.clear();
+                        self.tables = false;
+                    }
                     _ => {}
                 }
+                rest = &rest[c.len_utf8()..];
             }
-            code = head;
-        } else {
-            match c {
-                ')' => depth += 1,
-                '(' if depth > 0 => depth -= 1,
-                '(' | ';' => return false,
-                _ => {}
-            }
-            code = &code[..code.len() - c.len_utf8()];
         }
+        self.tables
     }
-    false
 }
 
 // MySQL comments may start with a word. Only preserve SQL Server temp
 // tables in identifier positions, and PostgreSQL JSON operators.
-fn sql_hash_comment(prefix: &str, suffix: &str) -> bool {
+fn sql_hash_comment(prefix: &str, suffix: &str, clause: &mut SqlClause) -> bool {
     let prefix = prefix.trim_end();
     if suffix.starts_with(['>', '-']) {
         return !prefix.ends_with(|c: char| {
@@ -357,7 +373,7 @@ fn sql_hash_comment(prefix: &str, suffix: &str) -> bool {
         .next()
         .unwrap_or_default();
     !prefix.ends_with('(')
-        && !(prefix.ends_with(',') && sql_table_list(prefix))
+        && !(prefix.ends_with(',') && clause.table_list(prefix))
         && !matches!(
             keyword.to_ascii_lowercase().as_str(),
             "table"
@@ -816,6 +832,7 @@ impl CodeMask {
         }
         let mut code = String::new();
         let mut clean = String::new();
+        let mut sql = SqlClause::default();
         let mut literal_starts = Vec::new();
         let mut shifts = Vec::new();
         let mut chars = text.char_indices().peekable();
@@ -903,7 +920,7 @@ impl CodeMask {
             if c == '#' {
                 match self.style.hash {
                     HashComments::Always => break,
-                    HashComments::Sql if sql_hash_comment(&code, &rest[1..]) => break,
+                    HashComments::Sql if sql_hash_comment(&code, &rest[1..], &mut sql) => break,
                     HashComments::Sql if rest.starts_with("##") => {
                         chars.next();
                         code.push('#');
@@ -2237,6 +2254,17 @@ mod tests {
         }
         let line = "this.#client.retry()";
         assert_eq!(code_only_for(line, "src/dockerfile.ts").code, line);
+    }
+
+    #[test]
+    fn long_temp_table_lists_preserve_nested_clauses_and_reset_after_semicolons() {
+        let mut sql = String::from("DROP TABLE #first");
+        for i in 0..30_000 {
+            sql.push_str(&format!(",#t{i}"));
+        }
+        sql.push_str("; SELECT * FROM (SELECT * FROM #a, #b) t, #c; SELECT 1,");
+        let line = format!("{sql} #retry(parse(value))");
+        assert_eq!(code_only_for(&line, "query.sql").clean, sql);
     }
 
     #[test]
