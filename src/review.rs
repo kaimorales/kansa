@@ -1,5 +1,5 @@
 use crate::config::{BackendKind, Config};
-use crate::decision::Decision;
+use crate::decision::{Decision, COMMENT_BYTES, DELIVERY_MARKER_BYTES};
 use crate::diff::DiffMap;
 use crate::git::GitWorkspace;
 use crate::github::{GithubClient, PrDetail, RateLimited};
@@ -558,13 +558,17 @@ impl ReviewEngine {
         } else {
             Default::default()
         };
-        let keys = decision.filter(&previous, comment_limit);
+        let keys = decision.filter_for_github(&previous, comment_limit);
         let d = &decision;
         if dry_run {
             d.print();
             return Ok(true);
         }
         let (mut body, comments, count) = d.render();
+        anyhow::ensure!(
+            count > 0 || !d.exceeds_delivery_limit(),
+            "No finding fits the GitHub comment size limit"
+        );
         if count == 0 && (!self.cfg.reviewer.post_when_clean || !d.is_clean()) {
             let current = self.gh.get_pr_detail(repo, detail.number)?;
             d.check_current(&current)?;
@@ -611,7 +615,8 @@ impl ReviewEngine {
             "PR is a draft. Enable github.include_drafts to publish."
         );
         anyhow::ensure!(
-            body.len() + 64 <= 65535 && comments.iter().all(|c| c.body.len() <= 65535),
+            body.len() + DELIVERY_MARKER_BYTES <= COMMENT_BYTES
+                && comments.iter().all(|c| c.body.len() <= COMMENT_BYTES),
             "Review exceeds Kansa's 65535-byte comment limit"
         );
         let idx = body
