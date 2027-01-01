@@ -108,7 +108,7 @@ kansa doctor</code></pre>
       <p>Choose a preset with <code>--backend</code> when you run <code>kansa init</code>. Sign in through the corresponding CLI on the machine that runs Kansa.</p>
       <dl>
         <dt>Codex <code>codex</code></dt>
-        <dd>GPT-6.2 Astra reviews at high effort. If it returns an empty list, GPT-6.2 Sol takes a second look. Kansa makes this decision before filtering by confidence.</dd>
+        <dd>GPT-6.2 Astra reviews at high effort on small diffs and steps up to <code>xhigh</code> on large diffs (at least 10 files or over 30,000 bytes). If it returns an empty list, GPT-6.2 Sol takes a second look. Kansa makes this decision before filtering by confidence.</dd>
         <dt>Claude Code <code>claude</code></dt>
         <dd>Uses the default model configured in Claude Code.</dd>
         <dt>OpenCode <code>opencode</code></dt>
@@ -124,7 +124,7 @@ kansa doctor</code></pre>
       <pre><code>dry_run = true
 min_confidence = 0.85
 max_comments = 5</code></pre>
-      <p>This example keeps findings at 85% confidence or higher and shows up to five per review. The Codex preset normally uses 75% and a limit of ten. Kansa ranks findings by severity and uses confidence to break ties.</p>
+      <p>This example keeps findings at 85% confidence or higher and shows up to five per review. By default, Kansa uses 75% confidence, caps small diffs at ten comments and lifts the comment limit on large diffs (at least 10 files or over 30,000 bytes). Setting <code>max_comments</code> enforces a fixed limit on every review. Kansa ranks findings by severity and uses confidence to break ties.</p>
       <p>Kansa allows five minutes per model call by default and 15 minutes for <code>xhigh</code> effort, custom commands or large diffs. For a slower model, set <code>timeout_secs = 900</code> under <code>[reviewer]</code> and restart <code>kansa watch</code>. An explicit timeout overrides both defaults.</p>
       <p>With <code>dry_run = true</code>, the same PR can trigger another model call on the next poll. For a single preview, use <code>review --dry-run</code>. To resume posting, set <code>dry_run = false</code> and restart <code>watch</code>.</p>
 
@@ -288,7 +288,7 @@ only_repos = ["acme/web", "acme/api"]</code></pre>
         <figcaption>Of the 119 comments, 113 qualified for inline review. The other six pointed to code outside the diff and would appear in the review summaries.</figcaption>
       </figure>
       <p>One pull request accounted for all three omitted findings. On <a href="https://github.com/paperclipai/paperclip/pull/11237">Paperclip #11237</a>, Astra returned 15 findings. We allowed 12 per PR for this evaluation. Kansa kept the nine high-severity findings, then used confidence to pick three of the six medium-severity ones.</p>
-      <p>The default limit is ten. To change it, set <code>max_comments</code> in your <a href="#settings">review settings</a>.</p>
+      <p>By default, Kansa caps small diffs at ten comments and lifts the cap on large diffs. To enforce a fixed limit, set <code>max_comments</code> in your <a href="#settings">review settings</a>.</p>
 
       <h3 id="reproduce">Reproduce the scores</h3>
       <p>From a checkout of <a href="https://github.com/kaimorales/kansa">Kansa</a>, run the following command with Python 3. It reads the published counts locally and makes no model calls.</p>

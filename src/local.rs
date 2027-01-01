@@ -266,6 +266,10 @@ pub fn check(
                 .collect::<Vec<_>>()
                 .join(" + ");
             println!("Model timeouts by stage · {stages} (local work excluded)");
+            match plan.max_comments {
+                Some(limit) => println!("Comment limit · up to {limit}"),
+                None => println!("Comment limit · uncapped (large diff)"),
+            }
             if let Some(second) = &plan.second_model {
                 println!("Independent full review · {second}");
             }
@@ -326,8 +330,15 @@ pub fn check(
         }
         return Ok(false);
     }
+    let comment_limit = engine
+        .cfg
+        .reviewer
+        .comment_limit(crate::config::is_large_diff(
+            diff_map.file_count,
+            diff.len(),
+        ));
     let mut d = engine.analyze(repo, &detail, &diff, diff_map, &path)?;
-    d.filter(&Default::default(), engine.cfg.reviewer.max_comments);
+    d.filter(&Default::default(), comment_limit);
     if json {
         println!("{}", serde_json::to_string_pretty(&d)?);
     } else {
