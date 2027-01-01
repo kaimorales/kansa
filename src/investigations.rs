@@ -132,7 +132,7 @@ struct CommentStyle {
     hash: HashComments,
     line_slash: bool,
     blocks: BlockComments,
-    js_regex: bool,
+    javascript: bool,
 }
 
 fn comment_style(path: &str) -> CommentStyle {
@@ -140,7 +140,7 @@ fn comment_style(path: &str) -> CommentStyle {
     use HashComments::{Always, Never, Sql};
     let base = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     let ext = base.rsplit_once('.').map_or("", |(_, e)| e);
-    let js_regex = matches!(
+    let javascript = matches!(
         ext,
         "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx"
     );
@@ -153,7 +153,7 @@ fn comment_style(path: &str) -> CommentStyle {
         | "zig" | "v" | "groovy" | "gradle" | "css" | "scss" | "less" | "proto" => {
             (Never, true, Flat)
         }
-        _ if js_regex => (Never, true, Flat),
+        _ if javascript => (Never, true, Flat),
         "py" | "pyi" | "pyw" | "rb" | "ex" | "exs" | "sh" | "bash" | "zsh" | "yaml" | "yml"
         | "mk" | "dockerfile" => (Always, false, None),
         _ if matches!(base.split('.').next(), Some("makefile" | "dockerfile")) => {
@@ -166,7 +166,7 @@ fn comment_style(path: &str) -> CommentStyle {
         hash,
         line_slash,
         blocks,
-        js_regex,
+        javascript,
     }
 }
 
@@ -239,6 +239,17 @@ fn js_expression_start(prefix: &str) -> bool {
         )
 }
 
+// A JSX closing tag (including a fragment) may precede more JS on this
+// line. Check the name and '>' so comparisons like value</pattern/ still work.
+fn jsx_closing_tag(prefix: &str, after_slash: &str) -> bool {
+    prefix.ends_with('<')
+        && after_slash
+            .trim_start()
+            .trim_start_matches(|c: char| c.is_alphanumeric() || "_$.-:".contains(c))
+            .trim_start()
+            .starts_with('>')
+}
+
 // Commit the lookahead only for a closed literal. A slash in JSX markup
 // or a division at a hunk boundary can also follow an expression delimiter.
 fn js_regex(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>) -> bool {
@@ -279,6 +290,9 @@ pub(crate) struct MaskedLine {
 pub(crate) struct CodeMask {
     style: CommentStyle,
     depth: usize,
+    template_text: bool,
+    // Brace depth for each active interpolation, including nested templates.
+    interpolations: Vec<usize>,
 }
 
 impl CodeMask {
@@ -286,6 +300,8 @@ impl CodeMask {
         Self {
             style: comment_style(path),
             depth: 0,
+            template_text: false,
+            interpolations: Vec::new(),
         }
     }
 
@@ -293,11 +309,32 @@ impl CodeMask {
         !matches!(self.style.blocks, BlockComments::None)
     }
 
+    // Stop before the opening brace so the ordinary code scanner handles
+    // expressions, including their own comments, strings and nested braces.
+    fn scan_template(&mut self, chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>) {
+        self.template_text = false;
+        while let Some((_, c)) = chars.next() {
+            match c {
+                '\\' => {
+                    chars.next();
+                }
+                '`' => return,
+                '$' if matches!(chars.peek(), Some((_, '{'))) => {
+                    self.interpolations.push(0);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.template_text = true;
+    }
+
     pub(crate) fn line(&mut self, text: &str) -> MaskedLine {
         let block_slash = self.has_block_comments();
         let trimmed = text.trim_start();
         // Only real openers persist across lines, not a guessed continuation at a hunk edge.
         let mut continuation = block_slash
+            && !self.template_text
             && self.depth == 0
             && (trimmed == "*" || trimmed.starts_with("* ") || trimmed.starts_with("*/"));
         if continuation {
@@ -306,9 +343,12 @@ impl CodeMask {
         let mut code = String::new();
         let mut clean = String::new();
         let mut chars = text.char_indices().peekable();
+        if self.template_text {
+            self.scan_template(&mut chars);
+        }
         let mut start = None;
         let mut gap = false;
-        let mut regex_possible = self.style.js_regex;
+        let mut regex_possible = self.style.javascript;
         while let Some((i, c)) = chars.next() {
             let rest = &text[i..];
             let opener = block_slash && rest.starts_with("/*") && !escaped(&text[..i]);
@@ -337,7 +377,9 @@ impl CodeMask {
                     break;
                 }
             }
-            if self.style.line_slash && rest.starts_with("//") {
+            if (self.style.line_slash && rest.starts_with("//"))
+                || (matches!(self.style.hash, HashComments::Sql) && rest.starts_with("--"))
+            {
                 break;
             }
             if gap {
@@ -368,11 +410,21 @@ impl CodeMask {
                 }
             }
             start.get_or_insert(i);
-            if c == '/' && regex_possible && js_expression_start(&clean) {
+            if c == '/'
+                && regex_possible
+                && js_expression_start(&clean)
+                && !jsx_closing_tag(&clean, &rest[1..])
+            {
                 // A failed scan has already reached the end of this line.
                 // Avoid repeatedly scanning an unterminated character class.
                 regex_possible = js_regex(&mut chars);
                 code.push(if regex_possible { '_' } else { '/' });
+            } else if c == '`' && self.style.javascript {
+                code.push('_');
+                // A hunk can start at a template terminator with no visible opener.
+                if !clean.is_empty() || rest.trim_end() != "`;" {
+                    self.scan_template(&mut chars);
+                }
             } else if matches!(c, '"' | '\'' | '`') {
                 code.push('_');
                 while let Some((_, next)) = chars.next() {
@@ -385,6 +437,17 @@ impl CodeMask {
                 }
             } else {
                 code.push(c);
+                if let Some(depth) = self.interpolations.last_mut() {
+                    if c == '{' {
+                        *depth += 1;
+                    } else if c == '}' {
+                        *depth -= 1;
+                        if *depth == 0 {
+                            self.interpolations.pop();
+                            self.scan_template(&mut chars);
+                        }
+                    }
+                }
             }
             let end = chars.peek().map_or(text.len(), |&(pos, _)| pos);
             clean.push_str(&text[i..end]);
@@ -754,6 +817,82 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn jsx_closing_tags_preserve_expressions_between_them() {
+        for line in [
+            "return <div><span>Hi</span>{retry(parse(data))}</div>",
+            "return <><UI.Label>Hi</UI.Label>{retry(parse(data))}</>",
+            "return <><></>{retry(parse(data))}</>",
+        ] {
+            let checks = names(&format!("+++ b/app.tsx\n@@ -0,0 +1 @@\n+{line}"));
+            assert!(
+                checks.contains(&"recovery") && checks.contains(&"boundaries"),
+                "{line}"
+            );
+            assert_eq!(code_only_for(line, "app.jsx").code, line);
+        }
+        assert_eq!(
+            code_only_for("value</retry(parse)/.test(input)", "app.tsx").code,
+            "value<_.test(input)"
+        );
+    }
+
+    #[test]
+    fn multiline_templates_keep_globs_out_of_comment_state() {
+        let context = "const patterns = `\nsrc/*.ts\n`;";
+        let added = "worker('pause');\nworker('resume');";
+        let source = format!("{context}\n{added}");
+        let patch = format!(
+            "+++ b/app.ts\n@@ -1,3 +1,5 @@\n {}\n+{}",
+            context.replace('\n', "\n "),
+            added.replace('\n', "\n+")
+        );
+        let calls = crate::syntax::parse("app.ts", source.as_bytes())
+            .unwrap()
+            .direct_calls();
+        let tasks = super::plan(&patch, &DirectCalls::from([("app.ts".into(), calls)]), &[]);
+        assert!(tasks.iter().any(|task| task.name == "callable"));
+
+        let mut mask = CodeMask::new("main.js");
+        mask.line("const text = `");
+        assert!(mask.line(r"* \` retry(fake()) /*").code.is_empty());
+        let prefix = "café */` ";
+        let line = mask.line(&format!("{prefix}&& retry(parse(data))"));
+        assert_eq!(line.column, prefix.len());
+        assert_eq!(line.code, "&& retry(parse(data))");
+
+        let tail = "+++ b/main.ts\n@@ -7 +7,2 @@\n `;\n+retry(parse(data))";
+        assert!(names(tail).contains(&"recovery"));
+    }
+
+    #[test]
+    fn template_interpolations_keep_executable_expressions_visible() {
+        let mut mask = CodeMask::new("app.mjs");
+        mask.line("const text = `");
+        let line = mask.line("${render({text: `src/*.ts`, count: retry(1)})} fake()");
+        assert!(line.code.contains("retry(1)"));
+        assert!(!line.code.contains("fake"));
+        assert!(mask.line("src/*.js").code.is_empty());
+        assert_eq!(mask.line("`; run();").code, "; run();");
+    }
+
+    #[test]
+    fn inline_sql_dash_comments_cannot_open_blocks() {
+        for comment in ["-- scan assets/*.sql", "--scan assets/*.sql", "--\t/*"] {
+            let patch =
+                format!("+++ b/query.sql\n@@ -1 +1,2 @@\n SELECT 1; {comment}\n+SELECT retry(1);");
+            assert!(names(&patch).contains(&"recovery"), "{comment}");
+        }
+        assert_eq!(
+            code_only_for("SELECT '--', retry(1); -- parse(x)", "query.sql").code,
+            "SELECT _, retry(1);"
+        );
+        assert_eq!(
+            code_only_for("n--; retry(1)", "main.js").code,
+            "n--; retry(1)"
+        );
     }
 
     #[test]
