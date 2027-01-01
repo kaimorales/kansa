@@ -38,7 +38,6 @@ async function usage(file) {
   let model, totals, prev, turnId;
   let turnBase = [0, 0, 0];
   let turnOpen = false;
-  let taskStarted = false;
   let taskHasTurnId = false;
   let taskCounted = false;
   let complete = false;
@@ -54,7 +53,6 @@ async function usage(file) {
     complete = false;
     taskCounted = false;
     turnOpen = true;
-    taskStarted = fromTaskStart;
     taskHasTurnId = fromTaskStart && typeof id === "string";
     if (id === null) {
       turnId = null;
@@ -70,18 +68,12 @@ async function usage(file) {
     // Context can precede task_started. An explicit start for the same
     // turn strengthens the completion requirement without resetting usage.
     if (turnOpen && typeof id === "string" && turnId === id) {
-      if (!isContext) {
-        taskStarted = true;
-        taskHasTurnId = true;
-      }
+      if (!isContext) taskHasTurnId = true;
       return;
     }
-    // An older client may omit the ID on the initial task start. Keep
-    // the pending context ID to check any tagged completion that follows.
-    if (!isContext && turnOpen && !taskStarted && !taskCounted && id === undefined) {
-      taskStarted = true;
-      return;
-    }
+    // Before counters advance, repeated untagged starts provide no
+    // evidence of a new turn. Preserve both ID and completion policy.
+    if (!isContext && turnOpen && !taskCounted && id === undefined) return;
     if (!isContext || !turnOpen) {
       openNewTurn(id, !isContext);
       return;

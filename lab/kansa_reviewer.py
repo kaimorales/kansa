@@ -92,10 +92,13 @@ def _observed_sessions(sessions: list):
     # Resolve missing IDs in a separate pass so file order cannot affect
     # attribution. Role, parent and depth distinguish unrelated child groups.
     named = {}
+    unknown_roles = {}
     for row in sessions:
         if row is not None and row[6] is not None:
             group = (row[0], row[5], row[7], row[8])
             named.setdefault(group, set()).add(row[6])
+            if row[5] is None:
+                unknown_roles.setdefault(row[0], set()).add(row[6])
     for row in sessions:
         if row is None:
             continue
@@ -105,7 +108,9 @@ def _observed_sessions(sessions: list):
             continue
         if identity is None:
             group = (row[0], row[5], row[7], row[8])
-            matches = named.get(group, set())
+            # A damaged source can preserve an ID but lose the role. It
+            # remains a possible match for any anonymous row of this model.
+            matches = named.get(group, set()) | unknown_roles.get(row[0], set())
             if len(matches) > 1:
                 # A possible copy of several siblings cannot safely add usage.
                 continue

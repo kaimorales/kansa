@@ -289,18 +289,32 @@ class SessionTests(unittest.TestCase):
             sessions = Path(directory) / "sessions"
             sessions.mkdir()
             usage = dict(input_tokens=100, cached_input_tokens=2, output_tokens=4)
-            for finish, expected in [("a", True), ("b", False)]:
-                with self.subTest(finish=finish):
-                    events = [
-                        dict(type="session_meta", payload=dict(source="exec", id="root")),
-                        dict(type="turn_context", payload=dict(model="model", turn_id="a")),
-                        dict(type="event_msg", payload=dict(type="task_started")),
-                        dict(type="event_msg", payload=dict(type="token_count", info=dict(total_token_usage=usage))),
-                        dict(type="event_msg", payload=dict(type="task_complete", turn_id=finish)),
-                    ]
-                    (sessions / "rollout-context.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
-                    report = subprocess.check_output(["node", ROOT / "lab/codex_usage.cjs"], cwd=directory)
-                    self.assertEqual(json.loads(report)["loose"][0][4], expected)
+            context = dict(type="turn_context", payload=dict(model="model", turn_id="a"))
+            start = dict(type="event_msg", payload=dict(type="task_started"))
+            tagged = dict(type="event_msg", payload=dict(type="task_started", turn_id="a"))
+            for starts in ([context, start], [context, start] * 2, [tagged, context, start]):
+                for finish in ("a", "b", None):
+                    with self.subTest(starts=starts, finish=finish):
+                        events = [
+                            dict(type="session_meta", payload=dict(source="exec", id="root")),
+                            *starts,
+                            dict(type="event_msg", payload=dict(type="token_count", info=dict(total_token_usage=usage))),
+                            dict(type="event_msg", payload=dict(type="task_complete", turn_id=finish)),
+                        ]
+                        (sessions / "rollout-context.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+                        report = subprocess.check_output(["node", ROOT / "lab/codex_usage.cjs"], cwd=directory)
+                        expected = finish == "a" or (finish is None and tagged not in starts)
+                        self.assertEqual(json.loads(report)["loose"][0][4], expected)
+
+    def test_partial_metadata_copies_do_not_inflate_model_usage(self):
+        from lab.kansa_reviewer import _observed_sessions
+
+        unnamed = ["model", 100, 2, 4, True, True, None, None, 0]
+        unknown = ["model", 90, 2, 3, True, None, "one", None, None]
+        second = [*unknown[:6], "two", None, None]
+        for rows in ([unnamed, unknown], [unknown, unnamed]):
+            self.assertEqual(list(_observed_sessions(rows)), [unnamed])
+        self.assertCountEqual(list(_observed_sessions([unknown, unnamed, second])), [unknown, second])
 
     def test_anonymous_copies_do_not_collapse_distinct_named_children(self):
         from lab.kansa_reviewer import _observed_sessions
