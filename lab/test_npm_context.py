@@ -447,6 +447,17 @@ class NpmContextTests(unittest.TestCase):
                 self.write(extra)
                 with self.assertRaisesRegex(ValueError, "conflict"):
                     self.read()
+        # pacote checks .gitignore case-sensitively, so .GITIGNORE does not conflict with .npmignore/.
+        self.write([(".GITIGNORE", b"dist/\n"), (".npmignore/view.js", b"nested")])
+        self.assertTrue(self.read().endswith("  return true;\n}\n"))
+        # node-tar encodes Windows reserved characters into U+F000..U+F07C during extraction.
+        win_conflict = (self.base_raw_entries()
+                        + self.raw_entry("package/assets?", b"file")
+                        + self.raw_entry("package/assets\uf03f/icon.js", b"nested")
+                        + bytes(1024))
+        self.write_raw(win_conflict)
+        with self.assertRaisesRegex(ValueError, "conflict"):
+            self.read()
 
     def test_rejects_non_ascii_pax_metadata(self):
         # A multibyte UTF-8 PAX record can split across node-tar's 16 KiB chunks.

@@ -22,6 +22,7 @@ MAX_RATIO = 1000
 USTAR_MAGIC = b"ustar\x0000"
 VALID_TYPES = (b"0", b"\x00", b"5")
 PAX_KEYS = frozenset({"path", "size", "mtime", "atime", "ctime", "uid", "gid", "uname", "gname", "comment"})
+WINCHARS = str.maketrans({c: chr(0xF000 + ord(c)) for c in "|<>?:"})
 
 
 def unique_fields(pairs):
@@ -212,7 +213,7 @@ def fold_path(path):
         return ""
     parts = []
     for part in path.split("/"):
-        clean = part.rstrip(". ")
+        clean = part.translate(WINCHARS).rstrip(". ")
         if not clean:
             raise ValueError("Unsupported npm archive path")
         parts.append(clean)
@@ -300,7 +301,7 @@ def excerpt(archive, integrity, package, source, start, end):
         path = member_path(name, is_dir)
         key = fold_path(path)
         budget = record_path(tree, key, is_dir, budget)
-        if is_reg and (key == ".gitignore" or key.endswith("/.gitignore")):
+        if is_reg and (path == ".gitignore" or path.endswith("/.gitignore")):
             # npm's pacote unpack filter renames .gitignore to .npmignore when absent.
             budget = record_path(tree, key[:-len(".gitignore")] + ".npmignore", False, budget)
         if path not in wanted:
