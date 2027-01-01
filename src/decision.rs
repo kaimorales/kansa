@@ -7,6 +7,10 @@ use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+pub const COMMENT_BYTES: usize = 65_535;
+pub const DELIVERY_MARKER_BYTES: usize = 64;
+const SIZE_LIMIT: &str = "GitHub comment size limit";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Decision {
     pub repo: String,
@@ -254,6 +258,33 @@ impl Decision {
     /// visit candidates in severity/confidence order without moving `self.items`
     /// (so one-based trace finding references remain intact).
     pub fn filter(&mut self, previous: &HashSet<u64>, limit: Option<usize>) -> HashSet<u64> {
+        self.select(previous, limit, None)
+    }
+
+    pub fn exceeds_delivery_limit(&self) -> bool {
+        self.items
+            .iter()
+            .any(|i| i.withheld.as_deref() == Some(SIZE_LIMIT))
+    }
+
+    pub fn filter_for_github(
+        &mut self,
+        previous: &HashSet<u64>,
+        limit: Option<usize>,
+    ) -> HashSet<u64> {
+        // Reserve room for the heading, counts, notices, footer and both markers.
+        // The optional model summary only uses space left after the findings.
+        let budget = COMMENT_BYTES
+            .saturating_sub(512 + self.model.len() + self.head.len() + DELIVERY_MARKER_BYTES);
+        self.select(previous, limit, Some(budget))
+    }
+
+    fn select(
+        &mut self,
+        previous: &HashSet<u64>,
+        limit: Option<usize>,
+        mut folded_bytes: Option<usize>,
+    ) -> HashSet<u64> {
         let mut next = HashSet::new();
         let mut seen = HashSet::new();
         let mut count = 0;
@@ -284,6 +315,21 @@ impl Decision {
                 item.withheld = Some("Comment limit".into());
                 continue;
             } else {
+                if let Some(remaining) = folded_bytes.as_mut() {
+                    let bytes = item.github_text().len();
+                    let available = if item.inline {
+                        COMMENT_BYTES
+                    } else {
+                        *remaining
+                    };
+                    if bytes > available {
+                        item.withheld = Some(SIZE_LIMIT.into());
+                        continue;
+                    }
+                    if !item.inline {
+                        *remaining -= bytes;
+                    }
+                }
                 count += 1;
             }
             if let Some(k) = key {
@@ -319,18 +365,8 @@ impl Decision {
             let f = &item.finding;
             let level = rank(&f.severity);
             counts[level] += 1;
-            let mut text = format!(
-                "{} **{} · {}**\n\n_Kansa · {:.0}% confidence_\n\n{}",
-                ["🔴", "🟠", "🟡", "🔵", "⚪"][level],
-                f.severity.to_uppercase(),
-                f.title.trim(),
-                f.confidence * 100.,
-                f.body.trim()
-            );
+            let text = item.github_text();
             if item.inline {
-                if let Some(s) = item.suggestion() {
-                    text.push_str(&format!("\n\n```suggestion\n{}\n```", s.trim_end()));
-                }
                 comments.push(InlineComment {
                     path: f.path.clone(),
                     line: f.line,
@@ -338,7 +374,7 @@ impl Decision {
                     body: text,
                 });
             } else {
-                folded.push_str(&format!("\n\n`{}`\n\n{text}", item.location()));
+                folded.push_str(&text);
             }
         }
         let count = counts.iter().sum::<usize>();
@@ -358,19 +394,27 @@ impl Decision {
         if !breakdown.is_empty() {
             body.push_str(&format!(" · {}", breakdown.join(" · ")));
         }
+        let summary_at = body.len();
         if self.inconclusive() {
             body.push_str("\n\nSome targeted checks were inconclusive.");
-        } else if self.pruned.is_empty()
-            && self.items.len() == count
-            && !self.summary.trim().is_empty()
-        {
-            body.push_str(&format!("\n\n{}", self.summary.trim()));
+        }
+        if self.exceeds_delivery_limit() {
+            body.push_str("\n\nSome findings exceeded the GitHub comment size limit.");
         }
         if !folded.is_empty() {
             body.push_str("\n\n#### Outside the diff");
             body.push_str(&folded);
         }
         body.push_str(&format!("\n\n---\nAutomated by [Kansa](https://github.com/kaimorales/kansa) · `{:.8}` · `{}`\n<!-- kansa-review sha={} -->",self.head,self.model,self.head));
+        let summary = self.summary.trim();
+        if !self.inconclusive()
+            && self.pruned.is_empty()
+            && self.items.len() == count
+            && !summary.is_empty()
+            && body.len() + 2 + summary.len() + DELIVERY_MARKER_BYTES <= COMMENT_BYTES
+        {
+            body.insert_str(summary_at, &format!("\n\n{summary}"));
+        }
         (body, comments, count)
     }
 
@@ -429,6 +473,25 @@ impl Decision {
 }
 
 impl Item {
+    fn github_text(&self) -> String {
+        let f = &self.finding;
+        let mut text = format!(
+            "{} **{} · {}**\n\n_Kansa · {:.0}% confidence_\n\n{}",
+            ["🔴", "🟠", "🟡", "🔵", "⚪"][rank(&f.severity)],
+            f.severity.to_uppercase(),
+            f.title.trim(),
+            f.confidence * 100.,
+            f.body.trim()
+        );
+        if !self.inline {
+            return format!("\n\n`{}`\n\n{text}", self.location());
+        }
+        if let Some(s) = self.suggestion() {
+            text.push_str(&format!("\n\n```suggestion\n{}\n```", s.trim_end()));
+        }
+        text
+    }
+
     fn suggestion(&self) -> Option<&str> {
         if !self.inline || self.withheld.is_some() {
             return None;
@@ -549,6 +612,68 @@ pub fn demo() -> Decision {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn github_summary_budget_preserves_priority_and_only_records_delivered_findings() {
+        let mut d = demo();
+        let mut template = d.items[0].clone();
+        template.scope = Some("checkout".into());
+        template.inline = false;
+        template.finding.body = "駅".repeat(1100);
+        d.items = (0..20)
+            .map(|i| {
+                let mut item = template.clone();
+                item.finding.title = format!("Issue {i}");
+                if i == 0 {
+                    item.finding.severity = "medium".into();
+                }
+                item
+            })
+            .collect();
+        let mut inline = template;
+        inline.inline = true;
+        inline.finding.title = "Independent inline issue".into();
+        d.items.push(inline);
+        let mut local = d.clone();
+        local.filter(&HashSet::new(), None);
+        assert_eq!(local.count(), 21);
+        assert!(local.render().0.len() > COMMENT_BYTES);
+
+        let keys = d.filter_for_github(&HashSet::new(), None);
+        let (body, comments, count) = d.render();
+        assert!(body.len() + DELIVERY_MARKER_BYTES <= COMMENT_BYTES);
+        assert_eq!(comments.len(), 1);
+        assert_eq!(count, 20);
+        assert_eq!(keys.len(), count);
+        assert!(body.contains(SIZE_LIMIT));
+        assert!(body.contains("Issue 19"));
+        assert!(!body.contains("Issue 0"));
+        assert!(body.ends_with(&format!("<!-- kansa-review sha={} -->", d.head)));
+        assert_eq!(d.items[0].withheld.as_deref(), Some(SIZE_LIMIT));
+        assert!(!keys.contains(&d.items[0].fingerprint().unwrap()));
+        local.filter_for_github(&keys, None);
+        assert_eq!(local.count(), 1);
+        assert!(local.items[0].withheld.is_none());
+    }
+
+    #[test]
+    fn large_suggestion_and_summary_do_not_displace_other_findings() {
+        let mut d = demo();
+        d.items[0].finding.suggestion = Some("x".repeat(COMMENT_BYTES));
+        d.filter_for_github(&HashSet::new(), Some(1));
+        assert_eq!(d.items[0].withheld.as_deref(), Some(SIZE_LIMIT));
+        assert!(d.items[1].withheld.is_none());
+        assert_eq!(d.render().1.len(), 1);
+
+        let mut d = demo();
+        d.items.truncate(1);
+        d.summary = "x".repeat(COMMENT_BYTES);
+        d.filter_for_github(&HashSet::new(), None);
+        let (body, comments, count) = d.render();
+        assert_eq!((comments.len(), count), (1, 1));
+        assert!(body.len() + DELIVERY_MARKER_BYTES <= COMMENT_BYTES);
+        assert!(!body.contains(&d.summary));
+    }
+
     #[test]
     fn public_format_counts_only_visible_findings_and_preserves_markers() {
         let mut d = demo();

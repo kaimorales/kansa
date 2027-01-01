@@ -1717,6 +1717,25 @@ printf '%s\n' '{"summary":"OK","verdict":"approve","findings":[]}'
         "model_reasoning_effort=\"xhigh\""
     );
 
+    // The empty first pass invokes the verifier. Check the actual backend arguments.
+    for (settings, expected) in [
+        ("judge_model='second'", "xhigh"),
+        ("effort='high'\njudge_model='second'", "xhigh"),
+        ("judge_model='second'\njudge_effort='high'", "high"),
+    ] {
+        write_cfg("codex", settings);
+        assert_eq!(
+            success(check(dir, &["--explain"]))["plan"]["judge_effort"],
+            expected
+        );
+        fs::write(dir.join("efforts"), "").unwrap();
+        success(check(dir, &[]));
+        assert_eq!(
+            fs::read_to_string(dir.join("efforts")).unwrap(),
+            format!("model_reasoning_effort=\"xhigh\"\nmodel_reasoning_effort=\"{expected}\"\n")
+        );
+    }
+
     // Unset effort also steps up to xhigh on large diffs.
     write_cfg("codex", "");
     assert_eq!(
