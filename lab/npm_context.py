@@ -90,6 +90,14 @@ def parse_pax(body):
             if size > MAX_EXPANDED:
                 raise ValueError("Invalid archive member size")
             fields[key] = size
+        elif key in ("uid", "gid"):
+            if not re.fullmatch(r"[0-9]+", value):
+                raise ValueError("Unsupported archive metadata")
+            fields[key] = value
+        elif key in ("mtime", "atime", "ctime"):
+            if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value):
+                raise ValueError("Unsupported archive metadata")
+            fields[key] = value
         else:
             if key == "path" and not value:
                 raise ValueError("Unsupported archive metadata")
@@ -337,6 +345,15 @@ def excerpt(archive, integrity, package, source, start, end):
     return result
 
 
+def write_all(stream, data):
+    view = memoryview(data)
+    while view:
+        written = stream.write(view)
+        if not written:
+            raise OSError("Short write to stdout")
+        view = view[written:]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True)
@@ -346,6 +363,6 @@ if __name__ == "__main__":
     parser.add_argument("--start", type=int, required=True)
     parser.add_argument("--end", type=int, required=True)
     try:
-        sys.stdout.buffer.write(excerpt(**vars(parser.parse_args())).encode("utf-8"))
+        write_all(sys.stdout.buffer, excerpt(**vars(parser.parse_args())).encode("utf-8"))
     except (OSError, EOFError, ValueError, RecursionError, zlib.error) as exc:
         parser.error(str(exc))

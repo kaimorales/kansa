@@ -236,6 +236,19 @@ class NpmContextTests(unittest.TestCase):
         output = subprocess.check_output(cmd, env=dict(os.environ, PYTHONIOENCODING="ascii"))
         self.assertEqual(len(output), npm_context.MAX_EXCERPT)
         self.assertEqual(output, npm_context.excerpt(**args).encode())
+        # Short writes loop until complete and fail if the stream makes no progress.
+        chunks = []
+        class PartialStream:
+            def __init__(self, limit):
+                self.limit = limit
+            def write(self, data):
+                n = min(len(data), self.limit)
+                chunks.append(bytes(data[:n]))
+                return n
+        npm_context.write_all(PartialStream(7), b"hello world!")
+        self.assertEqual(b"".join(chunks), b"hello world!")
+        with self.assertRaises(OSError):
+            npm_context.write_all(PartialStream(0), b"hello")
 
     def test_rejects_non_json_constants_in_manifest(self):
         original = self.manifest
@@ -373,6 +386,18 @@ class NpmContextTests(unittest.TestCase):
         signed_uid = (self.base_raw_entries()
                       + self.raw_entry("package/other.txt", b"ok", patch_header=set_signed_uid)
                       + bytes(1024))
+        signed_pax_uid = (self.base_raw_entries()
+                          + self.pax_entry([("uid", "-1")])
+                          + self.raw_entry("package/other.txt", b"ok")
+                          + bytes(1024))
+        signed_pax_gid = (self.base_raw_entries()
+                          + self.pax_entry([("gid", "-1")])
+                          + self.raw_entry("package/other.txt", b"ok")
+                          + bytes(1024))
+        signed_pax_mtime = (self.base_raw_entries()
+                            + self.pax_entry([("mtime", "-1")])
+                            + self.raw_entry("package/other.txt", b"ok")
+                            + bytes(1024))
         def set_split_prefix(hdr):
             hdr[475] = ord("x")
         split_prefix = (self.base_raw_entries()
@@ -383,6 +408,8 @@ class NpmContextTests(unittest.TestCase):
                             + bytes(1024))
         for label, raw in (("non_ustar_prefix", bad_prefix), ("signed_checksum", signed),
                            ("binary_field", binary_field), ("signed_uid", signed_uid),
+                           ("signed_pax_uid", signed_pax_uid), ("signed_pax_gid", signed_pax_gid),
+                           ("signed_pax_mtime", signed_pax_mtime),
                            ("split_prefix", split_prefix), ("nul_newline_name", nul_newline_name)):
             with self.subTest(label=label):
                 self.write_raw(raw)
