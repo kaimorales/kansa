@@ -1,5 +1,5 @@
 #!/bin/sh
-# Record only the model identifier, once per launch including internal retries.
+# Isolate each Codex launch so rollouts correlate with the exact invocation.
 set -eu
 model=""
 previous=""
@@ -10,10 +10,16 @@ for arg do
     fi
     previous=$arg
 done
-# A broken meter must never make Harbor retry a review, nor leave a stale
-# invocation log that looks complete to later accounting.
-if ! printf '%s\n' "$model" >> "$CODEX_HOME/invocations" 2>/dev/null; then
-    rm -f "$CODEX_HOME/invocations" 2>/dev/null || true
+# A broken meter must never make Harbor retry a review or drop config.toml.
+if launch_dir=$(mktemp -d "$CODEX_HOME/launch-XXXXXX" 2>/dev/null); then
+    if cp "$CODEX_HOME/config.toml" "$launch_dir/config.toml" 2>/dev/null \
+        && printf '%s\n' "$model" > "$launch_dir/model" 2>/dev/null; then
+        export CODEX_HOME="$launch_dir"
+    else
+        rm -rf "$launch_dir" 2>/dev/null || true
+        touch "$CODEX_HOME/incomplete-meter" 2>/dev/null || true
+    fi
+else
     touch "$CODEX_HOME/incomplete-meter" 2>/dev/null || true
 fi
 exec codex "$@"

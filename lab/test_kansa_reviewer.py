@@ -33,45 +33,61 @@ if sys.argv[1] == "--version":
     print("codex fixture")
     sys.exit()
 home = Path(os.environ["CODEX_HOME"])
+root_home = home.parent if home.name.startswith("launch-") else home
 assert os.environ["CODEX_API_KEY"] == "fixture"
 assert (home / "config.toml").read_text().strip() == 'web_search = "disabled"'
 assert sys.argv[1] == "exec" and sys.argv[-3:] == ["--sandbox", "read-only", "-"]
 assert "Keep totals accurate" in sys.stdin.read()
 model = sys.argv[sys.argv.index("--model") + 1]
-with (home / "calls").open("a") as log:
+with (root_home / "calls").open("a") as log:
     print(model, file=log)
-attempt = len((home / "calls").read_text().splitlines())
+attempt = len((root_home / "calls").read_text().splitlines())
 result = os.environ["RESULT"]
 if result == "log_error" and attempt == 1:
-    (home / "invocations").unlink()
-    (home / "invocations").mkdir()
-if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model") or (result in ("repeat_partial", "readonly_meter", "readonly_fail") and attempt == 1) or (
+    (root_home / "sessions" / "2026").mkdir(parents=True, exist_ok=True)
+    root_home.chmod(0o500)
+if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final") or (
+    result in ("repeat_partial", "repeat_double_first", "readonly_meter", "readonly_fail") and attempt == 1
+) or (
     result == "partial" and model == "gpt-6.2-astra"
 ):
     sessions = home / "sessions" / "2026"
     sessions.mkdir(parents=True, exist_ok=True)
-    with (sessions / f"rollout-{model}-{attempt}.jsonl").open("w") as log:
-        reported_model = dict(id=model) if result == "bad_model" and model == "gpt-6.2-sol" else model
-        print(json.dumps(dict(type="turn_context", payload=dict(model=reported_model))), file=log)
-        for n in (5, 100):
-            usage = dict(input_tokens=n, cached_input_tokens=2, output_tokens=4)
-            print(json.dumps(dict(type="event_msg", payload=dict(type="token_count",
-                             info=dict(total_token_usage=usage)))), file=log)
-            if result == "unfinished" and model == "gpt-6.2-sol":
-                break
-        else:
-            print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete"))), file=log)
-        if result == "truncated" and model == "gpt-6.2-sol":
-            print("{", file=log)
+    files = [sessions / f"rollout-{model}-{attempt}.jsonl"]
+    if result == "repeat_double_first" and attempt == 1:
+        files.append(sessions / f"rollout-{model}-{attempt}-child.jsonl")
+    for path in files:
+        with path.open("w") as log:
+            reported_model = dict(id=model) if result == "bad_model" and model == "gpt-6.2-sol" else model
+            print(json.dumps(dict(type="turn_context", payload=dict(model=reported_model))), file=log)
+            for n in (5, 100):
+                usage = dict(input_tokens=n, cached_input_tokens=2, output_tokens=4)
+                print(json.dumps(dict(type="event_msg", payload=dict(type="token_count",
+                                 info=dict(total_token_usage=usage)))), file=log)
+                if result == "clean":
+                    # Rate-limit updates without total_token_usage must not invalidate counts.
+                    print(json.dumps(dict(type="event_msg", payload=dict(type="token_count", info=None))), file=log)
+                if result == "unfinished" and model == "gpt-6.2-sol":
+                    break
+                if result == "malformed_final" and model == "gpt-6.2-sol":
+                    print(json.dumps(dict(type="event_msg", payload=dict(type="token_count",
+                                     info=dict(total_token_usage=None)))), file=log)
+                    print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete"))), file=log)
+                    break
+            else:
+                print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete"))), file=log)
+            if result == "truncated" and model == "gpt-6.2-sol":
+                print("{", file=log)
     if result in ("readonly_meter", "readonly_fail") and attempt == 1:
-        (home / "invocations").chmod(0o444)
-        home.chmod(0o500)
+        if (root_home / "invocations").exists():
+            (root_home / "invocations").chmod(0o444)
+        root_home.chmod(0o500)
 if result == "fail" or (result == "readonly_fail" and attempt == 2):
     sys.exit(1)
 finding = dict(path="order.py", line=1, severity="high", confidence=1.0,
                title="Total", body="Tax omitted", source_line="total = subtotal")
 print(json.dumps(dict(summary="Checked", verdict="comment",
-                      findings=[finding] if result in ("bug", "repeat", "repeat_partial") else [])))
+                      findings=[finding] if result in ("bug", "repeat", "repeat_partial", "repeat_double_first") else [])))
 """
 
 
@@ -89,9 +105,17 @@ class LocalTask:
         local = dict(env or {})
         if "CODEX_HOME" in local:
             local["CODEX_HOME"] = str(self.root / local["CODEX_HOME"][1:])
-            if self.env["RESULT"] in ("repeat", "repeat_partial"):
+            if self.env["RESULT"] in ("repeat", "repeat_partial", "repeat_double_first"):
                 # Two invocations of the same model with one final decision.
                 command = f"({command}) && ({command})"
+            if self.env["RESULT"] == "tag_race":
+                # Advance the mutable tag onto a divergent commit after pin verification.
+                app = self.root / "app"
+                head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=app, env=self.env, text=True).strip()
+                subprocess.run(["git", "checkout", "--detach", "-q", "greptile-base"], cwd=app, env=self.env, check=True)
+                subprocess.run(["git", "commit", "--allow-empty", "-qm", "Late base move"], cwd=app, env=self.env, check=True)
+                subprocess.run(["git", "tag", "-f", "greptile-base"], cwd=app, env=self.env, check=True)
+                subprocess.run(["git", "checkout", "--detach", "-q", head], cwd=app, env=self.env, check=True)
         process = subprocess.run(["bash", "-c", command], cwd=self.root / (cwd or "/")[1:],
                                  env={**self.env, **local}, capture_output=True, text=True, timeout=30)
         return SimpleNamespace(return_code=process.returncode, stdout=process.stdout, stderr=process.stderr)
@@ -206,6 +230,8 @@ class ReviewerTests(unittest.TestCase):
         self.assertTrue(self.review.exists())
 
     def test_meter_failure_does_not_abort_verification(self):
+        codex_dir = self.root / "tmp/kansa-review/codex"
+        self.addCleanup(lambda: codex_dir.exists() and codex_dir.chmod(0o700))
         self.review_task("log_error")
         self.assertEqual(json.loads(self.review.read_text())["comments"], [])
         self.assertIsNone(self.context.n_input_tokens)
@@ -240,6 +266,27 @@ class ReviewerTests(unittest.TestCase):
         self.assertIsNone(self.context.n_input_tokens)
         self.assertIsNone(self.context.n_output_tokens)
         self.assertIsNone(self.context.n_cache_tokens)
+
+    def test_malformed_final_token_count_does_not_reuse_stale_totals(self):
+        self.review_task("malformed_final")
+        self.assertEqual(list(self.context.model_usage), ["gpt-6.2-astra"])
+        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
+        self.assertIsNone(self.context.n_input_tokens)
+        self.assertIsNone(self.context.n_output_tokens)
+        self.assertIsNone(self.context.n_cache_tokens)
+
+    def test_two_rollouts_in_one_launch_never_mask_an_unmetered_retry(self):
+        self.review_task("repeat_double_first")
+        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 200)
+        self.assertIsNone(self.context.n_input_tokens)
+        self.assertIsNone(self.context.n_output_tokens)
+        self.assertIsNone(self.context.n_cache_tokens)
+
+    def test_moving_base_tag_after_pin_check_still_uses_verified_base(self):
+        self.review_task("tag_race")
+        review = json.loads(self.review.read_text())
+        self.assertEqual(review["comments"], [])
+        self.assertEqual(json.loads((self.logs / "decision.json").read_text())["base"], self.task["merge_base_sha"])
 
     def test_default_verifier_is_rejected_before_review(self):
         self.job.agents[0].kwargs["judge_model"] = "default"

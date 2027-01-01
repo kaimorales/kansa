@@ -120,9 +120,9 @@ timeout_secs = 900
             result = await self.exec_as_agent(environment, f"node {WORK}/usage.cjs", cwd=f"{WORK}/codex")
             usage = {}
             report = json.loads(result.stdout)
-            sessions = report["sessions"]
-            expected = report["invocations"]
-            for session in sessions:
+            launches = report["launches"]
+            loose = report["loose"]
+            for session in (*loose, *(row for launch in launches for row in launch["sessions"])):
                 if session is None:
                     continue
                 model, inputs, cached, outputs, _ = session
@@ -132,16 +132,21 @@ timeout_secs = 900
                 counts.n_output_tokens += outputs
             if usage:
                 context.model_usage = usage
-            # Repeated launches of the same model need distinct, complete rollouts
-            # corroborated by both the wrapper log and Kansa's own launch logs.
-            complete = all(row is not None and row[4] for row in sessions)
-            if (
-                launched
-                and expected
-                and complete
-                and Counter(expected) == launched
-                and Counter(row[0] for row in sessions) == launched
-            ):
+            # Every launch recorded by Kansa must have its own isolated directory
+            # containing only complete rollouts, including at least one for that model.
+            complete = (
+                not report["incomplete"]
+                and not loose
+                and bool(launches)
+                and all(
+                    isinstance(launch["model"], str)
+                    and launch["sessions"]
+                    and all(row is not None and row[4] for row in launch["sessions"])
+                    and any(row[0] == launch["model"] for row in launch["sessions"])
+                    for launch in launches
+                )
+            )
+            if launched and complete and Counter(launch["model"] for launch in launches) == launched:
                 context.n_input_tokens = sum(row.n_input_tokens for row in usage.values())
                 context.n_cache_tokens = sum(row.n_cache_tokens for row in usage.values())
                 context.n_output_tokens = sum(row.n_output_tokens for row in usage.values())
@@ -176,7 +181,7 @@ timeout_secs = 900
             run_result = await self.exec_as_agent(
                 environment,
                 f"""printf '%s\\n' 'web_search = "disabled"' > {WORK}/codex/config.toml && """
-                f'PATH=/installed-agent:"$PATH" {BINARY} --config {WORK}/kansa.toml check --mode standard --base {tag} '
+                f'PATH=/installed-agent:"$PATH" {BINARY} --config {WORK}/kansa.toml check --mode standard --base {shlex.quote(pr["merge_base_sha"])} '
                 f"--repo {shlex.quote(pr['repo'])} --pr-context {WORK}/pr.json --json > {WORK}/decision.json",
                 cwd=REPO_DIR,
                 env={
