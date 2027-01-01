@@ -669,7 +669,7 @@ impl Facts {
             }
             return;
         }
-        if self.members.len() < 128 {
+        if role != Role::Binding && self.members.len() < 128 {
             if let Some(access) = member(node, source, role) {
                 self.members.push(access);
             }
@@ -755,7 +755,11 @@ impl Facts {
                             guards: pending,
                         };
                         pending = enclosing;
-                        if Some(child) != declared_node {
+                        if Some(child) == declared_node {
+                            // Only the name or property is bound. Evaluate the receiver
+                            // and computed keys in the scope outside the new callable.
+                            self.visit(cursor, source, scope, Role::Binding, depth + 1);
+                        } else {
                             let field = cursor.field_name().unwrap_or_default();
                             self.visit(
                                 cursor,
@@ -1180,6 +1184,61 @@ impl Request {
     }
 
     #[test]
+    fn callable_assignment_evaluates_its_receiver_in_the_enclosing_scope() {
+        for (path, initializer) in [
+            ("api.js", "(x => send(x))"),
+            ("api.js", "x => send(x)"),
+            ("api.ts", "((x => send(x)) as Handler)"),
+        ] {
+            let source = format!("getClient().connect = {initializer};");
+            let facts = parse(path, source.as_bytes()).unwrap();
+            assert_eq!(
+                calls(&facts),
+                [("getClient", 1, None), ("send", 1, Some("connect"))],
+                "{source}"
+            );
+            assert!(facts.direct_calls().contains(&(1, 0)));
+            assert!(!facts.references.iter().any(|r| r.name == "connect"));
+            assert!(facts
+                .definitions
+                .iter()
+                .any(|d| d.name == "connect" && d.callable));
+        }
+    }
+
+    #[test]
+    fn computed_binding_keys_keep_calls_without_recording_target_properties() {
+        let source = b"function install() {
+            getClient()[key()].connect = (x => send(x));
+            client[select()] = (x => x);
+            client.query = (x => x);
+            const api = { [method()]: (x => x) };
+            class Client { [field()] = (x => x); }
+        }";
+        let facts = parse("api.js", source).unwrap();
+        assert_eq!(
+            calls(&facts),
+            [
+                ("getClient", 2, Some("install")),
+                ("key", 2, Some("install")),
+                ("send", 2, Some("connect")),
+                ("select", 3, Some("install")),
+                ("method", 5, Some("install")),
+                ("field", 6, Some("Client")),
+            ]
+        );
+        assert!(facts
+            .references
+            .iter()
+            .any(|r| r.name == "client" && r.line == 4));
+        assert!(!facts
+            .references
+            .iter()
+            .any(|r| matches!(r.name.as_str(), "connect" | "query" | "api")));
+        assert!(!facts.members.iter().any(|m| m.name == "query"));
+    }
+
+    #[test]
     fn assigned_methods_are_definitions_not_calls() {
         let src = b"exports.render = data => build(data); const api = { refresh: () => update() };";
         let facts = parse("index.cjs", src).unwrap();
@@ -1187,7 +1246,15 @@ impl Request {
             calls(&facts),
             [("build", 1, Some("render")), ("update", 1, Some("refresh"))]
         );
-        assert_eq!(facts.references.len(), 3);
+        assert_eq!(
+            facts
+                .references
+                .iter()
+                .filter(|r| !r.call)
+                .map(|r| (r.name.as_str(), r.caller.as_deref()))
+                .collect::<Vec<_>>(),
+            [("exports", None), ("data", Some("render"))]
+        );
     }
 
     #[test]
