@@ -45,7 +45,7 @@ attempt = len((root_home / "calls").read_text().splitlines())
 result = os.environ["RESULT"]
 if result == "log_error" and attempt == 1:
     (root_home / "fail-mktemp").touch()
-if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "missing_final_total", "decreasing_counter", "decreasing_uncached", "child_only", "extra_root", "missing_meta", "malformed_child_meta", "malformed_child_obj", "malformed_child_spawn", "valid_child_spawn", "zero_usage", "zero_then_nonzero", "interrupted_followup", "interrupted_turn_context", "switched_model") or (
+if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "missing_final_total", "decreasing_counter", "decreasing_uncached", "child_only", "extra_root", "missing_meta", "malformed_child_meta", "malformed_child_obj", "malformed_child_spawn", "valid_child_spawn", "zero_usage", "zero_then_nonzero", "interrupted_followup", "interrupted_turn_context", "stale_turn_complete", "matching_followup_turns", "switched_model") or (
     result in ("repeat_partial", "repeat_double_first", "readonly_meter", "readonly_fail") and attempt == 1
 ) or (
     result == "partial" and model == "gpt-6.2-astra"
@@ -85,7 +85,10 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
                 print(json.dumps(dict(type="turn_context", payload=dict(model="gpt-6.2-sol"))), file=log)
                 print(json.dumps(dict(type="event_msg", payload=dict(type="token_count",
                                  info=dict(total_token_usage=dict(input_tokens=60, cached_input_tokens=2, output_tokens=4))))), file=log)
-            print(json.dumps(dict(type="turn_context", payload=dict(model=reported_model))), file=log)
+            turn_a = dict(turn_id="turn-a") if result in ("stale_turn_complete", "matching_followup_turns") and model == "gpt-6.2-sol" else {}
+            if turn_a:
+                print(json.dumps(dict(type="event_msg", payload=dict(type="task_started", **turn_a))), file=log)
+            print(json.dumps(dict(type="turn_context", payload=dict(model=reported_model, **turn_a))), file=log)
             if result == "decreasing_uncached" and model == "gpt-6.2-sol":
                 snapshots = ((100, 0, 4), (110, 50, 4))
             elif result == "decreasing_counter" and model == "gpt-6.2-sol":
@@ -111,11 +114,18 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
                     print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete"))), file=log)
                     break
             else:
-                print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete"))), file=log)
+                print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete", **turn_a))), file=log)
                 if result == "interrupted_followup" and model == "gpt-6.2-sol":
                     print(json.dumps(dict(type="event_msg", payload=dict(type="task_started"))), file=log)
                 if result == "interrupted_turn_context" and model == "gpt-6.2-sol":
                     print(json.dumps(dict(type="turn_context", payload=dict(model=reported_model))), file=log)
+                if result in ("stale_turn_complete", "matching_followup_turns") and model == "gpt-6.2-sol":
+                    print(json.dumps(dict(type="event_msg", payload=dict(type="task_started", turn_id="turn-b"))), file=log)
+                    print(json.dumps(dict(type="turn_context", payload=dict(model=reported_model, turn_id="turn-b"))), file=log)
+                    print(json.dumps(dict(type="event_msg", payload=dict(type="token_count",
+                                     info=dict(total_token_usage=dict(input_tokens=105, cached_input_tokens=2, output_tokens=5))))), file=log)
+                    end_id = "turn-a" if result == "stale_turn_complete" else "turn-b"
+                    print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete", turn_id=end_id))), file=log)
             if result == "truncated" and model == "gpt-6.2-sol":
                 print("{", file=log)
     if result in ("readonly_meter", "readonly_fail") and attempt == 1:
@@ -464,7 +474,11 @@ class ReviewerTests(unittest.TestCase):
         self.assertIsNone(self.context.n_cache_tokens)
 
     def test_interrupted_followup_task_preserves_prior_turn_usage(self):
-        for case in ("interrupted_followup", "interrupted_turn_context"):
+        for case, expected_sol in (
+            ("interrupted_followup", 100),
+            ("interrupted_turn_context", 100),
+            ("stale_turn_complete", 105),
+        ):
             with self.subTest(case=case):
                 if (self.root / "tmp/kansa-review").exists():
                     shutil.rmtree(self.root / "tmp/kansa-review")
@@ -472,10 +486,18 @@ class ReviewerTests(unittest.TestCase):
                     self.review.unlink()
                 self.review_task(case)
                 self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
-                self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, 100)
+                self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, expected_sol)
                 self.assertIsNone(self.context.n_input_tokens)
                 self.assertIsNone(self.context.n_output_tokens)
                 self.assertIsNone(self.context.n_cache_tokens)
+        shutil.rmtree(self.root / "tmp/kansa-review")
+        self.review.unlink()
+        self.review_task("matching_followup_turns")
+        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
+        self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, 105)
+        self.assertEqual(self.context.n_input_tokens, 205)
+        self.assertEqual(self.context.n_cache_tokens, 4)
+        self.assertEqual(self.context.n_output_tokens, 9)
 
     def test_switching_models_mid_rollout_is_rejected(self):
         self.review_task("switched_model")

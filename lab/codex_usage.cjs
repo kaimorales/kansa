@@ -5,6 +5,10 @@ const readline = require("node:readline");
 
 const isObject = v => v !== null && typeof v === "object" && !Array.isArray(v);
 const validId = v => typeof v === "string" && v.trim().length > 0;
+const readTurnId = payload => {
+  if (!isObject(payload) || payload.turn_id === undefined || payload.turn_id === null) return undefined;
+  return validId(payload.turn_id) ? payload.turn_id : null;
+};
 const validSubagent = v => {
   if (validId(v)) return true;
   if (!isObject(v)) return false;
@@ -25,13 +29,33 @@ const validSubagent = v => {
 };
 
 async function usage(file) {
-  let model, totals, prev;
+  let model, totals, prev, turnId;
   let turnBase = [0, 0, 0];
+  let turnOpen = false;
   let taskCounted = false;
   let complete = false;
   let corrupt = false;
   let root = null;
   let metaCorrupt = false;
+  const completedTurns = new Set();
+  const startTurn = (id, keepOpenId) => {
+    const continuing = keepOpenId && turnOpen && !taskCounted;
+    turnBase = prev || [0, 0, 0];
+    complete = false;
+    taskCounted = false;
+    turnOpen = true;
+    if (id === null) {
+      turnId = null;
+    } else if (id === undefined) {
+      if (!continuing) turnId = undefined;
+    } else if (completedTurns.has(id)) {
+      turnId = null;
+    } else if (continuing && turnId !== undefined && turnId !== id) {
+      turnId = null;
+    } else {
+      turnId = id;
+    }
+  };
   const lines = readline.createInterface({ input: fs.createReadStream(file) });
   for await (const line of lines) {
     const { type, payload } = JSON.parse(line);
@@ -65,9 +89,7 @@ async function usage(file) {
     }
     if (type === "turn_context") {
       const next = payload?.model;
-      turnBase = prev || [0, 0, 0];
-      taskCounted = false;
-      complete = false;
+      startTurn(readTurnId(payload), true);
       if (typeof next !== "string" || !next.trim() || (model !== undefined && model !== next)) {
         corrupt = true;
         totals = undefined;
@@ -77,11 +99,22 @@ async function usage(file) {
     }
     if (type !== "event_msg") continue;
     if (payload?.type === "task_started") {
-      turnBase = prev || [0, 0, 0];
-      complete = false;
-      taskCounted = false;
+      startTurn(readTurnId(payload), false);
     } else if (payload?.type === "task_complete") {
-      complete = taskCounted;
+      const id = readTurnId(payload);
+      const idMatches =
+        id !== null &&
+        turnId !== null &&
+        (id === undefined ? turnId === undefined : !completedTurns.has(id) && (turnId === undefined || turnId === id));
+      if (turnOpen && taskCounted && idMatches) {
+        complete = true;
+        turnOpen = false;
+        if (id !== undefined) completedTurns.add(id);
+        turnId = undefined;
+      } else {
+        complete = false;
+        if (turnOpen) turnId = null;
+      }
     } else if (payload?.type === "token_count" && payload.info != null) {
       complete = false;
       taskCounted = false;
