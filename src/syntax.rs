@@ -52,6 +52,7 @@ pub struct Definition {
     pub end: u32,
     pub callable: bool,
     pub nested: bool,
+    pub body_hash: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,7 +89,7 @@ pub fn language(path: &str) -> Option<&'static str> {
 }
 
 const MAX_BYTES: usize = 512 * 1024;
-const MAX_DEFINITIONS: usize = 1024;
+pub const MAX_DEFINITIONS: usize = 1024;
 const MAX_REFERENCES: usize = 4096;
 
 pub fn parse(path: &str, bytes: &[u8]) -> Option<Facts> {
@@ -202,6 +203,52 @@ fn definition(node: Node<'_>, top_level: bool) -> Option<(Node<'_>, bool)> {
         _ => return None,
     };
     Some((node.child_by_field_name(field)?, callable))
+}
+
+fn hash_bytes(mut state: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        state ^= u64::from(b);
+        state = state.wrapping_mul(0x100000001b3);
+    }
+    state ^ 0xff
+}
+
+// Comment- and whitespace-free AST fingerprint for one non-nested callable.
+fn callable_hash(root: Node<'_>, source: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut cursor = root.walk();
+    let mut depth = 0usize;
+    loop {
+        let node = cursor.node();
+        let kind = node.kind();
+        let skip = matches!(
+            kind,
+            "comment" | "line_comment" | "block_comment" | "html_comment"
+        );
+        if !skip {
+            hash = hash_bytes(hash, kind.as_bytes());
+            if node.child_count() == 0 || depth >= 128 {
+                if let Some(text) = source.get(node.byte_range()) {
+                    hash = hash_bytes(hash, text.as_bytes());
+                }
+            } else if cursor.goto_first_child() {
+                depth += 1;
+                continue;
+            }
+        }
+        while depth > 0 {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            cursor.goto_parent();
+            hash = hash_bytes(hash, b")");
+            depth -= 1;
+        }
+        if depth == 0 {
+            break;
+        }
+    }
+    hash
 }
 
 fn declared_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
@@ -406,10 +453,17 @@ impl Facts {
         let declared = definition(node, caller.is_none());
         let declared_node = declared.map(|(n, _)| n);
         let mut scope = caller;
-        let mut next_in_callable = in_callable
+        let next_in_callable = in_callable
+            || declared.is_some_and(|(_, callable)| callable)
             || matches!(
                 kind,
-                "arrow_function"
+                "function_item"
+                    | "function_definition"
+                    | "function_declaration"
+                    | "method_declaration"
+                    | "generator_function_declaration"
+                    | "method_definition"
+                    | "arrow_function"
                     | "function_expression"
                     | "generator_function"
                     | "lambda"
@@ -419,9 +473,6 @@ impl Facts {
         if let Some((decl_node, callable)) = declared {
             if let Some(name) = declared_name(decl_node, source) {
                 scope = Some(name);
-                if callable {
-                    next_in_callable = true;
-                }
                 if self.definitions.len() < MAX_DEFINITIONS {
                     let end = node.end_position();
                     self.definitions.push(Definition {
@@ -430,6 +481,11 @@ impl Facts {
                         end: end.row as u32 + u32::from(end.column != 0),
                         callable,
                         nested: in_callable,
+                        body_hash: if callable && !in_callable {
+                            callable_hash(node, source)
+                        } else {
+                            0
+                        },
                     });
                 }
             }

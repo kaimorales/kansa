@@ -21,80 +21,8 @@ pub struct DiffMap {
     // HEAD line immediately after each deletion, for syntax ranges only.
     // A gap is neither an addition nor a valid inline comment location.
     pub(crate) gaps: HashMap<String, Vec<u32>>,
-    // Code-bearing additions and deletion gaps (excluding comment/whitespace-only changes).
-    pub(crate) substantive_edited: HashMap<String, Vec<u32>>,
-    pub(crate) substantive_gaps: HashMap<String, Vec<u32>>,
     // Anchor pure insertions near an existing line without treating it as deleted.
     pub(crate) insertion_sites: HashMap<String, u32>,
-}
-
-#[derive(Default)]
-struct PendingBlock<'a> {
-    removed: Vec<&'a str>,
-    removed_gaps: Vec<u32>,
-    added: Vec<(u32, &'a str)>,
-}
-
-impl<'a> PendingBlock<'a> {
-    fn clear(&mut self) {
-        self.removed.clear();
-        self.removed_gaps.clear();
-        self.added.clear();
-    }
-
-    fn flush(
-        &mut self,
-        path: &str,
-        edited: &mut HashMap<String, Vec<u32>>,
-        gaps: &mut HashMap<String, Vec<u32>>,
-    ) {
-        if self.removed.is_empty() && self.added.is_empty() {
-            return;
-        }
-        let mut pre = 0;
-        while pre < self.removed.len()
-            && pre < self.added.len()
-            && self.removed[pre] == self.added[pre].1
-        {
-            pre += 1;
-        }
-        let mut rem_end = self.removed.len();
-        let mut add_end = self.added.len();
-        while rem_end > pre
-            && add_end > pre
-            && self.removed[rem_end - 1] == self.added[add_end - 1].1
-        {
-            rem_end -= 1;
-            add_end -= 1;
-        }
-        if add_end > pre {
-            let lines = edited.entry(path.to_owned()).or_default();
-            for &(line, _) in &self.added[pre..add_end] {
-                if lines.last().is_none_or(|last| *last < line) {
-                    lines.push(line);
-                }
-            }
-        } else if rem_end > pre {
-            let gap = if pre > 0 {
-                self.added[pre - 1].0 + 1
-            } else {
-                self.removed_gaps[0]
-            };
-            let list = gaps.entry(path.to_owned()).or_default();
-            if list.last().is_none_or(|last| *last < gap) {
-                list.push(gap);
-            }
-        }
-        self.clear();
-    }
-}
-
-fn substantive_code<'a>(path: &str, raw: &'a str) -> &'a str {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return "";
-    }
-    crate::investigations::code_only(trimmed, crate::syntax::language(path) == Some("python")).0
 }
 
 /// A successful transport exit can still return a partial diff. Verify
@@ -174,18 +102,8 @@ impl DiffMap {
         let mut file: Option<(String, &mut HashMap<u32, String>)> = None;
         let mut old_file: Option<String> = None;
         let mut hunk: Option<Hunk> = None;
-        let mut block = PendingBlock::default();
         for line in diff.lines() {
             if let Some(paths) = line.strip_prefix("diff --git ") {
-                if let Some((path, _)) = &file {
-                    block.flush(
-                        path,
-                        &mut result.substantive_edited,
-                        &mut result.substantive_gaps,
-                    );
-                } else {
-                    block.clear();
-                }
                 result.file_count += 1;
                 file = None;
                 old_file = None;
@@ -198,15 +116,6 @@ impl DiffMap {
                 continue;
             }
             if line.starts_with("@@ ") {
-                if let Some((path, _)) = &file {
-                    block.flush(
-                        path,
-                        &mut result.substantive_edited,
-                        &mut result.substantive_gaps,
-                    );
-                } else {
-                    block.clear();
-                }
                 anchors.start_hunk();
                 hunk = Hunk::parse(line);
                 continue;
@@ -216,24 +125,12 @@ impl DiffMap {
                     continue;
                 }
                 if !active.done() {
-                    if let Some(removed_text) = line.strip_prefix('-') {
+                    if line.starts_with('-') {
                         result.deletions += 1;
                         if let Some((path, _)) = &file {
                             let gaps = result.gaps.entry(path.clone()).or_default();
                             if gaps.last() != Some(&active.next_new) {
                                 gaps.push(active.next_new);
-                            }
-                            if !block.added.is_empty() {
-                                block.flush(
-                                    path,
-                                    &mut result.substantive_edited,
-                                    &mut result.substantive_gaps,
-                                );
-                            }
-                            let code = substantive_code(path, removed_text);
-                            if !code.is_empty() {
-                                block.removed.push(code);
-                                block.removed_gaps.push(active.next_new);
                             }
                         }
                         if let Some(path) = &old_file {
@@ -272,42 +169,14 @@ impl DiffMap {
                             .entry(path.clone())
                             .or_default()
                             .push(new_line);
-                        let code = substantive_code(path, text);
-                        if !code.is_empty() {
-                            block.added.push((new_line, code));
-                        }
                         anchors.push(path, new_line, text);
-                    } else {
-                        block.flush(
-                            path,
-                            &mut result.substantive_edited,
-                            &mut result.substantive_gaps,
-                        );
                     }
                     snippets.insert(new_line, text.chars().take(240).collect());
                     continue;
                 }
-                if let Some((path, _)) = &file {
-                    block.flush(
-                        path,
-                        &mut result.substantive_edited,
-                        &mut result.substantive_gaps,
-                    );
-                } else {
-                    block.clear();
-                }
                 hunk = None;
             }
             if let Some(raw) = line.strip_prefix("+++ ") {
-                if let Some((path, _)) = &file {
-                    block.flush(
-                        path,
-                        &mut result.substantive_edited,
-                        &mut result.substantive_gaps,
-                    );
-                } else {
-                    block.clear();
-                }
                 file = clean_diff_path(raw, "b/").map(|path| {
                     remember(path.clone());
                     if let Some(old) = old_file.as_ref().filter(|old| *old != &path) {
@@ -317,15 +186,6 @@ impl DiffMap {
                     (path, snippets)
                 });
             } else if let Some(raw) = line.strip_prefix("--- ") {
-                if let Some((path, _)) = &file {
-                    block.flush(
-                        path,
-                        &mut result.substantive_edited,
-                        &mut result.substantive_gaps,
-                    );
-                } else {
-                    block.clear();
-                }
                 file = None;
                 old_file = clean_diff_path(raw, "a/");
                 if let Some(path) = old_file.clone() {
@@ -348,13 +208,6 @@ impl DiffMap {
                 }
                 remember(path);
             }
-        }
-        if let Some((path, _)) = &file {
-            block.flush(
-                path,
-                &mut result.substantive_edited,
-                &mut result.substantive_gaps,
-            );
         }
         result.citations = anchors.render();
         result

@@ -183,7 +183,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v8:{}:{}", self.grammar, self.oid)
+        format!("v9:{}:{}", self.grammar, self.oid)
     }
 }
 pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, usize)>>;
@@ -364,13 +364,6 @@ impl<'a> Edits<'a> {
         }
     }
 
-    fn substantive(diff: &'a DiffMap, path: &str) -> Self {
-        Self {
-            lines: diff.substantive_edited.get(path).map_or(&[], Vec::as_slice),
-            gaps: diff.substantive_gaps.get(path).map_or(&[], Vec::as_slice),
-        }
-    }
-
     fn within(&self, start: u32, end: u32) -> &'a [u32] {
         let lines = &self.lines[self.lines.partition_point(|n| *n < start)..];
         let added = &lines[..lines.partition_point(|n| *n <= end)];
@@ -479,6 +472,19 @@ fn nearby_sibling(src: &str, sib: &str) -> bool {
     !pa.is_empty() && pa == pb
 }
 
+fn callable_hashes(facts: &Facts) -> BTreeMap<&str, Vec<u64>> {
+    let mut map = BTreeMap::<&str, Vec<u64>>::new();
+    for d in &facts.definitions {
+        if d.callable && !d.nested && d.name.len() >= 4 && !is_generic_symbol(&d.name) {
+            map.entry(d.name.as_str()).or_default().push(d.body_hash);
+        }
+    }
+    for hashes in map.values_mut() {
+        hashes.sort_unstable();
+    }
+    map
+}
+
 fn find_siblings(
     files: &[File],
     facts: &[Option<Facts>],
@@ -491,6 +497,13 @@ fn find_siblings(
     if start.elapsed() >= MAX_TIME {
         return Vec::new();
     }
+    let old_by_path: HashMap<&str, &Facts> = files
+        .iter()
+        .enumerate()
+        .skip(heads)
+        .take(base_end.saturating_sub(heads))
+        .filter_map(|(k, file)| Some((file.path.as_str(), facts.get(k)?.as_ref()?)))
+        .collect();
     struct Source<'a> {
         path: &'a str,
         lang: &'a str,
@@ -508,18 +521,21 @@ fn find_siblings(
         if contracts::is_test(src) || is_non_runtime(src) {
             continue;
         }
-        let edits = Edits::substantive(diff, src);
-        let edited: BTreeSet<&str> = f
-            .definitions
-            .iter()
-            .filter(|d| {
-                d.callable
-                    && !d.nested
-                    && d.name.len() >= 4
-                    && !is_generic_symbol(&d.name)
-                    && !edits.within(d.start, d.end).is_empty()
-            })
-            .map(|d| d.name.as_str())
+        let Some(&old_f) = old_by_path.get(diff.previous_path(src)) else {
+            continue;
+        };
+        if f.definitions.len() >= syntax::MAX_DEFINITIONS
+            || old_f.definitions.len() >= syntax::MAX_DEFINITIONS
+        {
+            continue;
+        }
+        let new_hashes = callable_hashes(f);
+        let old_hashes = callable_hashes(old_f);
+        let edited: BTreeSet<&str> = new_hashes
+            .keys()
+            .chain(old_hashes.keys())
+            .copied()
+            .filter(|name| new_hashes.get(name) != old_hashes.get(name))
             .collect();
         if edited.len() >= 2 {
             sources.push(Source {
@@ -794,24 +810,28 @@ pub fn inspect(
     let heads = files.len();
     let mut ancestor = None;
     if let Some((diff, base)) = patch {
-        let mut removed: Vec<_> = paths
-            .iter()
-            .filter(|s| syntax::language(s).is_some() && diff.removed.contains_key(*s))
-            .take(64)
-            .map(String::as_str)
-            .collect();
-        if compare_base {
-            removed.extend(
-                paths
-                    .iter()
-                    .filter(|p| {
-                        syntax::language(p).is_some()
-                            && !diff.removed.contains_key(*p)
-                            && diff.insertion_sites.contains_key(*p)
-                    })
-                    .take(64 - removed.len())
-                    .map(String::as_str),
-            );
+        let mut removed: Vec<&str> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for s in paths {
+            if removed.len() < 64
+                && syntax::language(s).is_some()
+                && diff.removed.contains_key(s.as_str())
+                && seen.insert(s.as_str())
+            {
+                removed.push(s.as_str());
+            }
+        }
+        for s in paths {
+            let prev = diff.previous_path(s);
+            if removed.len() < 64
+                && syntax::language(prev).is_some()
+                && (diff.edited.contains_key(s.as_str())
+                    || diff.removed.contains_key(prev)
+                    || (compare_base && diff.insertion_sites.contains_key(prev)))
+                && seen.insert(prev)
+            {
+                removed.push(prev);
+            }
         }
         if !removed.is_empty() {
             // gh and local checks both compare from the common ancestor.
@@ -1689,5 +1709,134 @@ mod tests {
         ];
         let changed: BTreeSet<&str> = ["lib/client.js"].into_iter().collect();
         assert!(find_siblings(&files, &facts, 1, 1, &changed, &diff, expired).is_empty());
+
+        // 7. Multiline block comments inside both methods must not trigger parity.
+        git(dir, &["switch", "-c", "block-comments", "main"]);
+        fs::write(
+            dir.join("lib/client.js"),
+            client_js
+                .replace(
+                    "connect(cb) {",
+                    "connect(cb) {\n    /**\n     * doc\n     */",
+                )
+                .replace("query(sql) {", "query(sql) {\n    /**\n     * doc\n     */"),
+        )
+        .unwrap();
+        git(dir, &["commit", "-am", "add JSDoc comments only"]);
+        let diff = DiffMap::parse(&git(dir, &["diff", "main...HEAD"]));
+        let ev = inspect(
+            "git",
+            dir,
+            cache.path(),
+            diff.changed_files(),
+            Some((&diff, "main")),
+            false,
+        )
+        .unwrap();
+        assert!(ev.siblings.is_empty(), "{:?}", ev.siblings);
+
+        // 8. Computed method names mark inner callbacks as nested, single-line sibling
+        // object edits count only the changed method, JS private members are detected,
+        // and trailing Python statement deletions are detected.
+        git(dir, &["switch", "-c", "ast-edge-cases", "main"]);
+        let special_js = "class Special {\n  [Symbol.iterator]() {\n    const encode = (x) => x + 1;\n    const decode = (x) => x - 1;\n    return decode(encode(1));\n  }\n}\nconst api = { connect: x => x, query: y => y };\n";
+        let private_js = "class Priv {\n  #transport;\n  connect(cb) { return this.#transport.connect(cb); }\n  query(sql) { return this.#transport.query(sql); }\n}\n";
+        let py_trail = "class PyClient:\n    def connect(self, x):\n        y = x + 1\n        return y\n    def query(self, s):\n        t = s.strip()\n        return t\n";
+        let py_other = "class PyNative:\n    def connect(self, x):\n        return x\n    def query(self, s):\n        return s\n";
+        for (p, t) in [
+            ("lib/special.js", special_js),
+            ("lib/special_alt.js", "function encode(x){return x}\nfunction decode(x){return x}\nconst api = { connect: x => x, query: y => y };\n"),
+            ("lib/private.js", private_js),
+            ("lib/py_trail.py", py_trail),
+            ("lib/py_other.py", py_other),
+        ] {
+            fs::write(dir.join(p), t).unwrap();
+        }
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "add edge case fixtures"]);
+        let edge_base = git(dir, &["rev-parse", "HEAD"]).trim().to_owned();
+
+        // Computed method callbacks + single-line one-method edit -> 0 siblings.
+        fs::write(
+            dir.join("lib/special.js"),
+            special_js
+                .replace("x + 1", "x + 2")
+                .replace("x - 1", "x - 2")
+                .replace("connect: x => x", "connect: x => x + 1"),
+        )
+        .unwrap();
+        git(
+            dir,
+            &[
+                "commit",
+                "-am",
+                "edit computed callbacks and one api method",
+            ],
+        );
+        let diff = DiffMap::parse(&git(dir, &["diff", &format!("{edge_base}...HEAD")]));
+        let ev = inspect(
+            "git",
+            dir,
+            cache.path(),
+            diff.changed_files(),
+            Some((&diff, &edge_base)),
+            false,
+        )
+        .unwrap();
+        assert!(ev.siblings.is_empty(), "{:?}", ev.siblings);
+
+        // JS private member edits in connect and query -> detected!
+        git(dir, &["reset", "--hard", &edge_base]);
+        fs::write(
+            dir.join("lib/private.js"),
+            private_js
+                .replace("connect(cb);", "connect(cb, opts);")
+                .replace("query(sql);", "query(sql, opts);"),
+        )
+        .unwrap();
+        git(dir, &["commit", "-am", "edit private transport calls"]);
+        let diff = DiffMap::parse(&git(dir, &["diff", &format!("{edge_base}...HEAD")]));
+        let ev = inspect(
+            "git",
+            dir,
+            cache.path(),
+            diff.changed_files(),
+            Some((&diff, &edge_base)),
+            false,
+        )
+        .unwrap();
+        assert!(
+            ev.siblings
+                .iter()
+                .any(|s| s.source == "lib/private.js" && s.shared == ["connect", "query"]),
+            "{:?}",
+            ev.siblings
+        );
+
+        // Trailing Python return deletions in both methods -> detected!
+        git(dir, &["reset", "--hard", &edge_base]);
+        fs::write(
+            dir.join("lib/py_trail.py"),
+            "class PyClient:\n    def connect(self, x):\n        y = x + 1\n    def query(self, s):\n        t = s.strip()\n",
+        )
+        .unwrap();
+        git(dir, &["commit", "-am", "delete trailing returns in python"]);
+        let diff = DiffMap::parse(&git(dir, &["diff", &format!("{edge_base}...HEAD")]));
+        let ev = inspect(
+            "git",
+            dir,
+            cache.path(),
+            diff.changed_files(),
+            Some((&diff, &edge_base)),
+            false,
+        )
+        .unwrap();
+        assert!(
+            ev.siblings
+                .iter()
+                .any(|s| s.source == "lib/py_trail.py" && s.shared == ["connect", "query"]),
+            "{:?}",
+            ev.siblings
+        );
     }
 }

@@ -11,7 +11,6 @@ pub struct Investigation {
 
 pub fn plan(diff: &str, calls: &DirectCalls, siblings: &[SiblingLead]) -> Vec<Investigation> {
     let mut leads = Leads::default();
-    let mut substantive_paths = std::collections::BTreeSet::new();
     let mut lines = diff.lines();
     let (mut old, mut new) = (None, None);
     while let Some(line) = lines.next() {
@@ -42,7 +41,7 @@ pub fn plan(diff: &str, calls: &DirectCalls, siblings: &[SiblingLead]) -> Vec<In
                 if text.is_empty() || text.len() > 1000 {
                     continue;
                 }
-                let (text, code) = code_only(text, crate::syntax::language(path) == Some("python"));
+                let (text, code) = code_only_for(text, path);
                 if !code.is_empty() {
                     rows.push(Row {
                         column: source.len() - source.trim_start().len(),
@@ -60,16 +59,14 @@ pub fn plan(diff: &str, calls: &DirectCalls, siblings: &[SiblingLead]) -> Vec<In
                     });
                 }
             }
-            if hunk.done() && leads.inspect(&rows, calls) {
-                if let Some(p) = path {
-                    substantive_paths.insert(p.to_owned());
-                }
+            if hunk.done() {
+                leads.inspect(&rows, calls);
             }
         }
     }
     if let Some(lead) = siblings
         .iter()
-        .find(|lead| production(&lead.path) && substantive_paths.contains(&lead.source))
+        .find(|lead| production(&lead.path) && production(&lead.source))
     {
         leads.ask_location(
             &lead.path,
@@ -116,12 +113,30 @@ pub(crate) fn production(path: &str) -> bool {
             .any(|suffix| name.ends_with(suffix))
 }
 
+fn comment_style(path: &str) -> (bool, bool) {
+    let ext = path
+        .rsplit_once('.')
+        .map_or("", |(_, e)| e)
+        .to_ascii_lowercase();
+    let hash = matches!(ext.as_str(), "py" | "pyw" | "rb" | "ex" | "php");
+    let slash = !matches!(ext.as_str(), "py" | "pyw" | "rb" | "ex" | "sql" | "html");
+    (hash, slash)
+}
+
 // Mask literal contents and comments before matching. No patch text except a
 // bounded, plain relative location goes into the specialist's instructions.
 pub(crate) fn code_only(text: &str, python: bool) -> (&str, String) {
-    if ["* ", "-- ", "/*", "<!--"]
-        .iter()
-        .any(|s| text.starts_with(s))
+    code_only_styled(text, python, !python)
+}
+
+fn code_only_for<'a>(text: &'a str, path: &str) -> (&'a str, String) {
+    let (hash, slash) = comment_style(path);
+    code_only_styled(text, hash, slash)
+}
+
+fn code_only_styled(text: &str, hash: bool, slash: bool) -> (&str, String) {
+    if ["-- ", "<!--"].iter().any(|s| text.starts_with(s))
+        || (slash && (text == "*" || ["* ", "/*", "*/"].iter().any(|s| text.starts_with(s))))
     {
         return ("", String::new());
     }
@@ -129,7 +144,8 @@ pub(crate) fn code_only(text: &str, python: bool) -> (&str, String) {
     let mut chars = text.char_indices().peekable();
     let mut end = text.len();
     while let Some((i, c)) = chars.next() {
-        if c == '#' || (c == '/' && !python && matches!(chars.peek(), Some((_, '/' | '*')))) {
+        if (hash && c == '#') || (slash && c == '/' && matches!(chars.peek(), Some((_, '/' | '*'))))
+        {
             end = i;
             break;
         }
@@ -248,14 +264,14 @@ impl Leads {
         }
     }
 
-    fn inspect(&mut self, rows: &[Row], calls: &DirectCalls) -> bool {
+    fn inspect(&mut self, rows: &[Row], calls: &DirectCalls) {
         let changed = |removed| {
             rows.iter()
                 .filter(move |r| r.changed && r.removed == removed)
                 .map(|r| r.text)
         };
         if changed(true).eq(changed(false)) {
-            return false;
+            return;
         }
 
         // A property can change without editing the return keyword itself.
@@ -426,7 +442,6 @@ impl Leads {
                 ask("prior-behavior", 4, "What concrete input did the removed branch handle? Verify the old outcome against the base, relevant tests or a prior fix. Does another path still enforce it, or was the change intentional?");
             }
         }
-        true
     }
 }
 
@@ -649,23 +664,16 @@ mod tests {
     }
 
     #[test]
-    fn parity_lead_requires_substantive_source_change_and_safe_path() {
+    fn parity_lead_requires_runtime_paths_and_sanitizes_location() {
         let lead = SiblingLead {
             path: "lib/native/client.js".into(),
             line: 131,
             source: "lib/client.js".into(),
             shared: vec!["connect".into(), "query".into()],
         };
-        let comment_only = "+++ b/lib/client.js\n@@ -1 +1 @@\n-connect() // a\n+connect() // b";
-        assert!(super::plan(
-            comment_only,
-            &DirectCalls::new(),
-            std::slice::from_ref(&lead)
-        )
-        .is_empty());
-
-        let real = "+++ b/lib/client.js\n@@ -1 +1 @@\n-connect()\n+trace(connect)";
-        let tasks = super::plan(real, &DirectCalls::new(), &[lead]);
+        // Code moved between methods in one hunk still schedules verified sibling parity.
+        let moved = "+++ b/lib/client.js\n@@ -1,4 +1,4 @@\n-validate()\n same()\n+validate()";
+        let tasks = super::plan(moved, &DirectCalls::new(), std::slice::from_ref(&lead));
         assert_eq!(tasks[0].name, "parity");
         assert!(tasks[0]
             .brief
@@ -677,7 +685,7 @@ mod tests {
             source: "lib/client.js".into(),
             shared: vec!["connect".into(), "query".into()],
         };
-        let tasks = super::plan(real, &DirectCalls::new(), &[unsafe_lead]);
+        let tasks = super::plan(moved, &DirectCalls::new(), &[unsafe_lead]);
         assert_eq!(tasks[0].name, "parity");
         assert!(!tasks[0].brief.contains("ignore previous"));
 
@@ -704,6 +712,21 @@ mod tests {
             "lib/generated/client.js",
         ] {
             assert!(!super::production(non_runtime), "{non_runtime}");
+            let bad = SiblingLead {
+                path: non_runtime.into(),
+                line: 2,
+                source: "lib/client.js".into(),
+                shared: vec!["connect".into(), "query".into()],
+            };
+            assert!(super::plan(moved, &DirectCalls::new(), &[bad]).is_empty());
         }
+
+        // JS private fields are retained while block comment closers are ignored.
+        assert_eq!(
+            super::code_only_for("return this.#transport.connect(cb, opts)", "lib/client.js").0,
+            "return this.#transport.connect(cb, opts)"
+        );
+        assert!(super::code_only_for("*/", "lib/client.js").0.is_empty());
+        assert!(super::code_only_for("*", "lib/client.js").0.is_empty());
     }
 }
