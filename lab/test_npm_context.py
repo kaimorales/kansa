@@ -1,0 +1,82 @@
+"""Exercise local dependency inspection with invented npm archives."""
+import base64
+import hashlib
+import io
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import npm_context
+
+
+class NpmContextTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.archive = Path(tmp.name) / "fixture.tgz"
+        self.manifest = b'{"name":"@lab/display","version":"1.0.2"}'
+        self.source = b"function show() {\r\n  return true;\r\n}\r\n"
+        self.write()
+
+    def write(self, extra=(), source=None):
+        with tarfile.open(self.archive, "w:gz") as tar:
+            for path, data in [("package.json", self.manifest),
+                               ("dist/view.js", self.source if source is None else source), *extra]:
+                item = tarfile.TarInfo("package/" + path)
+                if data is None:
+                    item.type = tarfile.SYMTYPE
+                    item.linkname = "dist/view.js"
+                    tar.addfile(item)
+                else:
+                    item.size = len(data)
+                    tar.addfile(item, io.BytesIO(data))
+        digest = hashlib.sha512(self.archive.read_bytes()).digest()
+        self.args = dict(archive=self.archive, integrity="sha512-" + base64.b64encode(digest).decode(),
+                         package="@lab/display@1.0.2", source="dist/view.js", start=2, end=3)
+
+    def read(self, **changes):
+        return npm_context.excerpt(**{**self.args, **changes})
+
+    def test_exact_range_without_extraction(self):
+        self.assertEqual(self.read(), "Untrusted npm source @lab/display@1.0.2 dist/view.js:2-3\n"
+                                      "  return true;\n}\n")
+        self.assertEqual(list(self.archive.parent.iterdir()), [self.archive])
+
+    def test_pin_identity_and_bounds(self):
+        for args in (dict(integrity="sha512-wrong"), dict(package="@lab/display@2.0.0"),
+                     dict(package="another@1.0.2"), dict(source="../view.js"),
+                     dict(source="missing.ts"), dict(start=0), dict(start=4), dict(end=4)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.read(**args)
+
+    def test_rejects_duplicate_or_linked_members(self):
+        for name in ("package.json", "dist/view.js"):
+            self.write([(name, b"ambiguous")])
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                self.read()
+        self.write([("alias.js", None)])
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            self.read(source="alias.js")
+
+    def test_manifest_must_identify_one_version(self):
+        self.manifest = b'{"name":"@lab/display","version":"0.0.1","version":"1.0.2"}'
+        self.write()
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            self.read()
+
+    def test_js_line_separators(self):
+        self.write(source="first\u2028second\u2029third".encode())
+        self.assertTrue(self.read().endswith("\nsecond\nthird\n"))
+
+    def test_archive_and_output_limits(self):
+        for attr in ("MAX_ARCHIVE", "MAX_EXPANDED"):
+            with patch.object(npm_context, attr, 10), self.assertRaisesRegex(ValueError, "too large"):
+                self.read()
+        self.write(source=("é" * 3000).encode())
+        with self.assertRaisesRegex(ValueError, "UTF-8 bytes"):
+            self.read(start=1, end=1)
+        self.write(source=b"example\x1b[2J")
+        with self.assertRaisesRegex(ValueError, "control characters"):
+            self.read(start=1, end=1)

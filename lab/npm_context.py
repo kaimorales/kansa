@@ -17,6 +17,13 @@ MAX_EXPANDED = 24 * 1024 * 1024
 MAX_EXCERPT = 6000
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Ambiguous package manifest")
+    return fields
+
+
 def excerpt(archive, integrity, package, source, start, end):
     if not re.fullmatch(r"(?:@[a-zA-Z0-9_.-]+/)?[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.+-]+", package):
         raise ValueError("Expected an exact npm name@version")
@@ -52,7 +59,7 @@ def excerpt(archive, integrity, package, source, start, end):
             files[entry.name] = tar.extractfile(entry).read().decode("utf-8")
     if files.keys() != wanted:
         raise ValueError("Missing manifest or source file")
-    manifest = json.loads(files["package/package.json"])
+    manifest = json.loads(files["package/package.json"], object_pairs_hook=unique_fields)
     if not isinstance(manifest, dict):
         raise ValueError("Invalid package manifest")
     name, version = manifest.get("name"), manifest.get("version")
@@ -60,6 +67,7 @@ def excerpt(archive, integrity, package, source, start, end):
             and name and version and package == name + "@" + version):
         raise ValueError("Expected package name and version do not match")
     source_text = files["package/" + source].replace("\r\n", "\n").replace("\r", "\n")
+    source_text = source_text.replace("\u2028", "\n").replace("\u2029", "\n")
     lines = source_text.removesuffix("\n").split("\n") if source_text else []
     if end > len(lines):
         raise ValueError("Range extends past the file")
@@ -82,5 +90,5 @@ if __name__ == "__main__":
     parser.add_argument("--end", type=int, required=True)
     try:
         print(excerpt(**vars(parser.parse_args())), end="")
-    except (OSError, EOFError, ValueError, tarfile.TarError, zlib.error) as exc:
+    except (OSError, EOFError, ValueError, RecursionError, tarfile.TarError, zlib.error) as exc:
         parser.error(str(exc))
