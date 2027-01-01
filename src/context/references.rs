@@ -1,7 +1,7 @@
 //! Lightweight leads for languages and files outside the syntax index.
 use super::{clipped, Repo};
 use crate::diff::{clean_diff_path, Hunk};
-use crate::investigations::{code_only_for, CodeMask};
+use crate::investigations::{code_only_for, CodeMask, HunkMasks};
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -75,6 +75,15 @@ fn declaration(code: &str) -> Option<&str> {
 }
 
 pub(super) fn symbols(text: &str, path: &str) -> BTreeSet<String> {
+    symbols_with_source(text, path, |_| None)
+}
+
+pub(super) fn symbols_with_source(
+    text: &str,
+    path: &str,
+    mut read_head: impl FnMut(&str) -> Option<String>,
+) -> BTreeSet<String> {
+    let mut masks = HunkMasks::default();
     let mut headers = BTreeSet::new();
     let mut names = BTreeSet::new();
     let mut old = None;
@@ -92,17 +101,20 @@ pub(super) fn symbols(text: &str, path: &str) -> BTreeSet<String> {
     while let Some(line) = lines.next() {
         if path.is_empty() {
             if line.starts_with("diff --git ") {
+                masks = HunkMasks::default();
                 (old, new) = (None, None);
                 mask = CodeMask::new("");
                 continue;
             }
             if let Some(raw) = line.strip_prefix("--- ") {
+                masks = HunkMasks::default();
                 old = clean_diff_path(raw, "a/");
                 new = None;
                 mask = CodeMask::new(old.as_deref().unwrap_or_default());
                 continue;
             }
             if let Some(raw) = line.strip_prefix("+++ ") {
+                masks = HunkMasks::default();
                 new = clean_diff_path(raw, "b/");
                 mask = CodeMask::new(new.as_deref().or(old.as_deref()).unwrap_or_default());
                 continue;
@@ -110,8 +122,12 @@ pub(super) fn symbols(text: &str, path: &str) -> BTreeSet<String> {
             if let Some(mut hunk) = Hunk::parse(line) {
                 let path = new.as_deref().or(old.as_deref()).unwrap_or_default();
                 record(line, CodeMask::new(path).line(line).code, true);
-                let mut before = CodeMask::new(old.as_deref().unwrap_or(path));
-                let mut after = CodeMask::new(path);
+                let (before, after) = masks.begin(
+                    old.as_deref().unwrap_or(path),
+                    path,
+                    hunk.next_new,
+                    &mut read_head,
+                );
                 while !hunk.done() {
                     let Some(raw) = lines.next() else { break };
                     if raw.starts_with(r"\ No newline") {
@@ -127,6 +143,7 @@ pub(super) fn symbols(text: &str, path: &str) -> BTreeSet<String> {
                         record(raw, after.line(source).code, false);
                     }
                 }
+                masks.next = hunk.next_new;
                 continue;
             }
         }
@@ -281,6 +298,15 @@ pub(super) fn find(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declarations_after_multiline_literals_survive_a_hunk_boundary() {
+        let patch = "--- a/db.go\n+++ b/db.go\n@@ -4,2 +4,3 @@\n LIMIT 1`\n func loadOrder() {\n+    retry(parse(id))";
+        let source =
+            "var q = `SELECT\n one\n two\n LIMIT 1`\nfunc loadOrder() {\n    retry(parse(id))";
+        let names = symbols_with_source(patch, "", |_| Some(source.into()));
+        assert_eq!(names, BTreeSet::from(["loadOrder".to_owned()]));
+    }
 
     #[test]
     fn hunk_content_cannot_change_the_file_language() {

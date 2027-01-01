@@ -9,6 +9,54 @@ pub struct Investigation {
     pub brief: String,
 }
 
+// Patch lines supply the edits. Replay unchanged gaps from a bounded HEAD
+// prefix once, preserving each revision's lexical state across separate hunks.
+#[derive(Default)]
+pub(crate) struct HunkMasks {
+    pair: Option<(CodeMask, CodeMask)>,
+    prefix: Option<String>,
+    offset: usize,
+    cursor: u32,
+    pub(crate) next: u32,
+}
+
+impl HunkMasks {
+    pub(crate) fn begin(
+        &mut self,
+        old: &str,
+        new: &str,
+        start: u32,
+        read_head: &mut impl FnMut(&str) -> Option<String>,
+    ) -> &mut (CodeMask, CodeMask) {
+        let fresh = || (CodeMask::new(old), CodeMask::new(new));
+        let pair = self.pair.get_or_insert_with(fresh);
+        let next = self.next.max(1);
+        if start <= next || new.is_empty() || !pair.1.has_block_comments() {
+            return pair;
+        }
+        let prefix = self
+            .prefix
+            .get_or_insert_with(|| read_head(new).unwrap_or_default());
+        while self.cursor < start - 1 {
+            let rest = &prefix[self.offset..];
+            if rest.is_empty() {
+                // The gap extends beyond the prefix. Use hunk-local evidence.
+                *pair = fresh();
+                break;
+            }
+            let len = rest.find('\n').map_or(rest.len(), |i| i + 1);
+            self.offset += len;
+            self.cursor += 1;
+            if self.cursor >= next {
+                let line = rest[..len].trim_end_matches(['\r', '\n']);
+                pair.0.line(line);
+                pair.1.line(line);
+            }
+        }
+        pair
+    }
+}
+
 #[cfg(test)]
 fn plan(diff: &str, calls: &DirectCalls, siblings: &[SiblingLead]) -> Vec<Investigation> {
     plan_with_source(diff, calls, siblings, |_| None)
@@ -23,57 +71,28 @@ pub fn plan_with_source(
     let mut leads = Leads::default();
     let mut lines = diff.lines();
     let (mut old, mut new) = (None, None);
-    let mut masks = None;
-    let mut prefix;
-    let mut committed = "".lines().enumerate().peekable();
-    let mut next = 1u32;
+    let mut masks = HunkMasks::default();
     while let Some(line) = lines.next() {
         if line.starts_with("diff --git ") {
-            masks = None;
+            masks = HunkMasks::default();
             (old, new) = (None, None);
         } else if let Some(raw) = line.strip_prefix("--- ") {
-            masks = None;
+            masks = HunkMasks::default();
             old = clean_diff_path(raw, "a/");
             new = None;
         } else if let Some(raw) = line.strip_prefix("+++ ") {
-            masks = None;
+            masks = HunkMasks::default();
             new = clean_diff_path(raw, "b/");
         } else if let Some(mut hunk) = Hunk::parse(line) {
             let path = new.as_deref().or(old.as_deref()).filter(|p| production(p));
             let mut rows = Vec::new();
             let old_path = old.as_deref().or(path).unwrap_or_default();
-            if masks.is_none() {
-                let name = path.unwrap_or_default();
-                let head = CodeMask::new(name);
-                // Gaps between hunks are unchanged. Replay just those lines on
-                // both sides, so the patch supplies the edits exactly once.
-                prefix = if path.is_some() && new.is_some() && head.has_block_comments() {
-                    read_head(name).unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                committed = prefix.lines().enumerate().peekable();
-                next = 1;
-                masks = Some((CodeMask::new(old_path), head));
-            }
-            let (old_mask, new_mask) = masks.as_mut().unwrap();
-            let start = hunk.next_new;
-            while committed
-                .peek()
-                .is_some_and(|(i, _)| i + 1 < start as usize)
-            {
-                let (i, text) = committed.next().unwrap();
-                if i + 1 >= next as usize {
-                    old_mask.line(text);
-                    new_mask.line(text);
-                    next = next.saturating_add(1);
-                }
-            }
-            if start > next {
-                // No usable prefix beyond the read limit. Fall back to the hunk.
-                *old_mask = CodeMask::new(old_path);
-                *new_mask = CodeMask::new(path.unwrap_or_default());
-            }
+            let (old_mask, new_mask) = masks.begin(
+                old_path,
+                path.unwrap_or_default(),
+                hunk.next_new,
+                &mut read_head,
+            );
             while !hunk.done() {
                 let Some(raw) = lines.next() else { break };
                 if raw.starts_with(r"\ No newline") {
@@ -123,7 +142,7 @@ pub fn plan_with_source(
                     record(line, false);
                 }
             }
-            next = hunk.next_new;
+            masks.next = hunk.next_new;
             if hunk.done() {
                 leads.inspect(&rows, calls);
             }

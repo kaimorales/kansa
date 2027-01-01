@@ -480,7 +480,7 @@ pub fn inspect(
         if let Some(ci) = manifests::find(&git, patch, paths) {
             lines.push(ci);
         }
-        names = symbols(patch, "");
+        names = references::symbols_with_source(patch, "", hunk_prefixes(bin, dir));
     } else {
         for path in targets.iter().take(3) {
             let file = git
