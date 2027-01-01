@@ -413,6 +413,16 @@ class SessionTests(unittest.TestCase):
         self.assertCountEqual(list(_observed_sessions([review, compact, duplicate])), [review, compact])
         self.assertIsNone(measure(["review", "compact"], 100, "one")[5])
 
+        alpha, beta = {"other": "alpha"}, {"other": "beta"}
+        named = measure([alpha], 100, "child")
+        distinct = measure([beta], 20)
+        duplicate = measure([alpha], 90)
+        with self.subTest(case="identity"):
+            self.assertCountEqual(list(_observed_sessions([named, distinct, duplicate])), [named, distinct])
+        with self.subTest(case="conflict"):
+            self.assertIsNone(measure([alpha, beta], 100, "child")[5])
+        self.assertIs(measure([alpha, alpha], 100, "child")[5], False)
+
     def test_partial_metadata_copies_do_not_inflate_model_usage(self):
         from lab.kansa_reviewer import _observed_sessions
 

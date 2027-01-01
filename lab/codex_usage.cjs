@@ -30,7 +30,7 @@ const parseSubagent = v => {
     }
     return null;
   }
-  if (kind === "other" && validId(value)) return { kind, parentId: null, depth: null };
+  if (kind === "other" && validId(value)) return { kind: `other:${value}`, parentId: null, depth: null };
   return null;
 };
 
