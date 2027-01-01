@@ -40,7 +40,9 @@ assert "Keep totals accurate" in sys.stdin.read()
 model = sys.argv[sys.argv.index("--model") + 1]
 with (home / "calls").open("a") as log:
     print(model, file=log)
-if os.environ["RESULT"] == "clean":
+if os.environ["RESULT"] in ("clean", "truncated") or (
+    os.environ["RESULT"] == "partial" and model == "gpt-6.2-astra"
+):
     sessions = home / "sessions" / "2026"
     sessions.mkdir(parents=True, exist_ok=True)
     with (sessions / f"rollout-{model}.jsonl").open("w") as log:
@@ -49,6 +51,8 @@ if os.environ["RESULT"] == "clean":
             usage = dict(input_tokens=n, cached_input_tokens=2, output_tokens=4)
             print(json.dumps(dict(type="event_msg", payload=dict(type="token_count",
                              info=dict(total_token_usage=usage)))), file=log)
+        if os.environ["RESULT"] == "truncated" and model == "gpt-6.2-sol":
+            print("{", file=log)
 if os.environ["RESULT"] == "fail":
     sys.exit(1)
 finding = dict(path="order.py", line=1, severity="high", confidence=1.0,
@@ -162,6 +166,29 @@ class ReviewerTests(unittest.TestCase):
         self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, 100)
         self.assertEqual((self.root / "tmp/kansa-review/codex/calls").read_text().splitlines(),
                          ["gpt-6.2-astra", "gpt-6.2-sol"])
+
+    def test_missing_verifier_rollout_keeps_only_observed_usage(self):
+        self.review_task("partial")
+        self.assertEqual(json.loads(self.review.read_text())["comments"], [])
+        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
+        self.assertNotIn("gpt-6.2-sol", self.context.model_usage)
+        self.assertIsNone(self.context.n_input_tokens)
+        self.assertIsNone(self.context.n_output_tokens)
+        self.assertIsNone(self.context.n_cache_tokens)
+
+    def test_truncated_rollout_does_not_discard_other_measurements(self):
+        self.review_task("truncated")
+        self.assertEqual(list(self.context.model_usage), ["gpt-6.2-astra"])
+        self.assertIsNone(self.context.n_input_tokens)
+        self.assertTrue(self.review.exists())
+
+    def test_failed_artifact_write_preserves_usage_and_error(self):
+        with patch("lab.kansa_reviewer.write_review", side_effect=OSError("write failed")):
+            with self.assertRaisesRegex(ReviewInfraError, "write failed"):
+                self.review_task("clean")
+        self.assertEqual(self.context.n_input_tokens, 200)
+        self.assertEqual(self.context.n_output_tokens, 8)
+        self.assertFalse(self.review.exists())
 
     def test_failed_cli_never_scores_as_clean(self):
         with self.assertRaises(ReviewInfraError):

@@ -13,14 +13,17 @@ async function usage(file) {
       totals = payload.info.total_token_usage;
     }
   }
-  if (!model || !totals) throw new Error("Incomplete Codex session");
-  return [model, totals.input_tokens, totals.cached_input_tokens, totals.output_tokens];
+  if (!model || !totals) return null;
+  const counts = [totals.input_tokens, totals.cached_input_tokens, totals.output_tokens];
+  if (!counts.every(n => Number.isSafeInteger(n) && n >= 0) || counts[1] > counts[0]) return null;
+  return [model, ...counts];
 }
 
 async function main() {
   const sessions = [];
   for (const file of fs.globSync("sessions/**/rollout-*.jsonl")) {
-    sessions.push(await usage(file));
+    // A truncated rollout must not obscure measurements from other passes.
+    sessions.push(await usage(file).catch(() => null));
   }
   console.log(JSON.stringify(sessions));
 }

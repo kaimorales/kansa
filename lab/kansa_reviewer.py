@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Literal
 
@@ -80,20 +81,28 @@ timeout_secs = 900
             config += f'judge_model = {json.dumps(self.options.judge_model)}\njudge_effort = "high"\n'
         return config
 
-    async def record_usage(self, environment: BaseEnvironment, context: AgentContext) -> None:
+    async def record_usage(
+        self, environment: BaseEnvironment, context: AgentContext, expected: list[str] | None,
+    ) -> None:
         # Usage is optional. Never turn missing accounting data into a billable retry.
         try:
             script = Path(__file__).with_name("codex_usage.cjs")
             await environment.upload_file(script, f"{WORK}/codex/usage.cjs")
             result = await self.exec_as_agent(environment, "node usage.cjs", cwd=f"{WORK}/codex")
             usage = {}
-            for model, inputs, cached, outputs in json.loads(result.stdout):
+            sessions = json.loads(result.stdout)
+            for session in sessions:
+                if session is None:
+                    continue
+                model, inputs, cached, outputs = session
                 counts = usage.setdefault(model, ModelUsage())
                 counts.n_input_tokens += inputs
                 counts.n_cache_tokens += cached
                 counts.n_output_tokens += outputs
             if usage:
                 context.model_usage = usage
+            # A missing verifier rollout must not make the primary look like the whole trial.
+            if expected and None not in sessions and Counter(row[0] for row in sessions) == Counter(expected):
                 context.n_input_tokens = sum(row.n_input_tokens for row in usage.values())
                 context.n_cache_tokens = sum(row.n_cache_tokens for row in usage.values())
                 context.n_output_tokens = sum(row.n_output_tokens for row in usage.values())
@@ -102,6 +111,8 @@ timeout_secs = 900
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         started = time.monotonic()
+        attempted = False
+        expected = None
         try:
             task = task_coordinates(instruction)
             # The PR base tip is for the grader. Kansa checks the tagged merge base.
@@ -122,6 +133,7 @@ timeout_secs = 900
                 path.write_text(content)
                 await environment.upload_file(path, f"{WORK}/{name}")
 
+            attempted = True
             await self.exec_as_agent(
                 environment,
                 f"""printf '%s\\n' 'web_search = "disabled"' > {WORK}/codex/config.toml && """
@@ -133,8 +145,15 @@ timeout_secs = 900
             path = self.logs_dir / "decision.json"
             await environment.download_file(f"{WORK}/decision.json", path)
             decision = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+            # Standard adds this suffix only when the verifier actually ran.
+            expected = [self._parse_model_name(self.model_name or "")[1]]
+            judge = self.options.judge_model
+            if judge and decision["model"].endswith(f" → {judge} verification"):
+                expected.append(judge)
             rows = validated_comments(decision, pr, "standard")
             await write_review(self, environment, task, started, normalize({"comments": rows}))
         except Exception as error:
             raise ReviewInfraError(f"Kansa did not produce a usable review: {error}") from error
-        await self.record_usage(environment, context)
+        finally:
+            if attempted:
+                await self.record_usage(environment, context, expected)
