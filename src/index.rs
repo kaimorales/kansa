@@ -1633,19 +1633,50 @@ mod tests {
         let dir = repo.path();
         git(dir, &["init", "-b", "main"]);
         let parent = format!("{}/{}", "a".repeat(135), "b".repeat(138));
-        fs::create_dir_all(dir.join(&parent).join("native")).unwrap();
-        let src = dir.join(&parent).join("client.js");
+        let src = format!("{parent}/client.js");
         let sibling = format!("{parent}/native/client.js");
         let shared = "function connect() {}\nfunction query() {}\n";
         let client = (0..10).fold(shared.to_owned(), |s, i| {
             s + &format!("function method{i}() {{}}\n")
         });
-        fs::write(&src, &client).unwrap();
-        fs::write(dir.join(&sibling), shared).unwrap();
-        git(dir, &["add", "."]);
-        git(dir, &["commit", "-m", "Initial clients"]);
-        fs::write(src, client.replace("{}", "{ trace(); }")).unwrap();
-        git(dir, &["commit", "-am", "Trace twelve methods"]);
+        let blob = |content: &str| {
+            let tmp = dir.join("blob.tmp");
+            fs::write(&tmp, content).unwrap();
+            let oid = git(dir, &["hash-object", "-w", "blob.tmp"])
+                .trim()
+                .to_owned();
+            fs::remove_file(tmp).unwrap();
+            oid
+        };
+        let commit_tree = |client_src: &str, parent_commit: Option<&str>, message: &str| {
+            let c_oid = blob(client_src);
+            let s_oid = blob(shared);
+            git(
+                dir,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("100644,{c_oid},{src}"),
+                    "--cacheinfo",
+                    &format!("100644,{s_oid},{sibling}"),
+                ],
+            );
+            let tree = git(dir, &["write-tree"]).trim().to_owned();
+            let mut args = vec!["commit-tree", &tree, "-m", message];
+            if let Some(p) = parent_commit {
+                args.extend(["-p", p]);
+            }
+            git(dir, &args).trim().to_owned()
+        };
+        // Build commits in the index so >260-char POSIX paths work on Windows too.
+        let first = commit_tree(&client, None, "Initial clients");
+        let second = commit_tree(
+            &client.replace("{}", "{ trace(); }"),
+            Some(&first),
+            "Trace twelve methods",
+        );
+        git(dir, &["update-ref", "refs/heads/main", &second]);
         let diff = DiffMap::parse(&git(dir, &["diff", "HEAD^", "HEAD"]));
         let text = inspect_last_commit(dir, &diff).text;
         assert!(text.chars().count() <= 3400, "{text}");
