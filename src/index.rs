@@ -594,7 +594,7 @@ fn find_siblings(
         edited: BTreeSet<&'a str>,
     }
     let mut sources = Vec::new();
-    for (i, file) in files.iter().enumerate().take(heads) {
+    for (i, file) in files.iter().enumerate().take(base_end) {
         if start.elapsed() >= MAX_TIME {
             return Vec::new();
         }
@@ -602,22 +602,31 @@ fn find_siblings(
             continue;
         };
         let src = file.path.as_str();
-        if is_non_runtime(src) {
+        if is_non_runtime(src) || f.definitions.len() >= syntax::MAX_DEFINITIONS {
             continue;
         }
-        if f.definitions.len() >= syntax::MAX_DEFINITIONS {
-            continue;
-        }
-        let old_hashes = match old_by_path.get(diff.previous_path(src)) {
-            Some(&(grammar, old))
-                if grammar == file.grammar && old.definitions.len() < syntax::MAX_DEFINITIONS =>
+        let (old_hashes, new_hashes) = if i >= heads {
+            // Only an explicit deletion can stand in for an empty HEAD. A
+            // missing parse or the old path of a rename is not sufficient.
+            if !diff.deleted.contains(src)
+                || diff.added.contains(src)
+                || files[..heads].iter().any(|head| head.path == src)
             {
-                callable_hashes(old)
+                continue;
             }
-            None if diff.added.contains(src) => BTreeMap::new(),
-            _ => continue,
+            (callable_hashes(f), CallableHashes::new())
+        } else {
+            let old = match old_by_path.get(diff.previous_path(src)) {
+                Some(&(grammar, old))
+                    if grammar == file.grammar && old.definitions.len() < syntax::MAX_DEFINITIONS =>
+                {
+                    callable_hashes(old)
+                }
+                None if diff.added.contains(src) => CallableHashes::new(),
+                _ => continue,
+            };
+            (old, callable_hashes(f))
         };
-        let new_hashes = callable_hashes(f);
         // Require two shared edits on the same side. A rename alone can
         // match both the old and new spelling in a compatibility layer.
         let after = changed_names(&new_hashes, &old_hashes);
@@ -2046,6 +2055,40 @@ mod tests {
             let diff = DiffMap::parse(&format!("{old}+++ b/client.js\n@@ -0,0 +1,2 @@\n+function connect() {{}}\n+function query() {{}}"));
             let leads = sibling_leads("js", None, client, client, &diff);
             assert_eq!(leads.len(), expected, "{old}");
+        }
+    }
+
+    #[test]
+    fn a_missing_or_unparsed_head_is_not_a_deletion() {
+        let files = ["client.js", "client.js", "native/client.js"].map(|path| File {
+            path: path.to_owned(),
+            oid: String::new(),
+            grammar: "javascript",
+            size: 0,
+        });
+        let client = syntax::parse("client.js", b"function connect() {} function query() {}").unwrap();
+        let facts = [None, Some(client.clone()), Some(client)];
+        let changed = BTreeSet::from(["client.js"]);
+        for (header, has_head, expected) in [
+            ("+++ /dev/null", false, 1),
+            ("+++ b/client.js", false, 0),
+            ("+++ b/client.js", true, 0),
+            ("+++ b/moved.js", false, 0),
+            ("+++ /dev/null", true, 0),
+            ("", false, 0),
+        ] {
+            let diff = DiffMap::parse(&format!("--- a/client.js\n{header}\n@@ -1 +0,0 @@\n-old"));
+            let start = usize::from(!has_head);
+            let leads = find_siblings(
+                &files[start..],
+                &facts[start..],
+                1 - start,
+                2 - start,
+                &changed,
+                &diff,
+                Instant::now(),
+            );
+            assert_eq!(leads.len(), expected, "{header}, has_head={has_head}");
         }
     }
 

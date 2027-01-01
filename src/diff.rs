@@ -13,8 +13,9 @@ pub struct DiffMap {
     pub deletions: u64,
     files: Vec<String>,
     previous: HashMap<String, String>,
-    // Only an explicit /dev/null old header proves the base was empty.
+    // Only an explicit /dev/null header proves a file was absent on that side.
     pub(crate) added: HashSet<String>,
+    pub(crate) deleted: HashSet<String>,
     snippets: HashMap<String, HashMap<u32, String>>,
     citations: String,
     // Both sides matter: the removed function may no longer have a definition in HEAD.
@@ -181,6 +182,11 @@ impl DiffMap {
                 hunk = None;
             }
             if let Some(raw) = line.strip_prefix("+++ ") {
+                if raw.split('\t').next() == Some("/dev/null") {
+                    if let Some(old) = &old_file {
+                        result.deleted.insert(old.clone());
+                    }
+                }
                 file = clean_diff_path(raw, "b/").map(|path| {
                     remember(path.clone());
                     if from_null {
@@ -437,6 +443,7 @@ new file mode 100644
             map.changed_files(),
             &["src/auth.rs", "src/deleted.rs", "src/new.rs"]
         );
+        assert_eq!(map.deleted, HashSet::from(["src/deleted.rs".to_owned()]));
         assert!(map.citations().contains("src/auth.rs:11 | let b = 3;"));
         assert!(!map.citations().contains("let b = 2;"));
         // Context line 10, added lines 11, 12, 13, context lines 14, 15

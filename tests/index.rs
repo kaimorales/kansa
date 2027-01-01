@@ -242,6 +242,40 @@ fn explain_plan(root: &Path, store: &Path, options: &str) -> serde_json::Value {
 }
 
 #[test]
+fn deleting_a_runtime_file_checks_the_untouched_sibling_at_head() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let store = tempfile::tempdir().unwrap();
+    git(root, &["init", "-b", "main"]);
+    fs::create_dir(root.join("native")).unwrap();
+    let client = "function connect() {}\nfunction query() {}\n";
+    fs::write(root.join("client.js"), format!("// client\n{client}")).unwrap();
+    fs::write(root.join("native/client.js"), client).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "Add both clients"]);
+    git(root, &["switch", "-c", "topic"]);
+    // A rename with a removed comment loads the old path, but keeps both methods.
+    git(root, &["mv", "client.js", "moved.js"]);
+    fs::write(root.join("moved.js"), client).unwrap();
+    git(root, &["commit", "-am", "Move the client"]);
+    let moved = explain(root, store.path(), "compare_base=false");
+    assert!(!moved.contains("parallel definitions"), "{moved}");
+
+    git(root, &["rm", "moved.js"]);
+    git(root, &["commit", "-m", "Remove the client"]);
+    for options in ["compare_base=false", "compare_base=true"] {
+        let plan = explain_plan(root, store.path(), options);
+        let evidence = plan["evidence"].as_str().unwrap();
+        assert!(
+            evidence.contains("HEAD native/client.js:1  parallel definitions (connect, query) also edited in client.js"),
+            "{evidence}"
+        );
+        let checks = plan["checks"].as_array().unwrap();
+        assert!(checks.iter().any(|c| c["name"] == "parity"), "{checks:?}");
+    }
+}
+
+#[test]
 fn hunks_inside_committed_literals_keep_only_executable_operations() {
     for (name, statement) in [
         ("db.go", "retry(parse(q))"),
