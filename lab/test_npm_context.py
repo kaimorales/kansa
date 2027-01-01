@@ -139,6 +139,14 @@ class NpmContextTests(unittest.TestCase):
         self.assertEqual(len(output), npm_context.MAX_EXCERPT)
         self.assertEqual(output, npm_context.excerpt(**args).encode())
 
+    def test_rejects_non_json_constants_in_manifest(self):
+        original = self.manifest
+        for constant in (b"NaN", b"Infinity", b"-Infinity"):
+            self.manifest = original[:-1] + b',"extra":' + constant + b'}'
+            self.write()
+            with self.subTest(constant=constant), self.assertRaises(ValueError):
+                self.read()
+
     def test_manifest_must_identify_one_version(self):
         self.manifest = b'{"name":"@lab/display","version":"0.0.1","version":"1.0.2"}'
         self.write()

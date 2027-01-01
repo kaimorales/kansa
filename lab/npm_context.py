@@ -26,6 +26,10 @@ def unique_fields(pairs):
     return fields
 
 
+def invalid_constant(value):
+    raise ValueError(f"Invalid JSON constant in package manifest: {value}")
+
+
 def excerpt(archive, integrity, package, source, start, end):
     if not re.fullmatch(r"(?:@[a-zA-Z0-9_.-]+/)?[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.+-]+", package):
         raise ValueError("Expected an exact npm name@version")
@@ -84,7 +88,8 @@ def excerpt(archive, integrity, package, source, start, end):
             raise ValueError("Unexamined data after the last tar member")
     if files.keys() != wanted:
         raise ValueError("Missing manifest or source file")
-    manifest = json.loads(files["package.json"], object_pairs_hook=unique_fields)
+    manifest = json.loads(files["package.json"], object_pairs_hook=unique_fields,
+                          parse_constant=invalid_constant)
     if not isinstance(manifest, dict):
         raise ValueError("Invalid package manifest")
     name, version = manifest.get("name"), manifest.get("version")
