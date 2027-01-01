@@ -994,6 +994,74 @@ for year in (2023, 2024):
     )
 
 
+def _delivery_cases() -> tuple[BenchmarkCase, BenchmarkCase]:
+    header = '''class Courier:
+    def __init__(self, events):
+        self.events = events
+
+'''
+    return _scenario(
+        "delivery_events", "backend_parity", "Count every successful delivery across the fleet.",
+        dependency="express.py",
+        variants=('''from courier import Courier
+
+
+class Express(Courier):
+    def transport(self, parcel):
+        return parcel.upper()
+''', '''from courier import Courier
+
+
+class Express(Courier):
+    def transport(self, parcel):
+        return super().transport(parcel.upper())
+'''),
+        entry="depot.py",
+        app='''from courier import Courier
+from express import Express
+
+
+def ship(orders):
+    """Return receipts and one delivery event per parcel in dispatch order."""
+    events = []
+    fleet = {"regular": Courier(events), "priority": Express(events)}
+    receipts = [fleet[route].send(parcel) for route, parcel in orders]
+    return receipts, events
+''',
+        path="courier.py",
+        before=header + '''    def transport(self, parcel):
+        return parcel
+
+    def send(self, parcel):
+        receipt = self.transport(parcel)
+        self.events.append(("delivered", receipt))
+        return receipt
+''',
+        after=header + '''    def transport(self, parcel):
+        self.events.append(("delivered", parcel))
+        return parcel
+
+    def send(self, parcel):
+        return self.transport(parcel)
+''',
+        message="Record delivery at the transport step",
+        assertion='''from depot import ship
+from itertools import product
+
+for routes in product(("regular", "priority"), repeat=3):
+    orders = [(route, f"box-{i}") for i, route in enumerate(routes)]
+    receipts, events = ship(orders)
+    expected = [box.upper() if route == "priority" else box for route, box in orders]
+    assert receipts == expected
+    assert events == [("delivered", box) for box in expected], (orders, events)
+''',
+        start_line=5,
+        concepts=(("express", "priority", "override", "subclass"),
+                  ("event", "delivered", "record", "append"),
+                  ("skip", "miss", "bypass", "lost", "drop", "no longer", "never", "without")),
+    )
+
+
 def _startup_cases() -> tuple[BenchmarkCase, BenchmarkCase]:
     header = '''from lifecycle import run
 
@@ -2011,6 +2079,7 @@ CASES: tuple[BenchmarkCase, ...] = (
     *_ridership_cases(),
     *_edition_cases(),
     *_calendar_cases(),
+    *_delivery_cases(),
     *_bulletin_cases(),
     *_startup_cases(),
 )
