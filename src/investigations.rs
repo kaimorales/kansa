@@ -109,18 +109,18 @@ pub fn plan_with_source(
                 let input = source.trim_start();
                 let added = raw.starts_with('+');
                 let indent = source.len() - input.len();
-                // An indexed call can repair stale state after a truncated
-                // prefix. On unchanged context, apply the same repair to
-                // both sides unless an edit changed their lexical state.
-                let old_line = (!added).then(|| {
-                    if !removed && old_mask.continued() && old_mask == new_mask {
-                        old_mask.head_line(input, path, number, indent, calls)
-                    } else {
-                        old_mask.line(input)
+                // If an indexed call proves a shared continuation was stale,
+                // repair both scanners before consuming this line. Effects
+                // of an added call (e.g. a trailing comment) belong only to HEAD.
+                let new_line = (!removed).then(|| {
+                    let shared = new_mask.continued() && old_mask == new_mask;
+                    let (line, recovered) = new_mask.head_line(input, path, number, indent, calls);
+                    if recovered && shared {
+                        *old_mask = CodeMask::new(old_path);
                     }
+                    line
                 });
-                let new_line =
-                    (!removed).then(|| new_mask.head_line(input, path, number, indent, calls));
+                let old_line = (!added).then(|| old_mask.line(input));
                 if input.trim_end().len() > 1000 {
                     continue;
                 }
@@ -565,28 +565,28 @@ impl CodeMask {
         number: u32,
         indent: usize,
         calls: &DirectCalls,
-    ) -> MaskedLine {
+    ) -> (MaskedLine, bool) {
         // At a hunk boundary a closing backtick can look like an opener.
         // Only reset the scanner if HEAD confirms the first candidate token
         // is an actual call, not an example near a different call.
         let continued = self.continued();
         let masked = self.line(text);
         if !continued || !masked.code.is_empty() {
-            return masked;
+            return (masked, false);
         }
         let Some(&(_, column)) = calls
             .get(path)
             .and_then(|sites| sites.range((number, indent)..=(number, usize::MAX)).next())
         else {
-            return masked;
+            return (masked, false);
         };
         let mut fresh = Self::new(path);
         let candidate = fresh.line(text);
         if !candidate.code.is_empty() && indent + candidate.column == column {
             *self = fresh;
-            return candidate;
+            return (candidate, true);
         }
-        masked
+        (masked, false)
     }
 
     pub(crate) fn line(&mut self, text: &str) -> MaskedLine {
@@ -1198,6 +1198,38 @@ mod tests {
         let tasks =
             super::plan_with_source(patch, &calls, &[], |_| Some(prefix[..128 * 1024].into()));
         assert!(tasks.is_empty(), "{tasks:?}");
+    }
+
+    #[test]
+    fn added_call_recovers_shared_state_before_context_and_deletions() {
+        let source = "const text = `example\nend`;\nlog('ok');\nretry(parse(data));\ndone();";
+        let calls = crate::syntax::parse("app.ts", source.as_bytes())
+            .unwrap()
+            .direct_calls();
+        let calls = DirectCalls::from([("app.ts".into(), calls)]);
+        let patch = "--- a/app.ts\n+++ b/app.ts\n@@ -2,4 +2,4 @@\n end`;\n+log('ok');\n retry(parse(data));\n-fsync(fd);\n done();";
+        let tasks = super::plan(patch, &calls, &[]);
+        assert!(
+            tasks.iter().any(|task| task.name == "durability"),
+            "{tasks:?}"
+        );
+        assert!(
+            !tasks.iter().any(|task| task.name == "boundaries"),
+            "{tasks:?}"
+        );
+
+        // A new call's opening comment only applies on the new side.
+        let source = "const text = `example\nend`;\nlog('ok'); /*\nfsync(fd);\n*/\ndone();";
+        let calls = crate::syntax::parse("app.ts", source.as_bytes())
+            .unwrap()
+            .direct_calls();
+        let calls = DirectCalls::from([("app.ts".into(), calls)]);
+        let patch = "--- a/app.ts\n+++ b/app.ts\n@@ -2,3 +2,5 @@\n end`;\n+log('ok'); /*\n fsync(fd);\n+*/\n done();";
+        let tasks = super::plan(patch, &calls, &[]);
+        assert!(
+            tasks.iter().any(|task| task.name == "durability"),
+            "{tasks:?}"
+        );
     }
 
     #[test]
