@@ -133,17 +133,19 @@ enum BlockComments {
     Nested,
 }
 
-enum Backticks {
-    Template,
-    Raw,
-    SingleLine,
+enum StringStyle {
+    JavaScript,
+    Go,
+    Dart,
+    Rust,
+    Other,
 }
 
 struct CommentStyle {
     hash: HashComments,
     line_slash: bool,
     blocks: BlockComments,
-    backticks: Backticks,
+    strings: StringStyle,
 }
 
 fn comment_style(path: &str) -> CommentStyle {
@@ -177,12 +179,12 @@ fn comment_style(path: &str) -> CommentStyle {
         hash,
         line_slash,
         blocks,
-        backticks: if javascript {
-            Backticks::Template
-        } else if ext == "go" {
-            Backticks::Raw
-        } else {
-            Backticks::SingleLine
+        strings: match ext {
+            _ if javascript => StringStyle::JavaScript,
+            "go" => StringStyle::Go,
+            "dart" => StringStyle::Dart,
+            "rs" => StringStyle::Rust,
+            _ => StringStyle::Other,
         },
     }
 }
@@ -304,12 +306,70 @@ pub(crate) struct MaskedLine {
     pub code: String,
 }
 
+enum MultilineQuote {
+    Template,
+    GoRaw,
+    Dart { quote: char, raw: bool },
+    Rust { hashes: usize },
+}
+
+impl MultilineQuote {
+    fn opener(style: &StringStyle, prefix: &str, rest: &str, quote: char) -> Option<Self> {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        match style {
+            StringStyle::JavaScript if quote == '`' => Some(Self::Template),
+            StringStyle::Go if quote == '`' => Some(Self::GoRaw),
+            StringStyle::Dart if rest.starts_with("'''") || rest.starts_with("\"\"\"") => {
+                let raw = prefix.strip_suffix('r').is_some_and(|s| !s.ends_with(word));
+                Some(Self::Dart { quote, raw })
+            }
+            StringStyle::Rust if quote == '"' => {
+                let before = prefix.trim_end_matches('#');
+                let marker = before.rsplit(|c| !word(c)).next()?;
+                matches!(marker, "r" | "br" | "cr").then_some(Self::Rust {
+                    hashes: prefix.len() - before.len(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn scan(
+        self,
+        chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+        interpolations: &mut Vec<(Self, usize)>,
+    ) -> Option<Self> {
+        // JS and non-raw Dart strings allow escapes and embedded expressions.
+        let template = matches!(self, Self::Template | Self::Dart { raw: false, .. });
+        let (quote, suffix, count) = match self {
+            Self::Template | Self::GoRaw => ('`', '`', 0),
+            Self::Dart { quote, .. } => (quote, quote, 2),
+            Self::Rust { hashes } => ('"', '#', hashes),
+        };
+        while let Some((_, c)) = chars.next() {
+            if template && c == '\\' {
+                chars.next();
+            } else if template && c == '$' && matches!(chars.peek(), Some((_, '{'))) {
+                // Leave the opening brace for the code scanner. Resume this
+                // literal after its expression, even inside another string.
+                interpolations.push((self, 0));
+                return None;
+            } else if c == quote
+                && (0..count).all(|_| chars.next_if(|(_, x)| *x == suffix).is_some())
+            {
+                return None;
+            }
+        }
+        Some(self)
+    }
+}
+
 pub(crate) struct CodeMask {
     style: CommentStyle,
     depth: usize,
-    in_backtick: bool,
+    multiline: Option<MultilineQuote>,
     // Brace depth for each active interpolation, including nested templates.
-    interpolations: Vec<usize>,
+    interpolations: Vec<(MultilineQuote, usize)>,
 }
 
 impl CodeMask {
@@ -317,35 +377,13 @@ impl CodeMask {
         Self {
             style: comment_style(path),
             depth: 0,
-            in_backtick: false,
+            multiline: None,
             interpolations: Vec::new(),
         }
     }
 
     pub(crate) fn has_block_comments(&self) -> bool {
         !matches!(self.style.blocks, BlockComments::None)
-    }
-
-    // Go raw strings end at the next backtick. In JS, stop before an
-    // interpolation's opening brace so the ordinary code scanner handles
-    // expressions, including their own comments, strings and nested braces.
-    fn scan_backtick(&mut self, chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>) {
-        self.in_backtick = false;
-        let template = matches!(self.style.backticks, Backticks::Template);
-        while let Some((_, c)) = chars.next() {
-            match c {
-                '\\' if template => {
-                    chars.next();
-                }
-                '`' => return,
-                '$' if template && matches!(chars.peek(), Some((_, '{'))) => {
-                    self.interpolations.push(0);
-                    return;
-                }
-                _ => {}
-            }
-        }
-        self.in_backtick = true;
     }
 
     fn head_line(
@@ -359,7 +397,7 @@ impl CodeMask {
         // At a hunk boundary a closing backtick can look like an opener.
         // Only reset the scanner if HEAD confirms the first candidate token
         // is an actual call, not an example near a different call.
-        let continued = self.in_backtick || self.depth > 0;
+        let continued = self.multiline.is_some() || self.depth > 0;
         let masked = self.line(text);
         if !continued || !masked.code.is_empty() {
             return masked;
@@ -384,7 +422,7 @@ impl CodeMask {
         let trimmed = text.trim_start();
         // Only real openers persist across lines, not a guessed continuation at a hunk edge.
         let mut continuation = block_slash
-            && !self.in_backtick
+            && self.multiline.is_none()
             && self.depth == 0
             && (trimmed == "*" || trimmed.starts_with("* ") || trimmed.starts_with("*/"));
         if continuation {
@@ -393,12 +431,12 @@ impl CodeMask {
         let mut code = String::new();
         let mut clean = String::new();
         let mut chars = text.char_indices().peekable();
-        if self.in_backtick {
-            self.scan_backtick(&mut chars);
+        if let Some(literal) = self.multiline.take() {
+            self.multiline = literal.scan(&mut chars, &mut self.interpolations);
         }
         let mut start = None;
         let mut gap = false;
-        let mut regex_possible = matches!(self.style.backticks, Backticks::Template);
+        let mut regex_possible = matches!(self.style.strings, StringStyle::JavaScript);
         while let Some((i, c)) = chars.next() {
             let rest = &text[i..];
             let opener = block_slash && rest.starts_with("/*") && !escaped(&text[..i]);
@@ -472,35 +510,41 @@ impl CodeMask {
                 // Avoid repeatedly scanning an unterminated character class.
                 regex_possible = js_regex(&mut chars);
                 code.push(if regex_possible { '_' } else { '/' });
-            } else if c == '`' && !matches!(self.style.backticks, Backticks::SingleLine) {
-                code.push('_');
-                // A hunk can start at a template terminator with no visible opener.
-                if matches!(self.style.backticks, Backticks::Raw)
-                    || !clean.is_empty()
-                    || rest.trim_end() != "`;"
-                {
-                    self.scan_backtick(&mut chars);
-                }
             } else if matches!(c, '"' | '\'' | '`') {
                 code.push('_');
-                while let Some((_, next)) = chars.next() {
-                    if next == c {
-                        break;
+                if let Some(literal) =
+                    MultilineQuote::opener(&self.style.strings, &text[..i], rest, c)
+                {
+                    if matches!(literal, MultilineQuote::Dart { .. }) {
+                        chars.nth(1); // Consume the two remaining opening quotes.
                     }
-                    if next == '\\' {
-                        chars.next();
+                    // A hunk can start at a template terminator with no visible opener.
+                    if !matches!(literal, MultilineQuote::Template)
+                        || !clean.is_empty()
+                        || rest.trim_end() != "`;"
+                    {
+                        self.multiline = literal.scan(&mut chars, &mut self.interpolations);
+                    }
+                } else {
+                    while let Some((_, next)) = chars.next() {
+                        if next == c {
+                            break;
+                        }
+                        if next == '\\' {
+                            chars.next();
+                        }
                     }
                 }
             } else {
                 code.push(c);
-                if let Some(depth) = self.interpolations.last_mut() {
+                if let Some((_, depth)) = self.interpolations.last_mut() {
                     if c == '{' {
                         *depth += 1;
                     } else if c == '}' {
                         *depth -= 1;
                         if *depth == 0 {
-                            self.interpolations.pop();
-                            self.scan_backtick(&mut chars);
+                            let (literal, _) = self.interpolations.pop().unwrap();
+                            self.multiline = literal.scan(&mut chars, &mut self.interpolations);
                         }
                     }
                 }
@@ -963,6 +1007,65 @@ mod tests {
         let line = mask.line(r"foo\`; run()");
         assert_eq!(line.code, "; run()");
         assert_eq!(mask.line("next()").code, "next()");
+    }
+
+    #[test]
+    fn multiline_literals_hide_examples_and_keep_later_calls_visible() {
+        for (path, open, close) in [
+            ("app.dart", "const assets = '''", "'''"),
+            ("app.dart", "const assets = r\"\"\"", "\"\"\""),
+            ("lib.rs", "let assets = r\"", "\""),
+            ("lib.rs", "let assets = r##\"", "\"##"),
+            ("lib.rs", "let assets = br#\"", "\"#"),
+            ("lib.rs", "let assets = cr#\"", "\"#"),
+        ] {
+            let mut mask = CodeMask::new(path);
+            mask.line(open);
+            assert!(mask.line("* retry(parse(fake))").code.is_empty(), "{open}");
+            assert!(mask.line("assets/*.png").code.is_empty(), "{open}");
+            mask.line(&format!("{close};"));
+            let line = mask.line("parcel('pack');");
+            assert_eq!(line.clean, "parcel('pack');", "{open}");
+            assert_eq!(line.code, "parcel(_);", "{open}");
+
+            let patch = format!("+++ b/{path}\n@@ -1,3 +1,4 @@\n {open}\n assets/*.png\n {close};\n+retry(parse(value));");
+            let tasks = names(&patch);
+            assert!(
+                tasks.contains(&"recovery") && tasks.contains(&"boundaries"),
+                "{open}"
+            );
+        }
+    }
+
+    #[test]
+    fn dart_triple_strings_only_expose_real_interpolations() {
+        for (prefix, visible) in [("", true), ("r", false)] {
+            let mut mask = CodeMask::new("app.dart");
+            mask.line(&format!("var text = {prefix}'''"));
+            let line = mask.line("example() ${retry(parse(value))} assets/*.png");
+            assert_eq!(line.code.contains("retry(parse(value))"), visible);
+            assert!(!line.code.contains("example"));
+            mask.line("''';");
+            assert_eq!(mask.line("run()").code, "run()");
+        }
+    }
+
+    #[test]
+    fn multiline_literal_terminators_respect_escapes_and_hashes() {
+        for (path, open, body, end) in [
+            ("app.dart", "var s = '''", r"\''' hidden()", "'''"),
+            ("app.dart", "var s = r'''", "hidden()", r"\'''"),
+            ("lib.rs", "let s = r##\"", "\"# hidden()", "\"##"),
+        ] {
+            let mut mask = CodeMask::new(path);
+            mask.line(open);
+            assert!(mask.line(body).code.is_empty(), "{open}");
+            let prefix = format!("café {end}; ");
+            let line = mask.line(&format!("{prefix}run(); // /*"));
+            assert_eq!(line.code, "; run();", "{open}");
+            assert_eq!(line.column, prefix.len() - 2, "{open}");
+            assert_eq!(mask.line("next()").code, "next()");
+        }
     }
 
     #[test]
