@@ -65,6 +65,9 @@ async function usage(file) {
     }
   };
   const startTurn = (id, isContext) => {
+    // After a rejected completion an untagged context refresh alone
+    // cannot establish a new turn. Wait for an actual start or fresh ID.
+    if (isContext && !turnOpen && turnId === null && id === undefined) return;
     // Context can precede task_started. An explicit start for the same
     // turn strengthens the completion requirement without resetting usage.
     if (turnOpen && typeof id === "string" && turnId === id) {
@@ -158,24 +161,19 @@ async function usage(file) {
       if (typeof id === "string" && closedTurns.has(id) && id !== turnId) {
         continue;
       }
+      if (id === undefined && complete && !turnOpen) continue;
       const idMatches =
         id !== null &&
         turnId !== null &&
-        (id === undefined ? !taskHasTurnId : !closedTurns.has(id) && (turnId === undefined || turnId === id));
-      if (turnOpen && taskCounted && idMatches) {
-        complete = true;
-        turnOpen = false;
-        taskHasTurnId = false;
-        if (typeof id === "string") closedTurns.add(id);
-        if (typeof turnId === "string") closedTurns.add(turnId);
-        turnId = undefined;
-      } else {
-        complete = false;
-        taskHasTurnId = false;
-        if (typeof turnId === "string") closedTurns.add(turnId);
-        if (typeof id === "string") closedTurns.add(id);
-        if (turnOpen) turnId = null;
-      }
+        (id === undefined ? !taskHasTurnId : turnId === undefined || turnId === id);
+      // Even a rejected completion closes its turn. Stale IDs cannot
+      // certify later work, and a fresh start gets a new counter baseline.
+      complete = turnOpen && taskCounted && idMatches;
+      turnOpen = false;
+      taskHasTurnId = false;
+      if (typeof id === "string") closedTurns.add(id);
+      if (typeof turnId === "string") closedTurns.add(turnId);
+      turnId = complete ? undefined : null;
     } else if (payload?.type === "token_count" && payload.info != null) {
       complete = false;
       taskCounted = false;

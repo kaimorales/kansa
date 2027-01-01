@@ -306,6 +306,48 @@ class SessionTests(unittest.TestCase):
                         expected = finish == "a" or (finish is None and tagged not in starts)
                         self.assertEqual(json.loads(report)["loose"][0][4], expected)
 
+    def test_damaged_named_copy_does_not_swallow_anonymous_children(self):
+        from lab.kansa_reviewer import _observed_sessions
+
+        root = ["model", 100, 2, 4, True, True, "root", None, 0]
+        damaged = [*root[:5], None, "root", None, None]
+        child = ["model", 20, 0, 1, True, False, None, "root", 1]
+        sibling = [*child[:7], "other", 1]
+        for rows in ([root, damaged, child], [child, damaged, root], [damaged, child], [sibling, damaged, root]):
+            with self.subTest(rows=rows):
+                self.assertEqual(sorted(r[1] for r in _observed_sessions(rows)), [20, 100])
+
+    def test_turn_completion_replays_and_followups(self):
+        def event(kind, **fields):
+            return dict(type="event_msg", payload=dict(type=kind, **fields))
+
+        def tokens(n):
+            totals = dict(input_tokens=n, cached_input_tokens=0, output_tokens=0)
+            return event("token_count", info=dict(total_token_usage=totals))
+
+        context = dict(type="turn_context", payload=dict(model="model", turn_id="a"))
+        start, finish = event("task_started"), event("task_complete")
+        closed = event("task_complete", turn_id="a")
+        with tempfile.TemporaryDirectory() as directory:
+            sessions = Path(directory) / "sessions"
+            sessions.mkdir()
+            for events, expected in [
+                ([tokens(0), closed, start, tokens(12), finish], True),
+                ([tokens(0), closed, dict(type="turn_context", payload=dict(model="model")),
+                  tokens(12), finish], False),
+                ([tokens(0), closed, start, tokens(12), closed], False),
+                ([tokens(12), finish, finish], True),
+                ([tokens(12), finish, tokens(15), finish], False),
+                ([tokens(12), finish, start, finish], False),
+                ([tokens(12), finish, start, tokens(15), finish], True),
+            ]:
+                with self.subTest(events=events):
+                    (sessions / "rollout-turns.jsonl").write_text(
+                        "".join(json.dumps(e) + "\n" for e in [context, *events])
+                    )
+                    report = subprocess.check_output(["node", ROOT / "lab/codex_usage.cjs"], cwd=directory)
+                    self.assertEqual(json.loads(report)["loose"][0][4], expected)
+
     def test_partial_metadata_copies_do_not_inflate_model_usage(self):
         from lab.kansa_reviewer import _observed_sessions
 

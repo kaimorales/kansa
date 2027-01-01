@@ -92,13 +92,19 @@ def _observed_sessions(sessions: list):
     # Resolve missing IDs in a separate pass so file order cannot affect
     # attribution. Role, parent and depth distinguish unrelated child groups.
     named = {}
+    known_roles = {}
     unknown_roles = {}
     for row in sessions:
         if row is not None and row[6] is not None:
-            group = (row[0], row[5], row[7], row[8])
-            named.setdefault(group, set()).add(row[6])
             if row[5] is None:
                 unknown_roles.setdefault(row[0], set()).add(row[6])
+            else:
+                group = (row[0], row[5], row[7], row[8])
+                named.setdefault(group, set()).add(row[6])
+                known_roles.setdefault(row[0], set()).add(row[6])
+    # A damaged copy cannot erase provenance supplied by another file.
+    for model, ids in unknown_roles.items():
+        ids.difference_update(known_roles.get(model, ()))
     for row in sessions:
         if row is None:
             continue
@@ -108,9 +114,10 @@ def _observed_sessions(sessions: list):
             continue
         if identity is None:
             group = (row[0], row[5], row[7], row[8])
-            # A damaged source can preserve an ID but lose the role. It
-            # remains a possible match for any anonymous row of this model.
+            # A child cannot be a copy of its own parent, even when the
+            # parent is known only by ID.
             matches = named.get(group, set()) | unknown_roles.get(row[0], set())
+            matches.discard(row[7])
             if len(matches) > 1:
                 # A possible copy of several siblings cannot safely add usage.
                 continue
