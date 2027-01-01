@@ -389,6 +389,30 @@ fn jsx_closing_tag(prefix: &str, after_slash: &str) -> bool {
             .starts_with('>')
 }
 
+// A slash in JSX text can otherwise consume the next expression up to
+// the closing tag. Inspect masked tokens so quoted attributes do not
+// look like tags. Stop at the preceding angle to exclude comparisons.
+fn jsx_tag_end(code: &str) -> bool {
+    let Some(prefix) = code.trim_end().strip_suffix('>') else {
+        return false;
+    };
+    let Some(angle) = prefix.rfind(['<', '>']) else {
+        return false;
+    };
+    let (before, tag) = prefix.split_at(angle);
+    let Some(body) = tag.strip_prefix('<') else {
+        return false;
+    };
+    let name = body.strip_prefix('/').unwrap_or(body).trim_start();
+    if name.is_empty() {
+        return true; // Fragment.
+    }
+    let rest = name.trim_start_matches(|c: char| c.is_alphanumeric() || "_$.-:".contains(c));
+    rest.len() < name.len()
+        && (rest.is_empty() || rest == "/" || rest.starts_with(char::is_whitespace))
+        && (body.starts_with('/') || js_expression_start(before))
+}
+
 // Commit the lookahead only for a closed literal. A slash in JSX markup
 // or a division at a hunk boundary can also follow an expression delimiter.
 fn js_regex(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>) -> bool {
@@ -740,6 +764,7 @@ impl CodeMask {
                 && (!clean.is_empty() || !self.js_after_value)
                 && (after_condition || js_expression_start(&clean))
                 && !jsx_closing_tag(&clean, &rest[1..])
+                && !jsx_tag_end(&code)
             {
                 // A failed scan has already reached the end of this line.
                 // Avoid repeatedly scanning an unterminated character class.
@@ -827,6 +852,7 @@ impl CodeMask {
         if javascript && !code.is_empty() {
             self.js_after_keyword = js_control_keyword(&code);
             self.js_after_value = after_postfix
+                || jsx_tag_end(&code)
                 || (!self.js_after_keyword && !after_condition && js_ends_value(&code));
         }
         MaskedLine {
@@ -1206,11 +1232,31 @@ mod tests {
     }
 
     #[test]
+    fn jsx_text_slashes_keep_commands_visible_without_unmasking_regexes() {
+        let source = "return <code>/{run(['parcel', 'pack'])}</code>;";
+        let line = code_only_for(source, "app.js");
+        assert!(line.starts_literal(source.find("'parcel'").unwrap()));
+        let mut mask = CodeMask::new("app.tsx");
+        mask.line("return <code>");
+        assert!(mask.line(" /{retry(x)}</code>").code.contains("retry(x)"));
+        for prefix in ["a >", "a<b && count >", "const node = <X/>; a >", "x =>"] {
+            let mut mask = CodeMask::new("app.tsx");
+            let test = mask.line(&format!("{prefix} /[/*]/.test(value)"));
+            assert_eq!(test.code, format!("{prefix} _.test(value)"));
+            assert_eq!(mask.line("retry()").code, "retry()");
+        }
+    }
+
+    #[test]
     fn jsx_closing_tags_preserve_expressions_between_them() {
         for line in [
             "return <div><span>Hi</span>{retry(parse(data))}</div>",
             "return <><UI.Label>Hi</UI.Label>{retry(parse(data))}</>",
             "return <><></>{retry(parse(data))}</>",
+            "return <code>/{retry(parse(data))}</code>;",
+            "return <span>{a}</span> / <span>{retry(parse(data))}</span>;",
+            "return <> / {retry(parse(data))}</>;",
+            "return <UI.Label active>/{retry(parse(data))}</UI.Label>;",
         ] {
             let checks = names(&format!("+++ b/app.tsx\n@@ -0,0 +1 @@\n+{line}"));
             assert!(
