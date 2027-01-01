@@ -45,7 +45,7 @@ attempt = len((root_home / "calls").read_text().splitlines())
 result = os.environ["RESULT"]
 if result == "log_error" and attempt == 1:
     (root_home / "fail-mktemp").touch()
-if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "missing_final_total", "decreasing_counter", "decreasing_uncached", "child_only", "extra_root", "missing_meta", "malformed_child_meta", "malformed_child_str", "malformed_child_obj", "malformed_child_spawn", "valid_child_spawn", "orphaned_child_spawn", "zero_usage", "zero_then_nonzero", "interrupted_followup", "interrupted_turn_context", "stale_turn_complete", "valid_then_stale_complete", "stale_then_valid_complete", "superseded_turn_complete", "rejected_zero_turn_complete", "repeated_turn_context", "untagged_refresh_context", "context_only_turn_id", "matching_followup_turns", "switched_model") or (
+if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "missing_final_total", "decreasing_counter", "decreasing_uncached", "child_only", "extra_root", "missing_meta", "malformed_child_meta", "malformed_child_str", "malformed_child_obj", "malformed_child_spawn", "valid_child_spawn", "orphaned_child_spawn", "duplicate_session", "detached_fork", "zero_usage", "zero_then_nonzero", "interrupted_followup", "interrupted_turn_context", "stale_turn_complete", "valid_then_stale_complete", "stale_then_valid_complete", "superseded_turn_complete", "rejected_zero_turn_complete", "repeated_turn_context", "untagged_refresh_context", "context_only_turn_id", "matching_followup_turns", "switched_model") or (
     result in ("repeat_partial", "repeat_double_first", "readonly_meter", "readonly_fail") and attempt == 1
 ) or (
     result == "partial" and model == "gpt-6.2-astra"
@@ -71,6 +71,11 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
         files.append((sessions / f"rollout-valid-child-spawn-{attempt}.jsonl", "valid_child_spawn", "gpt-6.2-sol"))
     if result == "orphaned_child_spawn" and attempt == 1:
         files.append((sessions / f"rollout-orphaned-child-spawn-{attempt}.jsonl", "orphaned_child_spawn", "gpt-6.2-sol"))
+    if result == "duplicate_session":
+        files.append((sessions / "rollout-copy.jsonl", True, model))
+    if result == "detached_fork":
+        files.append((sessions / "rollout-standalone.jsonl", "standalone", model))
+        files.append((sessions / "rollout-fork.jsonl", "fork", model))
     for path, is_root, file_model in files:
         with path.open("w") as log:
             if is_root == "bad_child":
@@ -85,6 +90,10 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
                 print(json.dumps(dict(type="session_meta", payload=dict(id="01a2-child", source=dict(subagent=dict(thread_spawn=dict(parent_thread_id="01a2-root", depth=1)))))), file=log)
             elif is_root == "orphaned_child_spawn":
                 print(json.dumps(dict(type="session_meta", payload=dict(id="01a2-grandchild", source=dict(subagent=dict(thread_spawn=dict(parent_thread_id="01a2-missing-parent", depth=2)))))), file=log)
+            elif is_root == "standalone":
+                print(json.dumps(dict(type="session_meta", payload=dict(id="side", source=dict(subagent="review")))), file=log)
+            elif is_root == "fork":
+                print(json.dumps(dict(type="session_meta", payload=dict(id="fork", source="exec", forked_from_id="side"))), file=log)
             elif is_root is not None:
                 source = "exec" if is_root else dict(subagent="review")
                 meta = dict(source=source)
@@ -175,7 +184,7 @@ if result == "fail" or (result == "readonly_fail" and attempt == 2):
 finding = dict(path="order.py", line=1, severity="high", confidence=1.0,
                title="Total", body="Tax omitted", source_line="total = subtotal")
 print(json.dumps(dict(summary="Checked", verdict="comment",
-                      findings=[finding] if result in ("bug", "repeat", "repeat_partial", "repeat_double_first", "extra_root", "missing_meta", "malformed_child_meta", "malformed_child_str", "malformed_child_obj", "malformed_child_spawn", "valid_child_spawn", "orphaned_child_spawn", "replace_race") else [])))
+                      findings=[finding] if result in ("bug", "repeat", "repeat_partial", "repeat_double_first", "extra_root", "missing_meta", "malformed_child_meta", "malformed_child_str", "malformed_child_obj", "malformed_child_spawn", "valid_child_spawn", "orphaned_child_spawn", "duplicate_session", "detached_fork", "replace_race") else [])))
 """
 
 
@@ -223,6 +232,19 @@ class LocalTask:
 
     async def download_file(self, source, target):
         shutil.copyfile(self.root / source[1:], target)
+
+
+class SessionTests(unittest.TestCase):
+    def test_cumulative_copies_require_a_real_dominating_snapshot(self):
+        from lab.kansa_reviewer import _observed_sessions
+
+        a = ["model", 100, 2, 4, True, True, "id", None, 0]
+        b = ["model", 101, 5, 5, True, True, "id", None, 0]
+        final = ["model", 104, 5, 5, True, True, "id", None, 0]
+        # b has fewer uncached inputs than a. Do not combine their counters.
+        self.assertEqual(list(_observed_sessions([a, b])), [])
+        for rows in ([a, b, final], [final, b, a]):
+            self.assertEqual(list(_observed_sessions(rows)), [final])
 
 
 class ReviewerTests(unittest.TestCase):
@@ -449,6 +471,17 @@ class ReviewerTests(unittest.TestCase):
         self.assertIsNone(self.context.n_input_tokens)
         self.assertIsNone(self.context.n_output_tokens)
         self.assertIsNone(self.context.n_cache_tokens)
+
+    def test_duplicate_session_is_counted_once_but_cannot_certify_a_trial(self):
+        self.review_task("duplicate_session")
+        usage = self.context.model_usage["gpt-6.2-astra"]
+        self.assertEqual((usage.n_input_tokens, usage.n_cache_tokens, usage.n_output_tokens), (100, 2, 4))
+        self.assertIsNone(self.context.n_input_tokens)
+
+    def test_fork_cannot_terminate_at_a_standalone_subagent(self):
+        self.review_task("detached_fork")
+        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 300)
+        self.assertIsNone(self.context.n_input_tokens)
 
     def test_fully_metered_retries_count_each_invocation(self):
         self.review_task("repeat")

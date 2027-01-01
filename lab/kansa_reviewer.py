@@ -85,6 +85,27 @@ class KansaOptions(InstalledAgentOptions):
         return value
 
 
+def _observed_sessions(sessions: list):
+    """Count each named session once per model within this invocation."""
+    snapshots = {}
+    for row in sessions:
+        if row is None:
+            continue
+        session_id = row[6]
+        if session_id is None:
+            yield row
+        else:
+            snapshots.setdefault((session_id, row[0]), []).append(row)
+
+    # Rollout files are unordered. Only use an actual snapshot that covers
+    # every observed counter, including uncached inputs. Never add copies.
+    for copies in snapshots.values():
+        counters = {(r[1] - r[2], r[2], r[3]): r for r in copies}
+        maxima = tuple(map(max, zip(*counters)))
+        if maxima in counters:
+            yield counters[maxima]
+
+
 def _launch_complete(launch: dict) -> bool:
     sessions = launch["sessions"]
     if not isinstance(launch["model"], str) or not sessions:
@@ -129,9 +150,8 @@ def _launch_complete(launch: dict) -> bool:
                 break
             cur_parent = parent[7]
             if cur_parent is None:
-                if expected_depth is not None:
-                    return False
-                break
+                # Standalone subagents are valid on their own, never as launch roots.
+                return False
     return True
 
 
@@ -203,14 +223,13 @@ timeout_secs = 900
             report = json.loads(result.stdout)
             launches = report["launches"]
             loose = report["loose"]
-            for session in (*loose, *(row for launch in launches for row in launch["sessions"])):
-                if session is None:
-                    continue
-                model, inputs, cached, outputs = session[:4]
-                counts = usage.setdefault(model, ModelUsage())
-                counts.n_input_tokens += inputs
-                counts.n_cache_tokens += cached
-                counts.n_output_tokens += outputs
+            for sessions in (loose, *(launch["sessions"] for launch in launches)):
+                for session in _observed_sessions(sessions):
+                    model, inputs, cached, outputs = session[:4]
+                    counts = usage.setdefault(model, ModelUsage())
+                    counts.n_input_tokens += inputs
+                    counts.n_cache_tokens += cached
+                    counts.n_output_tokens += outputs
             if usage:
                 context.model_usage = usage
             # Every launch recorded by Kansa must have its own isolated directory
