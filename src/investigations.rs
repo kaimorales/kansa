@@ -168,7 +168,7 @@ impl Row<'_> {
         }
         let (name, args) = self.code.split_once('(')?;
         let name = name.trim_end();
-        let args = args.trim_end_matches(';').trim();
+        let args = args.trim_end().trim_end_matches(';').trim();
         let (_, raw) = self.text.split_once('(')?;
         (!name.is_empty()
             && name
@@ -410,7 +410,7 @@ mod tests {
         let plan_for = |body| plan(&format!("+++ b/src/worker.ts\n@@ -0,0 +7,2 @@\n+{body}"));
         let py = "+++ b/src/job.py\n@@ -0,0 +1,2 @@\n+job('start')\n+job('stop')";
         assert!(names(py).contains(&"callable"));
-        let tasks = plan_for("worker('pause');\n+worker('resume');");
+        let tasks = plan_for("worker('pause'); // release lock\n+worker('resume');");
         let task = tasks.iter().find(|t| t.name == "callable").unwrap();
         assert!(task.brief.contains("src/worker.ts:7"));
         assert!(!task.brief.contains("pause"));
