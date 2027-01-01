@@ -23,11 +23,11 @@ class NpmContextTests(unittest.TestCase):
         self.source = b"function show() {\r\n  return true;\r\n}\r\n"
         self.write()
 
-    def write(self, extra=(), source=None):
+    def write(self, extra=(), source=None, root="package/"):
         with tarfile.open(self.archive, "w:gz") as tar:
             for path, data in [("package.json", self.manifest),
                                ("dist/view.js", self.source if source is None else source), *extra]:
-                item = tarfile.TarInfo("package/" + path)
+                item = tarfile.TarInfo(root + path)
                 if data is None:
                     item.type = tarfile.SYMTYPE
                     item.linkname = "dist/view.js"
@@ -68,6 +68,16 @@ class NpmContextTests(unittest.TestCase):
                       "dist\\view.js", "DIST/view.js"):
             self.write([(alias, b"other")])
             with self.subTest(alias=alias), self.assertRaises(ValueError):
+                self.read()
+
+    def test_strips_one_archive_root_before_matching(self):
+        for root in ("./package/", "display-1.0.2/"):
+            with self.subTest(root=root):
+                self.write(root=root)
+                self.assertTrue(self.read().endswith("  return true;\n}\n"))
+        for alias in ("./package.json", "dist/./view.js", "dist//view.js"):
+            self.write([(alias, None)], root="./display/")
+            with self.subTest(alias=alias), self.assertRaisesRegex(ValueError, "Duplicate"):
                 self.read()
 
     def test_leading_utf8_bom(self):

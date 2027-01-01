@@ -5,7 +5,7 @@ import gzip
 import hashlib
 import io
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import sys
 import tarfile
@@ -45,38 +45,38 @@ def excerpt(archive, integrity, package, source, start, end):
     if len(data) > MAX_EXPANDED:
         raise ValueError("Expanded archive too large")
 
-    wanted = {"package/package.json", "package/" + source}
+    wanted = {"package.json", source}
     folded = {path.casefold() for path in wanted}
     files = {}
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tar:
         for index, entry in enumerate(tar):
             if index >= 3000:
                 raise ValueError("Too many archive members")
-            # Only accept the conventional npm root. An alternate root or
-            # normalized alias could map to the same installed destination.
-            parts = entry.name.split("/")
-            if (parts[0] != "package" or "\\" in entry.name
-                    or any(part in ("", ".", "..") for part in parts)):
+            # Compare installed paths, independent of the tarball's top-level
+            # directory. PurePosixPath collapses dots and repeated separators.
+            member = PurePosixPath(entry.name)
+            if member.is_absolute() or "\\" in entry.name or ".." in member.parts:
                 raise ValueError("Unsupported npm archive path")
-            if entry.name not in wanted:
-                if entry.name.casefold() in folded:
+            path = "/".join(member.parts[1:])
+            if path not in wanted:
+                if path.casefold() in folded:
                     raise ValueError("Ambiguous case in source member")
                 continue
-            if entry.name in files or not entry.isfile() or entry.issparse():
+            if path in files or not entry.isfile() or entry.issparse():
                 raise ValueError("Duplicate or unsupported source member")
             if not 0 <= entry.size <= 1024 * 1024:
                 raise ValueError("Source file too large")
-            files[entry.name] = tar.extractfile(entry).read().decode("utf-8-sig")
+            files[path] = tar.extractfile(entry).read().decode("utf-8-sig")
     if files.keys() != wanted:
         raise ValueError("Missing manifest or source file")
-    manifest = json.loads(files["package/package.json"], object_pairs_hook=unique_fields)
+    manifest = json.loads(files["package.json"], object_pairs_hook=unique_fields)
     if not isinstance(manifest, dict):
         raise ValueError("Invalid package manifest")
     name, version = manifest.get("name"), manifest.get("version")
     if not (isinstance(name, str) and isinstance(version, str)
             and name and version and package == name + "@" + version):
         raise ValueError("Expected package name and version do not match")
-    source_text = files["package/" + source].replace("\r\n", "\n").replace("\r", "\n")
+    source_text = files[source].replace("\r\n", "\n").replace("\r", "\n")
     source_text = source_text.replace("\u2028", "\n").replace("\u2029", "\n")
     lines = source_text.removesuffix("\n").split("\n") if source_text else []
     if end > len(lines):
