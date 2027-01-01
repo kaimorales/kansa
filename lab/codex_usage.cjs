@@ -9,13 +9,28 @@ async function usage(file) {
   let complete = false;
   let corrupt = false;
   let root = null;
+  let metaCorrupt = false;
   const lines = readline.createInterface({ input: fs.createReadStream(file) });
   for await (const line of lines) {
     const { type, payload } = JSON.parse(line);
     if (type === "session_meta") {
-      const isRoot = payload?.source === "exec" && !payload?.forked_from_id;
-      if (root !== null && root !== isRoot) return null;
-      root = isRoot;
+      let isRoot = null;
+      if (payload && typeof payload === "object") {
+        if (payload.source === "exec" && !payload.forked_from_id) {
+          isRoot = true;
+        } else if (
+          payload.forked_from_id ||
+          (payload.source && typeof payload.source === "object" && "subagent" in payload.source)
+        ) {
+          isRoot = false;
+        }
+      }
+      if (isRoot === null || (root !== null && root !== isRoot)) {
+        metaCorrupt = true;
+        root = null;
+      } else if (!metaCorrupt) {
+        root = isRoot;
+      }
     }
     if (type === "turn_context") {
       const next = payload?.model;
@@ -57,7 +72,7 @@ async function usage(file) {
     }
   }
   if (corrupt || typeof model !== "string" || !model.trim() || !totals) return null;
-  return [model, ...totals, complete, root === true];
+  return [model, ...totals, complete, metaCorrupt ? null : root];
 }
 
 async function readSessions(dir) {

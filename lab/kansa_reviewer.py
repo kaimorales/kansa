@@ -1,5 +1,6 @@
 """Run Kansa Standard inside an unmodified Validation Bench v0.1 task."""
 
+import base64
 import json
 import os
 import re
@@ -38,6 +39,36 @@ def kansa_launches(stderr: str) -> Counter[str]:
         if match:
             counts[next(group for group in match.groups() if group is not None)] += 1
     return counts
+
+
+def parse_commit(raw: bytes) -> tuple[list[tuple[bytes, bytes]], bytes]:
+    header_bytes, sep, body = raw.partition(b"\n\n")
+    if not sep:
+        raise ValueError("Invalid Git commit object")
+    headers: list[tuple[bytes, bytes]] = []
+    for line in header_bytes.split(b"\n"):
+        if line.startswith(b" "):
+            if not headers:
+                raise ValueError("Invalid Git commit header")
+            key, text = headers[-1]
+            headers[-1] = (key, text + b"\n" + line)
+        else:
+            key, space, _ = line.partition(b" ")
+            if not space or not key:
+                raise ValueError("Invalid Git commit header")
+            headers.append((key, line))
+    return headers, body
+
+
+def verify_head_graft(orig_raw: bytes, repl_raw: bytes, merge_base_sha: str) -> None:
+    orig_headers, orig_body = parse_commit(orig_raw)
+    repl_headers, repl_body = parse_commit(repl_raw)
+    expected_parent = f"parent {merge_base_sha}".encode()
+    repl_parents = [text for key, text in repl_headers if key == b"parent"]
+    orig_meta = [(k, t) for k, t in orig_headers if k not in (b"parent", b"gpgsig", b"gpgsig-sha256")]
+    repl_meta = [(k, t) for k, t in repl_headers if k != b"parent"]
+    if repl_parents != [expected_parent] or orig_meta != repl_meta or orig_body != repl_body:
+        raise ValueError("Git replacement ref alters snapshot contents or history")
 
 
 class KansaOptions(InstalledAgentOptions):
@@ -141,8 +172,8 @@ timeout_secs = 900
                 and all(
                     isinstance(launch["model"], str)
                     and launch["sessions"]
-                    and all(row is not None and row[4] for row in launch["sessions"])
-                    and [row[0] for row in launch["sessions"] if row[5]] == [launch["model"]]
+                    and all(row is not None and row[4] and row[5] is not None for row in launch["sessions"])
+                    and [row[0] for row in launch["sessions"] if row[5] is True] == [launch["model"]]
                     for launch in launches
                 )
             )
@@ -184,9 +215,8 @@ timeout_secs = 900
                 raise ValueError("PR context does not match repository, head or merge base")
             if base_oid != pr["merge_base_sha"]:
                 raise ValueError("Task base tag does not match the pinned merge base")
-            if is_shallow not in ("true", "false") or obj_format not in ("sha1", "sha256") or any(c in objects_dir for c in ("\n", "\r")):
+            if is_shallow not in ("true", "false") or obj_format != "sha1" or any(c in objects_dir for c in ("\n", "\r")):
                 raise ValueError("Unsupported Git object store")
-            oid_pattern = r"[0-9a-f]{40}" if obj_format == "sha1" else r"[0-9a-f]{64}"
             replaces = await self.exec_as_agent(
                 environment,
                 "git for-each-ref --format='%(refname) %(objectname)' refs/replace",
@@ -199,10 +229,14 @@ timeout_secs = 900
                     raise ValueError("Unsupported Git replacement ref")
                 orig = parts[0].removeprefix("refs/replace/")
                 repl = parts[1]
-                if not re.fullmatch(oid_pattern, orig) or not re.fullmatch(oid_pattern, repl):
+                if not re.fullmatch(r"[0-9a-f]{40}", orig) or not re.fullmatch(r"[0-9a-f]{40}", repl):
                     raise ValueError("Unsupported Git replacement ref")
                 verified_replaces.append((orig, repl))
-            # Build a private snapshot with only the verified replacement mappings so
+            if verified_replaces and (
+                is_shallow != "true" or len(verified_replaces) != 1 or verified_replaces[0][0] != pr["head_sha"]
+            ):
+                raise ValueError("Git replacement ref is only permitted for the shallow head graft")
+            # Build a private snapshot with only the verified head graft so
             # later mutations in REPO_DIR cannot alter what Kansa reviews.
             snapshot = f"{WORK}/repo"
             setup_cmds = [
@@ -219,19 +253,24 @@ timeout_secs = 900
                     f"git -C {snapshot} update-ref {shlex.quote(f'refs/replace/{orig}')} {shlex.quote(repl)}"
                 )
             await self.exec_as_agent(environment, " && ".join(setup_cmds))
-            # Permit parent-only shallow grafts in the private snapshot, rejecting any tree/blob alteration.
+            # Verify the private snapshot's head graft alters only parent pointers to merge_base_sha.
             for orig, repl in verified_replaces:
-                trees = await self.exec_as_agent(
+                commits = await self.exec_as_agent(
                     environment,
                     f"git --no-replace-objects cat-file -t {orig} "
                     f"&& git --no-replace-objects cat-file -t {repl} "
-                    f"&& git --no-replace-objects rev-parse --verify {orig}^{{tree}} "
-                    f"&& git --no-replace-objects rev-parse --verify {repl}^{{tree}}",
+                    f"&& printf '%s\\n' '---ORIG---' "
+                    f"&& git --no-replace-objects cat-file commit {orig} | base64 "
+                    f"&& printf '%s\\n' '---REPL---' "
+                    f"&& git --no-replace-objects cat-file commit {repl} | base64",
                     cwd=snapshot,
                 )
-                lines = trees.stdout.splitlines()
-                if len(lines) != 4 or lines[0] != "commit" or lines[1] != "commit" or lines[2] != lines[3]:
+                header, sep1, rest = commits.stdout.partition("---ORIG---\n")
+                orig_b64, sep2, repl_b64 = rest.partition("---REPL---\n")
+                types = header.splitlines()
+                if not sep1 or not sep2 or types != ["commit", "commit"]:
                     raise ValueError("Git replacement ref alters snapshot contents")
+                verify_head_graft(base64.b64decode(orig_b64), base64.b64decode(repl_b64), pr["merge_base_sha"])
             await self.exec_as_agent(
                 environment,
                 f"git checkout -q --detach {shlex.quote(pr['head_sha'])}",

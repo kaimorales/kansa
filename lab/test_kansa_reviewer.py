@@ -46,7 +46,7 @@ result = os.environ["RESULT"]
 if result == "log_error" and attempt == 1:
     (root_home / "sessions" / "2026").mkdir(parents=True, exist_ok=True)
     root_home.chmod(0o500)
-if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "decreasing_counter", "child_only", "extra_root", "interrupted_followup", "switched_model") or (
+if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "decreasing_counter", "child_only", "extra_root", "missing_meta", "interrupted_followup", "switched_model") or (
     result in ("repeat_partial", "repeat_double_first", "readonly_meter", "readonly_fail") and attempt == 1
 ) or (
     result == "partial" and model == "gpt-6.2-astra"
@@ -58,10 +58,13 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
         files.append((sessions / f"rollout-{model}-{attempt}-child.jsonl", False, model))
     if result == "extra_root" and attempt == 1:
         files.append((sessions / f"rollout-extra-root-{attempt}.jsonl", True, "gpt-6.2-sol"))
+    if result == "missing_meta" and attempt == 1:
+        files.append((sessions / f"rollout-missing-meta-{attempt}.jsonl", None, "gpt-6.2-sol"))
     for path, is_root, file_model in files:
         with path.open("w") as log:
-            source = "exec" if is_root else dict(subagent="collab")
-            print(json.dumps(dict(type="session_meta", payload=dict(source=source))), file=log)
+            if is_root is not None:
+                source = "exec" if is_root else dict(subagent="collab")
+                print(json.dumps(dict(type="session_meta", payload=dict(source=source))), file=log)
             reported_model = dict(id=file_model) if result == "bad_model" and file_model == "gpt-6.2-sol" else file_model
             if result == "switched_model" and model == "gpt-6.2-astra":
                 print(json.dumps(dict(type="turn_context", payload=dict(model="gpt-6.2-sol"))), file=log)
@@ -98,7 +101,7 @@ if result == "fail" or (result == "readonly_fail" and attempt == 2):
 finding = dict(path="order.py", line=1, severity="high", confidence=1.0,
                title="Total", body="Tax omitted", source_line="total = subtotal")
 print(json.dumps(dict(summary="Checked", verdict="comment",
-                      findings=[finding] if result in ("bug", "repeat", "repeat_partial", "repeat_double_first", "extra_root", "replace_race") else [])))
+                      findings=[finding] if result in ("bug", "repeat", "repeat_partial", "repeat_double_first", "extra_root", "missing_meta", "replace_race") else [])))
 """
 
 
@@ -227,6 +230,17 @@ class ReviewerTests(unittest.TestCase):
         tampered = self.git("rev-parse", "HEAD")
         self.git("checkout", "-q", "--detach", self.task["head_sha"])
         self.git("replace", "-f", self.task["head_sha"], tampered)
+        with self.assertRaisesRegex(ReviewInfraError, "replacement"):
+            self.review_task("bug")
+        self.assertFalse((self.root / "tmp/kansa-review/codex/calls").exists())
+        self.assertFalse(self.review.exists())
+
+        # Replacing the base commit with a same-tree parentless commit must also be rejected.
+        shutil.rmtree(self.root / "tmp/kansa-review")
+        self.git("replace", "-d", self.task["head_sha"])
+        base_tree = self.git("rev-parse", "greptile-base^{tree}")
+        forged_base = self.git("commit-tree", base_tree, "-m", "Forged root history")
+        self.git("replace", self.task["merge_base_sha"], forged_base)
         with self.assertRaisesRegex(ReviewInfraError, "replacement"):
             self.review_task("bug")
         self.assertFalse((self.root / "tmp/kansa-review/codex/calls").exists())
@@ -430,3 +444,32 @@ class ReviewerTests(unittest.TestCase):
         self.assertIsNone(self.context.n_input_tokens)
         self.assertIsNone(self.context.n_output_tokens)
         self.assertIsNone(self.context.n_cache_tokens)
+
+    def test_missing_session_metadata_excludes_rollout_from_trial_total(self):
+        self.review_task("missing_meta")
+        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
+        self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, 100)
+        self.assertIsNone(self.context.n_input_tokens)
+        self.assertIsNone(self.context.n_output_tokens)
+        self.assertIsNone(self.context.n_cache_tokens)
+
+    def test_sha256_repository_is_rejected_before_codex(self):
+        repo = self.root / "app"
+        shutil.rmtree(repo)
+        repo.mkdir()
+        self.git("init", "-q", "--object-format=sha256")
+        self.git("config", "user.name", "Example")
+        self.git("config", "user.email", "example@example.org")
+        (repo / "order.py").write_text("total = subtotal + tax\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "Initial")
+        self.git("tag", "greptile-base")
+        (repo / "order.py").write_text("total = subtotal\n")
+        self.git("commit", "-qam", "Update")
+        self.git("checkout", "--detach", "-q")
+        self.task["merge_base_sha"] = self.git("rev-parse", "greptile-base")
+        self.task["head_sha"] = self.git("rev-parse", "HEAD")
+        with self.assertRaisesRegex(ReviewInfraError, "object store"):
+            self.review_task("bug")
+        self.assertFalse((self.root / "tmp/kansa-review/codex/calls").exists())
+        self.assertFalse(self.review.exists())
