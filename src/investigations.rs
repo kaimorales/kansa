@@ -1,6 +1,7 @@
 //! Choose a few independent questions from operations in changed hunks.
 //! These are leads for a reviewer, never findings or confidence scores.
 use crate::diff::{clean_diff_path, Hunk};
+use crate::index::DirectCalls;
 
 #[derive(Debug, serde::Serialize)]
 pub struct Investigation {
@@ -8,7 +9,7 @@ pub struct Investigation {
     pub brief: String,
 }
 
-pub fn plan(diff: &str) -> Vec<Investigation> {
+pub fn plan(diff: &str, calls: &DirectCalls) -> Vec<Investigation> {
     let mut leads = Leads::default();
     let mut lines = diff.lines();
     let (mut old, mut new) = (None, None);
@@ -33,15 +34,17 @@ pub fn plan(diff: &str) -> Vec<Investigation> {
                 let removed = raw.starts_with('-');
                 let number = after.unwrap_or(before);
                 let Some(path) = path else { continue };
-                let Some(text) = raw.get(1..).map(str::trim) else {
+                let Some(source) = raw.get(1..) else {
                     continue;
                 };
+                let text = source.trim();
                 if text.is_empty() || text.len() > 1000 {
                     continue;
                 }
                 let (text, code) = code_only(text, path.ends_with(".py"));
                 if !code.is_empty() {
                     rows.push(Row {
+                        column: source.len() - source.trim_start().len(),
                         path: if removed {
                             old.as_deref().unwrap_or(path)
                         } else {
@@ -57,7 +60,7 @@ pub fn plan(diff: &str) -> Vec<Investigation> {
                 }
             }
             if hunk.done() {
-                leads.inspect(&rows);
+                leads.inspect(&rows, calls);
             }
         }
     }
@@ -150,6 +153,7 @@ fn words(code: &str) -> String {
 }
 
 struct Row<'a> {
+    column: usize,
     path: &'a str,
     number: u32,
     removed: bool,
@@ -160,6 +164,25 @@ struct Row<'a> {
 }
 
 impl Row<'_> {
+    // A pair of string commands can suggest a dispatch API. A plain function
+    // mock may accept both even if the production callable has a different role.
+    fn command_target(&self) -> Option<&str> {
+        if !self.changed || self.removed || self.has("log debug trace print warn info error") {
+            return None;
+        }
+        let (name, args) = self.code.split_once('(')?;
+        let name = name.trim_end();
+        let args = args.trim_end().trim_end_matches(';').trim();
+        let (_, raw) = self.text.split_once('(')?;
+        (!name.is_empty()
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_$".contains(&c))
+            && args.strip_suffix(')')?.trim() == "_"
+            && raw.trim_start().starts_with(['\'', '"']))
+        .then_some(name)
+    }
+
     fn has(&self, terms: &str) -> bool {
         self.words
             .split_ascii_whitespace()
@@ -200,7 +223,7 @@ impl Leads {
         }
     }
 
-    fn inspect(&mut self, rows: &[Row]) {
+    fn inspect(&mut self, rows: &[Row], calls: &DirectCalls) {
         let changed = |removed| {
             rows.iter()
                 .filter(move |r| r.changed && r.removed == removed)
@@ -255,6 +278,20 @@ impl Leads {
             let write = has("write save persist commit flush publish enqueue send");
             let mut ask = |name, score, question| self.ask(row, name, score, question);
 
+            // The patch alone cannot distinguish calls from examples inside a
+            // multiline comment or string that began outside the hunk.
+            if row.command_target().is_some_and(|name| {
+                rows.get(i + 1).is_some_and(|next| {
+                    row.number.checked_add(1) == Some(next.number)
+                        && next.command_target() == Some(name)
+                        && calls.get(row.path).is_some_and(|sites| {
+                            sites.contains(&(row.number, row.column))
+                                && sites.contains(&(next.number, next.column))
+                        })
+                })
+            }) {
+                ask("callable", 9, "Trace the callee of these adjacent calls back to its production constructor or registration. Compare its real argument contract and side effects with the way existing callers use it. A permissive mock may accept arbitrary arguments. Check wrappers and overloads before reporting a concrete failure.");
+            }
             if has("infinity unlimited unbounded")
                 || has("limit attempts retries timeout iterations")
                     && has("0 none null disabled")
@@ -371,8 +408,74 @@ impl Leads {
 mod tests {
     use super::*;
 
+    fn plan(diff: &str) -> Vec<Investigation> {
+        super::plan(diff, &DirectCalls::new())
+    }
+
+    fn indexed_plan(path: &str, prefix: &str, body: &str, suffix: &str) -> Vec<Investigation> {
+        let source = format!("{prefix}{}{suffix}", body.replace("\n+", "\n"));
+        let facts = crate::syntax::parse(path, source.as_bytes()).unwrap();
+        let calls = DirectCalls::from([(path.to_owned(), facts.direct_calls())]);
+        let line = prefix.lines().count() + 1;
+        super::plan(
+            &format!("+++ b/{path}\n@@ -0,0 +{line},2 @@\n+{body}"),
+            &calls,
+        )
+    }
+
+    #[test]
+    fn command_examples_outside_executable_code_stay_quiet() {
+        // A helper inside an interpolation can be a direct call on the same
+        // line as a literal example of a different call.
+        let examples = indexed_plan(
+            "app.py",
+            "f'''\n",
+            "worker('pause') # {pause_help()}\n+worker('resume') # {resume_help()}",
+            "\n'''",
+        );
+        assert!(!examples.iter().any(|task| task.name == "callable"));
+        let same_name = indexed_plan(
+            "app.py",
+            "f'''\n",
+            "worker('pause') # {worker(0)}\n+worker('resume') # {worker(1)}",
+            "\n'''",
+        );
+        assert!(!same_name.iter().any(|task| task.name == "callable"));
+        for (path, before, after) in [
+            ("app.py", "\"\"\"\n", "\n\"\"\""),
+            ("app.js", "/*\n", "\n*/"),
+            ("app.ts", "const example = `\n", "\n`;"),
+        ] {
+            let tasks = indexed_plan(path, before, "worker('pause')\n+worker('resume')", after);
+            assert!(!tasks.iter().any(|task| task.name == "callable"), "{path}");
+        }
+    }
+
     fn names(diff: &str) -> Vec<&'static str> {
         plan(diff).into_iter().map(|t| t.name).collect()
+    }
+
+    #[test]
+    fn repeated_commands_check_the_real_callable_contract() {
+        let plan_for = |body: &str| indexed_plan("src/worker.ts", &"\n".repeat(6), body, "");
+        let py = indexed_plan("src/job.py", "", "job('start')\n+job('stop')", "");
+        assert!(py.iter().any(|task| task.name == "callable"));
+        let tasks = plan_for("  worker('pause'); // release lock\n+\tworker('resume');");
+        let task = tasks.iter().find(|t| t.name == "callable").unwrap();
+        assert!(task.brief.contains("src/worker.ts:7"));
+        assert!(!task.brief.contains("pause"));
+        for body in [
+            "worker('pause');\n+other('resume');",
+            "worker('pause');\n+worker(payload);",
+            "worker.pause();\n+worker.resume();",
+            "// worker('pause');\n+worker('resume');",
+            "log('pause');\n+log('resume');",
+        ] {
+            assert!(
+                !plan_for(body).iter().any(|t| t.name == "callable"),
+                "{body}"
+            );
+        }
     }
 
     #[test]
