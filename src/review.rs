@@ -565,10 +565,12 @@ impl ReviewEngine {
             return Ok(true);
         }
         let (mut body, comments, count) = d.render();
-        anyhow::ensure!(
-            count > 0 || !d.exceeds_delivery_limit(),
-            "No finding fits the GitHub comment size limit"
-        );
+        if count == 0 && d.exceeds_delivery_limit() {
+            return Err(
+                anyhow::anyhow!("No finding fits the GitHub comment size limit")
+                    .context(ModelFailure),
+            );
+        }
         if count == 0 && (!self.cfg.reviewer.post_when_clean || !d.is_clean()) {
             let current = self.gh.get_pr_detail(repo, detail.number)?;
             d.check_current(&current)?;

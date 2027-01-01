@@ -455,11 +455,8 @@ fn review_help_has_no_presets() {
 }
 
 #[cfg(unix)]
-#[test]
-fn daily_review_cap_stops_automatic_polls_but_allows_manual_reviews() {
+fn setup_two_pr_poll(dir: &std::path::Path, per_poll: usize, per_day: usize) {
     use std::os::unix::fs::PermissionsExt;
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let git = |args: &[&str]| {
         let r = Command::new("git")
             .current_dir(dir)
@@ -586,8 +583,8 @@ esac
 owners=["example"]
 only_repos=["example/store"]
 seed_existing_on_first_run=false
-max_reviews_per_poll=3
-max_reviews_per_day=1
+max_reviews_per_poll={per_poll}
+max_reviews_per_day={per_day}
 gh_bin={gh:?}
 [storage]
 data_dir={:?}
@@ -595,12 +592,60 @@ data_dir={:?}
 backend="custom"
 model="fixture"
 custom_command=[{gh:?},"review","agent"]
+max_failures_per_sha=1
 "#,
             dir.join("data")
         ),
     )
     .unwrap();
+}
 
+#[cfg(unix)]
+#[test]
+fn oversized_review_exhausts_retries_and_frees_the_next_poll_slot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    setup_two_pr_poll(dir, 1, 0);
+    let cfg = dir.join("config.toml");
+    let mut output: serde_json::Value =
+        serde_json::from_str(include_str!("../examples/review.json")).unwrap();
+    output["findings"].as_array_mut().unwrap().truncate(1);
+    output["findings"][0]["body"] = "x".repeat(65536).into();
+    fs::write(dir.join("output"), output.to_string()).unwrap();
+
+    // Each PR should fail exactly once, even though the newest is listed first every time.
+    for expected in [1, 2, 2] {
+        let out = cli()
+            .env("FIX", dir)
+            .arg("--config")
+            .arg(&cfg)
+            .arg("once")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{log}");
+        assert!(
+            log.contains("No finding fits") || log.contains("Model retry budget exhausted"),
+            "{log}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("calls"))
+                .unwrap()
+                .lines()
+                .count(),
+            expected,
+            "{log}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn daily_review_cap_stops_automatic_polls_but_allows_manual_reviews() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    setup_two_pr_poll(dir, 3, 1);
+    let cfg = dir.join("config.toml");
     let run = |args: &[&str]| {
         let out = cli()
             .env("FIX", dir)
