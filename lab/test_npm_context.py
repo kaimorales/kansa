@@ -276,7 +276,13 @@ class NpmContextTests(unittest.TestCase):
 
     def test_js_line_separators(self):
         self.write(source="first\u2028second\u2029third".encode())
-        self.assertTrue(self.read().endswith("\nsecond\nthird\n"))
+        self.assertTrue(self.read(start=1, end=2).endswith("\nfirst\u2028second\n"))
+        self.assertTrue(self.read().endswith("\nsecond\u2029third\n"))
+        quoted = 'const s = "a\u2028b";\nconst t = `c\u2029d`;\n'.encode()
+        self.write(source=quoted)
+        self.assertTrue(self.read(start=1, end=2).endswith('\nconst s = "a\u2028b";\n'))
+        self.assertTrue(self.read(start=3, end=4).endswith("\nconst t = `c\u2029d`;\n"))
+        self.assertTrue(self.read(start=1, end=4).endswith('\nconst s = "a\u2028b";\nconst t = `c\u2029d`;\n'))
 
     def test_archive_and_output_limits(self):
         for attr in ("MAX_ARCHIVE", "MAX_EXPANDED"):
@@ -526,3 +532,21 @@ class NpmContextTests(unittest.TestCase):
             self.write([(alias, b"override();\n")])
             with self.subTest(alias=alias), self.assertRaises(ValueError):
                 self.read()
+
+    def test_rejects_windows_short_name_aliases(self):
+        self.write([("components/view.js", b"first();\n"), ("COMPON~1/view.js", b"second();\n")])
+        with self.assertRaisesRegex(ValueError, "short-name"):
+            self.read(source="components/view.js", start=1, end=1)
+        for alias in ("COMPON~1/view.js", "compon~1/view.js", "COMPON~1./view.js",
+                      "dist/VIEW~1.JS", "PACKAG~1.JSO", "dist/FOO~BA~1.JS", "~1/view.js"):
+            self.write([(alias, b"override();\n")])
+            with self.subTest(alias=alias), self.assertRaisesRegex(ValueError, "short-name"):
+                self.read()
+        short_dir = tarfile.TarInfo("package/COMPON~1")
+        short_dir.type = tarfile.DIRTYPE
+        self.write([(short_dir, b"")])
+        with self.assertRaisesRegex(ValueError, "short-name"):
+            self.read()
+        # Non-8.3 tilde paths elsewhere in the archive remain allowed.
+        self.write([("tilde~directory/other.js", b"ok();\n")])
+        self.assertTrue(self.read().endswith("  return true;\n}\n"))

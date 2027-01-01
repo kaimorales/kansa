@@ -224,6 +224,9 @@ def fold_path(path):
         clean = part.translate(WINCHARS).rstrip(". ")
         if not clean:
             raise ValueError("Unsupported npm archive path")
+        stem, _, ext = clean.partition(".")
+        if "." not in ext and len(stem) <= 8 and len(ext) <= 3 and re.search(r"~[0-9]+\Z", stem):
+            raise ValueError("Unsupported Windows short-name archive path")
         parts.append(clean)
     return unicodedata.normalize("NFD", "/".join(parts)).casefold()
 
@@ -332,12 +335,18 @@ def excerpt(archive, integrity, package, source, start, end):
             and name and version and package == name + "@" + version):
         raise ValueError("Expected package name and version do not match")
     source_text = files[source].replace("\r\n", "\n").replace("\r", "\n")
-    source_text = source_text.replace("\u2028", "\n").replace("\u2029", "\n")
-    lines = source_text.removesuffix("\n").split("\n") if source_text else []
-    if end > len(lines):
+    if source_text:
+        if source_text[-1] in "\n\u2028\u2029":
+            source_text = source_text[:-1]
+        parts = re.split(r"(\n|\u2028|\u2029)", source_text)
+        line_count = (len(parts) + 1) // 2
+    else:
+        parts = []
+        line_count = 0
+    if end > line_count:
         raise ValueError("Range extends past the file")
-    result = f"Untrusted npm source {package} {source}:{start}-{end}\n"
-    result += "\n".join(lines[start - 1:end]) + "\n"
+    excerpt_body = "".join(parts[2 * (start - 1) : 2 * end - 1])
+    result = f"Untrusted npm source {package} {source}:{start}-{end}\n{excerpt_body}\n"
     if len(result.encode("utf-8")) > MAX_EXCERPT:
         raise ValueError("Excerpt exceeds 6000 UTF-8 bytes. Select fewer lines.")
     if any(c not in "\n\t" and unicodedata.category(c) in ("Cc", "Cf") for c in result):
