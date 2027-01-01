@@ -2,6 +2,9 @@
 import base64
 import hashlib
 import io
+import os
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -59,6 +62,31 @@ class NpmContextTests(unittest.TestCase):
         self.write([("alias.js", None)])
         with self.assertRaisesRegex(ValueError, "unsupported"):
             self.read(source="alias.js")
+
+    def test_rejects_ambiguous_archive_paths(self):
+        for alias in ("dist/./view.js", "dist//view.js", "sub/../package.json",
+                      "dist\\view.js", "DIST/view.js"):
+            self.write([(alias, b"other")])
+            with self.subTest(alias=alias), self.assertRaises(ValueError):
+                self.read()
+
+    def test_leading_utf8_bom(self):
+        self.manifest = b"\xef\xbb\xbf" + self.manifest
+        self.write(source=b"\xef\xbb\xbf" + self.source)
+        self.assertTrue(self.read(start=1, end=1).endswith("\nfunction show() {\n"))
+
+    def test_cli_emits_exact_utf8_budget(self):
+        self.write(source=b"x")
+        width = len(self.read(start=1, end=1).encode()) - 1
+        line = "é" + "x" * (npm_context.MAX_EXCERPT - width - 2)
+        self.write(source=line.encode())
+        args = {**self.args, "start": 1, "end": 1}
+        cmd = [sys.executable, "-B", npm_context.__file__]
+        for name, value in args.items():
+            cmd.extend(["--" + name, str(value)])
+        output = subprocess.check_output(cmd, env=dict(os.environ, PYTHONIOENCODING="ascii"))
+        self.assertEqual(len(output), npm_context.MAX_EXCERPT)
+        self.assertEqual(output, npm_context.excerpt(**args).encode())
 
     def test_manifest_must_identify_one_version(self):
         self.manifest = b'{"name":"@lab/display","version":"0.0.1","version":"1.0.2"}'

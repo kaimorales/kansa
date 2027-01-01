@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 import re
+import sys
 import tarfile
 import unicodedata
 import zlib
@@ -45,18 +46,27 @@ def excerpt(archive, integrity, package, source, start, end):
         raise ValueError("Expanded archive too large")
 
     wanted = {"package/package.json", "package/" + source}
+    folded = {path.casefold() for path in wanted}
     files = {}
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tar:
         for index, entry in enumerate(tar):
             if index >= 3000:
                 raise ValueError("Too many archive members")
+            # Only accept the conventional npm root. An alternate root or
+            # normalized alias could map to the same installed destination.
+            parts = entry.name.split("/")
+            if (parts[0] != "package" or "\\" in entry.name
+                    or any(part in ("", ".", "..") for part in parts)):
+                raise ValueError("Unsupported npm archive path")
             if entry.name not in wanted:
+                if entry.name.casefold() in folded:
+                    raise ValueError("Ambiguous case in source member")
                 continue
             if entry.name in files or not entry.isfile() or entry.issparse():
                 raise ValueError("Duplicate or unsupported source member")
             if not 0 <= entry.size <= 1024 * 1024:
                 raise ValueError("Source file too large")
-            files[entry.name] = tar.extractfile(entry).read().decode("utf-8")
+            files[entry.name] = tar.extractfile(entry).read().decode("utf-8-sig")
     if files.keys() != wanted:
         raise ValueError("Missing manifest or source file")
     manifest = json.loads(files["package/package.json"], object_pairs_hook=unique_fields)
@@ -89,6 +99,6 @@ if __name__ == "__main__":
     parser.add_argument("--start", type=int, required=True)
     parser.add_argument("--end", type=int, required=True)
     try:
-        print(excerpt(**vars(parser.parse_args())), end="")
+        sys.stdout.buffer.write(excerpt(**vars(parser.parse_args())).encode("utf-8"))
     except (OSError, EOFError, ValueError, RecursionError, tarfile.TarError, zlib.error) as exc:
         parser.error(str(exc))
