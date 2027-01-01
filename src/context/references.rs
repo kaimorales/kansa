@@ -1,7 +1,7 @@
 //! Lightweight leads for languages and files outside the syntax index.
-use super::{clipped, Repo};
+use super::Repo;
 use crate::diff::{clean_diff_path, Hunk};
-use crate::investigations::{code_only_for, CodeMask, HunkMasks};
+use crate::investigations::{code_only_for, CodeMask, HunkMasks, MaskedLine};
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -184,6 +184,42 @@ fn sources(path: &str) -> &'static str {
     }
 }
 
+// Excerpts are limited in displayed characters, but the mask maps code back
+// to byte offsets in the original, untrimmed source line.
+fn excerpt(text: &str, width: usize) -> (String, usize) {
+    let leading = text.len() - text.trim_start().len();
+    let mut snippet = String::new();
+    let mut end = 0;
+    for (offset, ch) in text
+        .trim()
+        .char_indices()
+        .filter(|(_, ch)| !ch.is_control())
+        .take(width)
+    {
+        snippet.push(ch);
+        end = leading + offset + ch.len_utf8();
+    }
+    (snippet, end)
+}
+
+fn score(line: &MaskedLine, end: usize, names: &BTreeSet<String>) -> Option<(bool, usize)> {
+    let code = line.code.as_str();
+    let declared = declaration(code);
+    let visible = |tail: &str| line.source_offset(code.len() - tail.len() - 1) < end;
+    let is_override = words(code).any(|(word, tail)| word == "override" && visible(tail));
+    words(code)
+        .filter(|(word, tail)| {
+            names.contains(*word) && visible(tail) && (declared != Some(*word) || is_override)
+        })
+        .map(|(word, tail)| {
+            // A visible name alone is a reference. Only a visible opening
+            // parenthesis earns the higher invocation score.
+            let call = tail.trim_start().strip_prefix('(').is_some_and(visible);
+            (call, word.len())
+        })
+        .max()
+}
+
 pub(super) fn find(
     git: &Repo<'_>,
     targets: &[&str],
@@ -237,18 +273,6 @@ pub(super) fn find(
         true,
         names.iter().map(String::len).max().unwrap_or_default(),
     );
-    let score = |code: &str, snippet: &str, names: &BTreeSet<String>| {
-        let declared = declaration(code);
-        let is_override = words(code).any(|(w, _)| w == "override");
-        words(code)
-            .filter(|(word, _)| {
-                names.contains(*word)
-                    && snippet.contains(*word)
-                    && (declared != Some(*word) || is_override)
-            })
-            .map(|(word, tail)| (tail.trim_start().starts_with('('), word.len()))
-            .max()
-    };
     let mut files_left = 32;
     let mut bytes_left = 512 * 1024;
     let mut candidates = Vec::new();
@@ -266,7 +290,7 @@ pub(super) fn find(
         let before = candidates.len();
         for &(_, number, text) in group {
             let prefix = format!("{path}:{number}:");
-            let snippet = clipped(text.trim(), 170usize.saturating_sub(prefix.chars().count()));
+            let (snippet, end) = excerpt(text, 170usize.saturating_sub(prefix.chars().count()));
             if !names.iter().any(|name| snippet.contains(name)) {
                 continue;
             }
@@ -275,17 +299,12 @@ pub(super) fn find(
                     continue;
                 }
                 pending.push((path, number, text));
-                snippets.push(snippet);
+                snippets.push((snippet, end));
                 continue;
             }
             // A first-line hit has no preceding comment state to recover.
-            let line = if mask.has_block_comments() {
-                text
-            } else {
-                &snippet
-            };
-            let code = code_only_for(line, path).code;
-            if let Some(rank) = score(&code, &snippet, names) {
+            let line = code_only_for(text, path);
+            if let Some(rank) = score(&line, end, names) {
                 best += usize::from(rank == highest);
                 candidates.push((
                     std::cmp::Reverse((nearby, rank)),
@@ -310,8 +329,8 @@ pub(super) fn find(
                 &pending,
                 mask,
                 move |matches: &mut Vec<_>, index, line| {
-                    let snippet = &snippets[index];
-                    if let Some(rank) = score(&line.code, snippet, &names) {
+                    let (snippet, end) = &snippets[index];
+                    if let Some(rank) = score(&line, *end, &names) {
                         matches.push((index, rank, snippet.clone()));
                         perfect += usize::from(rank == highest);
                     }
@@ -432,6 +451,87 @@ mod tests {
             "Add callers",
         ])
         .unwrap();
+    }
+
+    #[test]
+    fn clipping_boundaries_use_original_byte_offsets_and_displayed_characters() {
+        let text = "\tlog(\"界Checkout\");\tCheckout /* note */ ();";
+        let line = code_only_for(text, "index.ts");
+        let names = BTreeSet::from(["Checkout".to_owned()]);
+        let rank = |width| score(&line, excerpt(text, width).1, &names);
+        let name_end = "log(\"界Checkout\");Checkout".chars().count();
+        let paren_end = name_end + " /* note */ (".len();
+        assert_eq!(rank(name_end - 1), None);
+        assert_eq!(rank(name_end), Some((false, 8)));
+        assert_eq!(rank(paren_end - 1), Some((false, 8)));
+        assert_eq!(rank(paren_end), Some((true, 8)));
+    }
+
+    #[test]
+    fn clipped_examples_cannot_displace_visible_executable_calls() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        let long = "x".repeat(200);
+        std::fs::write(
+            git.dir.join("client.ts"),
+            format!(
+                "log(\"Checkout\", \"{long}\"); Checkout();\n\
+                 /* Checkout {long} */ Checkout();\n\
+                 Checkout();\n\
+                 /* docs\n\
+                 Checkout {long} */ Checkout();\n\
+                 /* docs\n\
+                 Checkout */ Checkout();\n"
+            ),
+        )
+        .unwrap();
+        commit_files(&git);
+        let names = BTreeSet::from(["Checkout".to_owned()]);
+        assert_eq!(
+            find(&git, &["index.ts"], &names).unwrap(),
+            [
+                "client.ts:3:Checkout();",
+                "client.ts:7:Checkout */ Checkout();",
+            ]
+        );
+    }
+
+    #[test]
+    fn clipped_rows_keep_visible_calls_and_rank_visible_syntax() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        let long = "x".repeat(200);
+        std::fs::write(
+            git.dir.join("a.ts"),
+            format!(
+                "const ref = Checkout; log(\"{long}\"); Checkout();\n\
+                 Checkout /* {long} */ ();\n\
+                 log(\"Checkout\"); Checkout(); // {long}\n\
+                 Checkout();\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            git.dir.join("b.ts"),
+            format!("\tlog(\"{}\");\tCheckout(); // {long}\n", "界".repeat(120)),
+        )
+        .unwrap();
+        commit_files(&git);
+        let names = BTreeSet::from(["Checkout".to_owned()]);
+        let rows = find(&git, &["index.ts"], &names).unwrap();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(rows[0].starts_with("a.ts:3:log(\"Checkout\"); Checkout();"));
+        assert_eq!(rows[1], "a.ts:4:Checkout();");
+        assert!(rows[2].starts_with("b.ts:1:") && rows[2].contains("Checkout();"));
+        assert!(rows.iter().all(|row| row.chars().count() <= 170));
     }
 
     #[test]

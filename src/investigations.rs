@@ -410,9 +410,20 @@ pub(crate) struct MaskedLine {
     // Byte offsets in clean of opening quotes scanned as code. Quotes in the
     // text of an enclosing literal or regular expression have no entry.
     literal_starts: Vec<usize>,
+    // (offset in code, source shift) only where a comment or literal
+    // changed the distance between the two byte positions.
+    shifts: Vec<(usize, usize)>,
 }
 
 impl MaskedLine {
+    pub(crate) fn source_offset(&self, offset: usize) -> usize {
+        let end = self.shifts.partition_point(|&(pos, _)| pos <= offset);
+        offset
+            + self.shifts[..end]
+                .last()
+                .map_or(self.column, |&(_, shift)| shift)
+    }
+
     pub(crate) fn starts_literal(&self, offset: usize) -> bool {
         self.literal_starts.binary_search(&offset).is_ok()
     }
@@ -561,6 +572,7 @@ impl CodeMask {
         let mut code = String::new();
         let mut clean = String::new();
         let mut literal_starts = Vec::new();
+        let mut shifts = Vec::new();
         let mut chars = text.char_indices().peekable();
         if let Some(literal) = self.multiline.take() {
             self.multiline = literal.scan(&mut chars, &mut self.interpolations);
@@ -620,6 +632,11 @@ impl CodeMask {
                 }
                 gap = false;
             }
+            let column = *start.get_or_insert(i);
+            let shift = i - code.len();
+            if shifts.last().map_or(column, |&(_, previous)| previous) != shift {
+                shifts.push((code.len(), shift));
+            }
             if c == '#' {
                 match self.style.hash {
                     HashComments::Always => break,
@@ -631,7 +648,6 @@ impl CodeMask {
                     _ => {}
                 }
             }
-            start.get_or_insert(i);
             if c == '/'
                 && regex_possible
                 && (!clean.is_empty() || !self.js_after_value)
@@ -703,6 +719,7 @@ impl CodeMask {
             clean,
             code,
             literal_starts,
+            shifts,
         }
     }
 }
@@ -1405,6 +1422,21 @@ mod tests {
             "",
         );
         assert!(tasks.iter().any(|task| task.name == "callable"));
+    }
+
+    #[test]
+    fn masked_offsets_follow_code_across_comments_and_literals() {
+        let mut mask = CodeMask::new("app.ts");
+        mask.line("const example = `");
+        let text = r#"  long text`; log("Ä"); /* abc */ Checkout /* why */ ();"#;
+        let line = mask.line(text);
+        for token in ["log", "Checkout", "();"] {
+            let pos = line.code.find(token).unwrap() + token.len() - 1;
+            assert_eq!(
+                line.source_offset(pos),
+                text.find(token).unwrap() + token.len() - 1
+            );
+        }
     }
 
     #[test]
