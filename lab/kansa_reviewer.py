@@ -1,9 +1,12 @@
 """Run Kansa Standard inside an unmodified Validation Bench v0.1 task."""
 
+import base64
 import json
 import os
+import re
 import shlex
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Literal
 
@@ -13,6 +16,7 @@ from harbor.agents.options import InstalledAgentOptions
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext, ModelUsage
 from harbor.models.trial.result import AgentInfo
+from pydantic import field_validator
 from validation_bench.agents import write_review
 from validation_bench.output import BASE_TAG, REPO_DIR, ReviewInfraError, normalize, task_coordinates
 
@@ -20,6 +24,51 @@ from lab.validation import unique_fields, validated_comments
 
 BINARY = "/installed-agent/kansa"
 WORK = "/tmp/kansa-review"
+LAUNCH_LINE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+"
+    r"(?:INFO (?:running primary review repo=\"[^\"]*\" pr=\d+ sha=[0-9a-f]+ model=(\S+)|"
+    r"checking proposals against the source candidates=\d+ model=(\S+))|"
+    r"WARN codex flagged possible cybersecurity risk; retrying with neutral framing model=(\S+) attempt=\d+)\s*$"
+)
+
+
+def kansa_launches(stderr: str) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for line in stderr.splitlines():
+        match = LAUNCH_LINE.match(line)
+        if match:
+            counts[next(group for group in match.groups() if group is not None)] += 1
+    return counts
+
+
+def parse_commit(raw: bytes) -> tuple[list[tuple[bytes, bytes]], bytes]:
+    header_bytes, sep, body = raw.partition(b"\n\n")
+    if not sep:
+        raise ValueError("Invalid Git commit object")
+    headers: list[tuple[bytes, bytes]] = []
+    for line in header_bytes.split(b"\n"):
+        if line.startswith(b" "):
+            if not headers:
+                raise ValueError("Invalid Git commit header")
+            key, text = headers[-1]
+            headers[-1] = (key, text + b"\n" + line)
+        else:
+            key, space, _ = line.partition(b" ")
+            if not space or not key:
+                raise ValueError("Invalid Git commit header")
+            headers.append((key, line))
+    return headers, body
+
+
+def verify_head_graft(orig_raw: bytes, repl_raw: bytes, merge_base_sha: str) -> None:
+    orig_headers, orig_body = parse_commit(orig_raw)
+    repl_headers, repl_body = parse_commit(repl_raw)
+    expected_parent = f"parent {merge_base_sha}".encode()
+    repl_parents = [text for key, text in repl_headers if key == b"parent"]
+    orig_meta = [(k, t) for k, t in orig_headers if k not in (b"parent", b"gpgsig", b"gpgsig-sha256")]
+    repl_meta = [(k, t) for k, t in repl_headers if k != b"parent"]
+    if repl_parents != [expected_parent] or orig_meta != repl_meta or orig_body != repl_body:
+        raise ValueError("Git replacement ref alters snapshot contents or history")
 
 
 class KansaOptions(InstalledAgentOptions):
@@ -27,6 +76,83 @@ class KansaOptions(InstalledAgentOptions):
     adaptive_effort: bool = True
     judge_model: str | None = None
     disable_web_search: Literal[True] = True
+
+    @field_validator("judge_model")
+    @classmethod
+    def explicit_verifier(cls, value: str | None) -> str | None:
+        if value is not None and (value.strip() in ("", "default") or any(c.isspace() for c in value)):
+            raise ValueError("Specify an explicit judge_model or omit it for a single pass")
+        return value
+
+
+def _observed_sessions(sessions: list):
+    """Count each named session once per model within this invocation."""
+    snapshots = {}
+    for row in sessions:
+        if row is None:
+            continue
+        session_id = row[6]
+        if session_id is None:
+            yield row
+        else:
+            snapshots.setdefault((session_id, row[0]), []).append(row)
+
+    # Rollout files are unordered. Only use an actual snapshot that covers
+    # every observed counter, including uncached inputs. Never add copies.
+    for copies in snapshots.values():
+        counters = {(r[1] - r[2], r[2], r[3]): r for r in copies}
+        maxima = tuple(map(max, zip(*counters)))
+        if maxima in counters:
+            yield counters[maxima]
+
+
+def _launch_complete(launch: dict) -> bool:
+    sessions = launch["sessions"]
+    if not isinstance(launch["model"], str) or not sessions:
+        return False
+    if not all(row is not None and row[4] and row[5] is not None for row in sessions):
+        return False
+    roots = [row for row in sessions if row[5] is True]
+    if len(roots) != 1 or roots[0][0] != launch["model"]:
+        return False
+    by_id: dict[str, list] = {}
+    for row in sessions:
+        session_id = row[6]
+        if session_id is not None:
+            if session_id in by_id:
+                return False
+            by_id[session_id] = row
+    for row in sessions:
+        if row[5] is True:
+            continue
+        parent_id, depth = row[7], row[8]
+        if parent_id is None:
+            if depth is not None:
+                return False
+            continue
+        seen: set[str] = set()
+        if row[6] is not None:
+            seen.add(row[6])
+        cur_parent = parent_id
+        expected_depth = depth - 1 if isinstance(depth, int) else None
+        while cur_parent is not None:
+            if cur_parent in seen or cur_parent not in by_id:
+                return False
+            seen.add(cur_parent)
+            parent = by_id[cur_parent]
+            if expected_depth is not None:
+                if parent[8] != expected_depth:
+                    return False
+                expected_depth -= 1
+            if parent[5] is True:
+                if expected_depth is not None and expected_depth != -1:
+                    return False
+                break
+            cur_parent = parent[7]
+            if cur_parent is None:
+                # Standalone subagents are valid on their own, never as launch roots.
+                return False
+    return True
 
 
 class KansaReviewer(BaseInstalledAgent):
@@ -55,14 +181,16 @@ class KansaReviewer(BaseInstalledAgent):
         # The task's allowlist only permits model APIs. Build once on the host.
         binary = Path(os.environ["KANSA_BIN"]).resolve(strict=True)
         await environment.upload_file(binary, BINARY)
-        await self.exec_as_root(environment, f"chmod 755 {BINARY}")
+        meter = "/installed-agent/counted-codex"
+        await environment.upload_file(Path(__file__).with_name("counted-codex"), meter)
+        await self.exec_as_root(environment, f"chmod 755 {BINARY} {meter}")
         result = await self.exec_as_agent(environment, f"{BINARY} --version && sha256sum {BINARY} && codex --version")
         (self.logs_dir / "versions.txt").write_text(result.stdout)
         self._version = result.stdout.splitlines()[0].removeprefix("kansa ")
 
     def config(self) -> str:
         provider, model = self._parse_model_name(self.model_name or "")
-        if provider != "openai" or not model or model == "default":
+        if provider != "openai" or not model or model == "default" or any(c.isspace() for c in model):
             raise ValueError("Use -m openai/<codex-model> for Kansa")
         config = f"""[github]
 owners = ["benchmark"]
@@ -70,7 +198,7 @@ gh_bin = "disabled"
 max_diff_bytes = 0
 [reviewer]
 backend = "codex"
-bin = "codex"
+bin = "counted-codex"
 model = {json.dumps(model)}
 effort = "{self.options.reasoning_effort}"
 adaptive_effort = {json.dumps(self.options.adaptive_effort)}
@@ -80,20 +208,40 @@ timeout_secs = 900
             config += f'judge_model = {json.dumps(self.options.judge_model)}\njudge_effort = "high"\n'
         return config
 
-    async def record_usage(self, environment: BaseEnvironment, context: AgentContext) -> None:
+    async def record_usage(
+        self,
+        environment: BaseEnvironment,
+        context: AgentContext,
+        launched: Counter[str] | None,
+    ) -> None:
         # Usage is optional. Never turn missing accounting data into a billable retry.
         try:
             script = Path(__file__).with_name("codex_usage.cjs")
-            await environment.upload_file(script, f"{WORK}/codex/usage.cjs")
-            result = await self.exec_as_agent(environment, "node usage.cjs", cwd=f"{WORK}/codex")
+            await environment.upload_file(script, f"{WORK}/usage.cjs")
+            result = await self.exec_as_agent(environment, f"node {WORK}/usage.cjs", cwd=f"{WORK}/codex")
             usage = {}
-            for model, inputs, cached, outputs in json.loads(result.stdout):
-                counts = usage.setdefault(model, ModelUsage())
-                counts.n_input_tokens += inputs
-                counts.n_cache_tokens += cached
-                counts.n_output_tokens += outputs
+            report = json.loads(result.stdout)
+            launches = report["launches"]
+            loose = report["loose"]
+            for sessions in (loose, *(launch["sessions"] for launch in launches)):
+                for session in _observed_sessions(sessions):
+                    model, inputs, cached, outputs = session[:4]
+                    counts = usage.setdefault(model, ModelUsage())
+                    counts.n_input_tokens += inputs
+                    counts.n_cache_tokens += cached
+                    counts.n_output_tokens += outputs
             if usage:
                 context.model_usage = usage
+            # Every launch recorded by Kansa must have its own isolated directory
+            # containing only complete rollouts, including exactly one root rollout for that model
+            # and a connected parent chain for every thread-spawned or forked child rollout.
+            complete = (
+                not report["incomplete"]
+                and not loose
+                and bool(launches)
+                and all(_launch_complete(launch) for launch in launches)
+            )
+            if launched and complete and Counter(launch["model"] for launch in launches) == launched:
                 context.n_input_tokens = sum(row.n_input_tokens for row in usage.values())
                 context.n_cache_tokens = sum(row.n_cache_tokens for row in usage.values())
                 context.n_output_tokens = sum(row.n_output_tokens for row in usage.values())
@@ -102,6 +250,8 @@ timeout_secs = 900
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         started = time.monotonic()
+        attempted = False
+        launched: Counter[str] | None = None
         try:
             task = task_coordinates(instruction)
             # The PR base tip is for the grader. Kansa checks the tagged merge base.
@@ -109,20 +259,107 @@ timeout_secs = 900
             key = self._get_env("OPENAI_API_KEY")
             if not key:
                 raise ValueError("Kansa requires OPENAI_API_KEY")
-            await self.exec_as_agent(environment, f"mkdir -m 700 {WORK} && mkdir {WORK}/codex")
+            # Kansa checks the common ancestor, which can still match when the tag moves.
+            tag = f"refs/tags/{BASE_TAG}"
+            head_check = await self.exec_as_agent(
+                environment,
+                f"git --no-replace-objects rev-parse --verify HEAD^{{commit}} "
+                f"&& git --no-replace-objects rev-parse --verify {tag}^{{commit}} "
+                f"&& git rev-parse --show-object-format "
+                f"&& git rev-parse --is-shallow-repository "
+                f"&& git rev-parse --path-format=absolute --git-path objects "
+                f"&& git rev-parse --path-format=absolute --git-path shallow",
+                cwd=REPO_DIR,
+            )
+            meta = head_check.stdout.splitlines()
+            if len(meta) != 6:
+                raise ValueError("Unable to inspect repository snapshot")
+            head_oid, base_oid, obj_format, is_shallow, objects_dir, shallow_file = meta
+            if head_oid != pr["head_sha"]:
+                raise ValueError("PR context does not match repository, head or merge base")
+            if base_oid != pr["merge_base_sha"]:
+                raise ValueError("Task base tag does not match the pinned merge base")
+            if is_shallow not in ("true", "false") or obj_format != "sha1" or any(c in objects_dir for c in ("\n", "\r")):
+                raise ValueError("Unsupported Git object store")
+            replaces = await self.exec_as_agent(
+                environment,
+                "git for-each-ref --format='%(refname) %(objectname)' refs/replace",
+                cwd=REPO_DIR,
+            )
+            verified_replaces = []
+            for line in replaces.stdout.splitlines():
+                parts = line.split(" ")
+                if len(parts) != 2 or not parts[0].startswith("refs/replace/"):
+                    raise ValueError("Unsupported Git replacement ref")
+                orig = parts[0].removeprefix("refs/replace/")
+                repl = parts[1]
+                if not re.fullmatch(r"[0-9a-f]{40}", orig) or not re.fullmatch(r"[0-9a-f]{40}", repl):
+                    raise ValueError("Unsupported Git replacement ref")
+                verified_replaces.append((orig, repl))
+            if verified_replaces and (
+                is_shallow != "true" or len(verified_replaces) != 1 or verified_replaces[0][0] != pr["head_sha"]
+            ):
+                raise ValueError("Git replacement ref is only permitted for the shallow head graft")
+            # Build a private snapshot with only the verified head graft so
+            # later mutations in REPO_DIR cannot alter what Kansa reviews.
+            snapshot = f"{WORK}/repo"
+            setup_cmds = [
+                f"mkdir -m 700 {WORK}",
+                f"mkdir {WORK}/codex",
+                f"git init -q --template= --object-format={shlex.quote(obj_format)} {snapshot}",
+                f"mkdir -p {snapshot}/.git/objects/info",
+                f"printf '%s\\n' {shlex.quote(objects_dir)} > {snapshot}/.git/objects/info/alternates",
+            ]
+            if is_shallow == "true":
+                setup_cmds.append(f"cp {shlex.quote(shallow_file)} {snapshot}/.git/shallow")
+            for orig, repl in verified_replaces:
+                setup_cmds.append(
+                    f"git -C {snapshot} update-ref {shlex.quote(f'refs/replace/{orig}')} {shlex.quote(repl)}"
+                )
+            await self.exec_as_agent(environment, " && ".join(setup_cmds))
+            # Verify the private snapshot's head graft alters only parent pointers to merge_base_sha.
+            for orig, repl in verified_replaces:
+                commits = await self.exec_as_agent(
+                    environment,
+                    f"git --no-replace-objects cat-file -t {orig} "
+                    f"&& git --no-replace-objects cat-file -t {repl} "
+                    f"&& printf '%s\\n' '---ORIG---' "
+                    f"&& git --no-replace-objects cat-file commit {orig} | base64 "
+                    f"&& printf '%s\\n' '---REPL---' "
+                    f"&& git --no-replace-objects cat-file commit {repl} | base64",
+                    cwd=snapshot,
+                )
+                header, sep1, rest = commits.stdout.partition("---ORIG---\n")
+                orig_b64, sep2, repl_b64 = rest.partition("---REPL---\n")
+                types = header.splitlines()
+                if not sep1 or not sep2 or types != ["commit", "commit"]:
+                    raise ValueError("Git replacement ref alters snapshot contents")
+                verify_head_graft(base64.b64decode(orig_b64), base64.b64decode(repl_b64), pr["merge_base_sha"])
+            await self.exec_as_agent(
+                environment,
+                f"git checkout -q --detach {shlex.quote(pr['head_sha'])}",
+                cwd=snapshot,
+            )
             for name, content in (("pr.json", json.dumps(pr)), ("kansa.toml", self.config())):
                 path = self.logs_dir / name
                 path.write_text(content)
                 await environment.upload_file(path, f"{WORK}/{name}")
 
-            await self.exec_as_agent(
+            attempted = True
+            run_result = await self.exec_as_agent(
                 environment,
                 f"""printf '%s\\n' 'web_search = "disabled"' > {WORK}/codex/config.toml && """
-                f"{BINARY} --config {WORK}/kansa.toml check --mode standard --base {BASE_TAG} "
+                f'PATH=/installed-agent:"$PATH" {BINARY} --config {WORK}/kansa.toml check --mode standard --base {shlex.quote(pr["merge_base_sha"])} '
                 f"--repo {shlex.quote(pr['repo'])} --pr-context {WORK}/pr.json --json > {WORK}/decision.json",
-                cwd=REPO_DIR,
-                env={"CODEX_HOME": f"{WORK}/codex", "CODEX_API_KEY": key},
+                cwd=snapshot,
+                env={
+                    "CODEX_HOME": f"{WORK}/codex",
+                    "CODEX_API_KEY": key,
+                    "RUST_LOG": "kansa=info",
+                    "NO_COLOR": "1",
+                },
             )
+            launched = kansa_launches(run_result.stderr or "")
             path = self.logs_dir / "decision.json"
             await environment.download_file(f"{WORK}/decision.json", path)
             decision = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
@@ -130,4 +367,6 @@ timeout_secs = 900
             await write_review(self, environment, task, started, normalize({"comments": rows}))
         except Exception as error:
             raise ReviewInfraError(f"Kansa did not produce a usable review: {error}") from error
-        await self.record_usage(environment, context)
+        finally:
+            if attempted:
+                await self.record_usage(environment, context, launched)

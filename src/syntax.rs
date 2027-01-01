@@ -54,6 +54,8 @@ pub struct Definition {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Reference {
+    /// Zero-based byte offset within the source line, as reported by Tree-sitter.
+    pub column: usize,
     pub name: String,
     pub line: u32,
     pub end: u32,
@@ -289,6 +291,14 @@ fn call_end(mut node: Node<'_>) -> u32 {
 }
 
 impl Facts {
+    pub fn direct_calls(&self) -> std::collections::BTreeSet<(u32, usize)> {
+        self.references
+            .iter()
+            .filter(|r| r.direct)
+            .map(|r| (r.line, r.column))
+            .collect()
+    }
+
     fn visit(
         &mut self,
         cursor: &mut TreeCursor<'_>,
@@ -354,6 +364,7 @@ impl Facts {
             };
             if self.references.len() < limit {
                 self.references.push(Reference {
+                    column: node.start_position().column,
                     name: name.to_owned(),
                     line: node.start_position().row as u32 + 1,
                     end: if call {
