@@ -1477,6 +1477,7 @@ custom_command={cmd}
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn large_pr_review_posts_more_than_ten_comments_unless_max_comments_is_configured() {
     use std::os::unix::fs::PermissionsExt;
