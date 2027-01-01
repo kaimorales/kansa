@@ -121,13 +121,14 @@ pub fn plan_with_source(
                     (Some(a), Some(b)) => a.code != b.code || a.clean != b.clean,
                     _ => true,
                 };
-                let mut record = |masked: MaskedLine, removed: bool| {
+                let mut record = |masked: MaskedLine, old_side: bool| {
                     if !masked.code.is_empty() {
                         rows.push(Row {
                             column: indent + masked.column,
                             path: if removed { old_path } else { path },
-                            number: if removed { before } else { number },
-                            removed,
+                            number,
+                            removed: old_side,
+                            deleted: removed,
                             changed,
                             text: masked.clean,
                             words: words(&masked.code),
@@ -661,7 +662,10 @@ struct Row<'a> {
     column: usize,
     path: &'a str,
     number: u32,
+    // Context hidden by new delimiters is semantically removed, but only
+    // a physical deletion has a valid base citation.
     removed: bool,
+    deleted: bool,
     changed: bool,
     text: String,
     code: String,
@@ -700,7 +704,7 @@ struct Leads(Vec<(u8, Investigation)>);
 
 impl Leads {
     fn ask(&mut self, row: &Row<'_>, name: &'static str, score: u8, question: &str) {
-        self.ask_location(row.path, row.number, row.removed, name, score, question);
+        self.ask_location(row.path, row.number, row.deleted, name, score, question);
     }
 
     fn ask_location(
@@ -1594,6 +1598,14 @@ mod tests {
             tasks.iter().all(|task| task.brief.contains("query.go:9")),
             "{tasks:?}"
         );
+    }
+
+    #[test]
+    fn hidden_context_is_cited_at_head_and_deletions_at_base() {
+        let hidden = "--- a/old.js\n+++ b/cart.js\n@@ -1,3 +1,5 @@\n return {\n+/*\n   total,\n+*/\n }";
+        let deleted = "--- a/old.js\n+++ b/cart.js\n@@ -1,3 +1,2 @@\n return {\n-  total,\n }";
+        assert!(plan(hidden)[0].brief.contains("head location `cart.js:3`"));
+        assert!(plan(deleted)[0].brief.contains("base location `old.js:2`"));
     }
 
     #[test]
