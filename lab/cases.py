@@ -994,6 +994,89 @@ for year in (2023, 2024):
     )
 
 
+def _startup_cases() -> tuple[BenchmarkCase, BenchmarkCase]:
+    header = '''from lifecycle import run
+
+
+async def start(display):
+'''
+    return _scenario(
+        "display_startup", "startup_recovery", "Refresh a departures display when its feed reconnects.",
+        dependency="lifecycle.py",
+        variants=('''async def run(steps):
+    for step in steps:
+        await step()
+''', '''async def run(steps):
+    for step in steps:
+        try:
+            await step()
+        except ConnectionError:
+            continue
+'''),
+        entry="station.py",
+        app='''from startup import start
+
+
+class Display:
+    def __init__(self, feed):
+        self.feed = feed
+        self.text = "Connecting"
+        self.listeners = []
+
+    async def refresh(self):
+        if self.feed is None:
+            raise ConnectionError()
+        self.text = self.feed
+
+    async def subscribe(self):
+        self.listeners.append(self.refresh)
+
+    async def connect(self, feed):
+        self.feed = feed
+        for listener in self.listeners:
+            await listener()
+
+
+async def open_station(feed=None):
+    """Show live departures as soon as a feed is available."""
+    display = Display(feed)
+    try:
+        await start(display)
+    except ConnectionError:
+        pass
+    return display
+''',
+        path="startup.py",
+        before=header + '''    await display.subscribe()
+    await run([display.refresh])
+''',
+        after=header + '''    steps = [display.refresh]
+    steps.append(display.subscribe)
+    await run(steps)
+''',
+        message="Use the startup runner for both display steps",
+        assertion='''import asyncio
+from station import open_station
+
+
+async def check():
+    for initial in ("East", None):
+        display = await open_station(initial)
+        assert display.text == (initial or "Connecting")
+        for update in ("West", "North"):
+            await display.connect(update)
+            assert display.text == update, (initial, display.text, update)
+
+
+asyncio.run(check())
+''',
+        start_line=5,
+        concepts=(("refresh", "connectionerror", "offline", "disconnected"),
+                  ("subscri", "listener", "register"),
+                  ("skip", "never", "abort", "stop", "prevent", "before", "without", "not run")),
+    )
+
+
 def _bulletin_cases() -> tuple[BenchmarkCase, BenchmarkCase]:
     return _scenario(
         "bulletin_delivery", "nested_dispatch", "Deliver all sections of a rolling bulletin.",
@@ -1929,6 +2012,7 @@ CASES: tuple[BenchmarkCase, ...] = (
     *_edition_cases(),
     *_calendar_cases(),
     *_bulletin_cases(),
+    *_startup_cases(),
 )
 
 
