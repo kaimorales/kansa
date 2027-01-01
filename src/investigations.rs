@@ -226,6 +226,8 @@ enum StringStyle {
     Dart,
     Java,
     Kotlin,
+    Swift,
+    Scala,
     Rust,
     Other,
 }
@@ -275,6 +277,8 @@ fn comment_style(path: &str) -> CommentStyle {
             "dart" => StringStyle::Dart,
             "java" => StringStyle::Java,
             "kt" | "kts" => StringStyle::Kotlin,
+            "swift" => StringStyle::Swift,
+            "scala" => StringStyle::Scala,
             "rs" => StringStyle::Rust,
             _ => StringStyle::Other,
         },
@@ -449,6 +453,8 @@ enum MultilineQuote {
     Dart { quote: char, raw: bool },
     Java,
     Kotlin,
+    Swift { hashes: usize },
+    Scala { interpolated: bool },
     Rust,
     RustRaw { hashes: usize },
 }
@@ -461,6 +467,12 @@ impl MultilineQuote {
             StringStyle::Go if quote == '`' => Some(Self::GoRaw),
             StringStyle::Java if rest.trim_end() == "\"\"\"" => Some(Self::Java),
             StringStyle::Kotlin if rest.starts_with("\"\"\"") => Some(Self::Kotlin),
+            StringStyle::Swift if rest.trim_end() == "\"\"\"" => Some(Self::Swift {
+                hashes: prefix.len() - prefix.trim_end_matches('#').len(),
+            }),
+            StringStyle::Scala if rest.starts_with("\"\"\"") => Some(Self::Scala {
+                interpolated: prefix.ends_with(word),
+            }),
             StringStyle::Dart if rest.starts_with("'''") || rest.starts_with("\"\"\"") => {
                 let raw = prefix.strip_suffix('r').is_some_and(|s| !s.ends_with(word));
                 Some(Self::Dart { quote, raw })
@@ -489,7 +501,10 @@ impl MultilineQuote {
         // interpolation even when a backslash precedes the dollar sign.
         let template = matches!(
             self,
-            Self::Template | Self::Dart { raw: false, .. } | Self::Kotlin
+            Self::Template
+                | Self::Dart { raw: false, .. }
+                | Self::Kotlin
+                | Self::Scala { interpolated: true }
         );
         let escapes = matches!(
             self,
@@ -498,11 +513,29 @@ impl MultilineQuote {
         let (quote, suffix, count) = match self {
             Self::Template | Self::GoRaw => ('`', '`', 0),
             Self::Dart { quote, .. } => (quote, quote, 2),
-            Self::Java | Self::Kotlin => ('"', '"', 2),
+            Self::Java | Self::Kotlin | Self::Scala { .. } | Self::Swift { .. } => ('"', '"', 2),
             Self::Rust => ('"', '"', 0),
             Self::RustRaw { hashes } => ('"', '#', hashes),
         };
         while let Some((_, c)) = chars.next() {
+            if let Self::Swift { hashes } = self {
+                if c == '\\' {
+                    if (0..hashes).all(|_| chars.next_if(|(_, x)| *x == '#').is_some()) {
+                        if matches!(chars.peek(), Some((_, '('))) {
+                            interpolations.push((self, 0));
+                            return None;
+                        }
+                        chars.next();
+                    }
+                    continue;
+                }
+            }
+            if matches!(self, Self::Scala { interpolated: true })
+                && c == '$'
+                && chars.next_if(|(_, x)| *x == '$').is_some()
+            {
+                continue;
+            }
             if escapes && c == '\\' {
                 chars.next();
             } else if template && c == '$' && matches!(chars.peek(), Some((_, '{'))) {
@@ -513,8 +546,13 @@ impl MultilineQuote {
             } else if c == quote
                 && (0..count).all(|_| chars.next_if(|(_, x)| *x == suffix).is_some())
             {
-                // The last three quotes of a Kotlin quote run close the string.
-                if matches!(self, Self::Kotlin) {
+                if let Self::Swift { hashes } = self {
+                    if !(0..hashes).all(|_| chars.next_if(|(_, x)| *x == '#').is_some()) {
+                        continue;
+                    }
+                }
+                // Kotlin and Scala close at the last three quotes in a run.
+                if matches!(self, Self::Kotlin | Self::Scala { .. }) {
                     while chars.next_if(|(_, x)| *x == '"').is_some() {}
                 }
                 return None;
@@ -533,7 +571,7 @@ pub(crate) struct CodeMask {
     js_after_keyword: bool,
     // Each open parenthesis records whether it introduces a control condition.
     js_parens: Vec<bool>,
-    // Brace depth for each active interpolation, including nested templates.
+    // Delimiter depth for each active interpolation, including nested templates.
     interpolations: Vec<(MultilineQuote, usize)>,
 }
 
@@ -704,7 +742,11 @@ impl CodeMask {
                 {
                     if matches!(
                         literal,
-                        MultilineQuote::Dart { .. } | MultilineQuote::Java | MultilineQuote::Kotlin
+                        MultilineQuote::Dart { .. }
+                            | MultilineQuote::Java
+                            | MultilineQuote::Kotlin
+                            | MultilineQuote::Scala { .. }
+                            | MultilineQuote::Swift { .. }
                     ) {
                         chars.nth(1); // Consume the two remaining opening quotes.
                     }
@@ -727,10 +769,14 @@ impl CodeMask {
                 }
             } else {
                 code.push(c);
-                if let Some((_, depth)) = self.interpolations.last_mut() {
-                    if c == '{' {
+                if let Some((literal, depth)) = self.interpolations.last_mut() {
+                    let (open, close) = match literal {
+                        MultilineQuote::Swift { .. } => ('(', ')'),
+                        _ => ('{', '}'),
+                    };
+                    if c == open {
                         *depth += 1;
-                    } else if c == '}' {
+                    } else if c == close {
                         *depth -= 1;
                         if *depth == 0 {
                             let (literal, _) = self.interpolations.pop().unwrap();
@@ -1300,10 +1346,12 @@ mod tests {
     }
 
     #[test]
-    fn java_text_blocks_and_kotlin_raw_strings_keep_globs_opaque() {
+    fn multiline_text_blocks_keep_globs_opaque() {
         for (path, open) in [
             ("Main.java", "String assets = \"\"\""),
             ("Main.kt", "val assets = \"\"\""),
+            ("Main.swift", "let assets = \"\"\""),
+            ("Main.scala", "val assets = \"\"\""),
         ] {
             let mut mask = CodeMask::new(path);
             mask.line(open);
@@ -1335,6 +1383,41 @@ mod tests {
         assert_eq!(kotlin.line("\\\"\"\"; run();").code, "; run();");
         kotlin.line("val quoted = \"\"\"");
         assert_eq!(kotlin.line("\"word\"\"\"\"; run();").code, "; run();");
+    }
+
+    #[test]
+    fn swift_multiline_literals_use_matching_hashes_for_escapes_and_closers() {
+        let mut mask = CodeMask::new("Main.swift");
+        for hashes in ["", "#", "##"] {
+            mask.line(&format!("let text = {hashes}\"\"\""));
+            assert!(mask.line(&format!("\\{hashes}\"\"\"")).code.is_empty());
+            if !hashes.is_empty() {
+                assert!(mask.line("\"\"\" \\(fake())").code.is_empty());
+            }
+            let expr = mask.line(&format!(
+                "example() \\{hashes}(retry(parse(data))) assets/*.png"
+            ));
+            assert!(expr.code.contains("retry(parse(data))"));
+            assert!(!expr.code.contains("example"));
+            mask.line(&format!("\"\"\"{hashes}"));
+            assert_eq!(mask.line("run()").code, "run()");
+        }
+    }
+
+    #[test]
+    fn scala_only_interpolates_prefixed_text() {
+        for (prefix, visible) in [("", false), ("s", true), ("raw", true)] {
+            let mut mask = CodeMask::new("Main.scala");
+            mask.line(&format!("val text = {prefix}\"\"\""));
+            let expr = mask.line("example() ${retry(parse(data))} assets/*.png");
+            assert_eq!(
+                expr.code.contains("retry(parse(data))"),
+                visible,
+                "{prefix}"
+            );
+            assert!(!expr.code.contains("example"));
+            assert_eq!(mask.line("\\\"\"\"\"; run()").code, "; run()");
+        }
     }
 
     #[test]
