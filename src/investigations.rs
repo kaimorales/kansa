@@ -113,30 +113,31 @@ pub(crate) fn production(path: &str) -> bool {
             .any(|suffix| name.ends_with(suffix))
 }
 
-fn comment_style(path: &str) -> (bool, bool) {
+fn comment_style(path: &str) -> (bool, bool, bool) {
     let ext = path
         .rsplit_once('.')
         .map_or("", |(_, e)| e)
         .to_ascii_lowercase();
     let hash = matches!(ext.as_str(), "py" | "pyw" | "rb" | "ex" | "php");
-    let slash = !matches!(ext.as_str(), "py" | "pyw" | "rb" | "ex" | "sql" | "html");
-    (hash, slash)
+    let line_slash = !matches!(ext.as_str(), "py" | "pyw" | "rb" | "ex" | "sql" | "html");
+    let block_slash = !matches!(ext.as_str(), "py" | "pyw" | "rb" | "ex" | "html");
+    (hash, line_slash, block_slash)
 }
 
 // Mask literal contents and comments before matching. No patch text except a
 // bounded, plain relative location goes into the specialist's instructions.
 pub(crate) fn code_only(text: &str, python: bool) -> (&str, String) {
-    code_only_styled(text, python, !python)
+    code_only_styled(text, true, !python, !python)
 }
 
 fn code_only_for<'a>(text: &'a str, path: &str) -> (&'a str, String) {
-    let (hash, slash) = comment_style(path);
-    code_only_styled(text, hash, slash)
+    let (hash, line_slash, block_slash) = comment_style(path);
+    code_only_styled(text, hash, line_slash, block_slash)
 }
 
-fn code_only_styled(text: &str, hash: bool, slash: bool) -> (&str, String) {
+fn code_only_styled(text: &str, hash: bool, line_slash: bool, block_slash: bool) -> (&str, String) {
     if ["-- ", "<!--"].iter().any(|s| text.starts_with(s))
-        || (slash && (text == "*" || ["* ", "/*", "*/"].iter().any(|s| text.starts_with(s))))
+        || (block_slash && (text == "*" || ["* ", "/*", "*/"].iter().any(|s| text.starts_with(s))))
     {
         return ("", String::new());
     }
@@ -144,7 +145,10 @@ fn code_only_styled(text: &str, hash: bool, slash: bool) -> (&str, String) {
     let mut chars = text.char_indices().peekable();
     let mut end = text.len();
     while let Some((i, c)) = chars.next() {
-        if (hash && c == '#') || (slash && c == '/' && matches!(chars.peek(), Some((_, '/' | '*'))))
+        if (hash && c == '#')
+            || (c == '/'
+                && ((line_slash && matches!(chars.peek(), Some((_, '/'))))
+                    || (block_slash && matches!(chars.peek(), Some((_, '*'))))))
         {
             end = i;
             break;
@@ -721,12 +725,18 @@ mod tests {
             assert!(super::plan(moved, &DirectCalls::new(), &[bad]).is_empty());
         }
 
-        // JS private fields are retained while block comment closers are ignored.
+        // JS private fields are retained while block comment closers and SQL block comments are ignored.
         assert_eq!(
             super::code_only_for("return this.#transport.connect(cb, opts)", "lib/client.js").0,
             "return this.#transport.connect(cb, opts)"
         );
         assert!(super::code_only_for("*/", "lib/client.js").0.is_empty());
         assert!(super::code_only_for("*", "lib/client.js").0.is_empty());
+        assert!(
+            super::code_only_for("/* retry(parse(value)) */", "queries.sql")
+                .0
+                .is_empty()
+        );
+        assert!(super::code_only("# parcel('pack')", false).0.is_empty());
     }
 }

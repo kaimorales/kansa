@@ -482,7 +482,14 @@ impl Facts {
                         callable,
                         nested: in_callable,
                         body_hash: if callable && !in_callable {
-                            callable_hash(node, source)
+                            let hash_node = if kind == "function_definition" {
+                                node.parent()
+                                    .filter(|p| p.kind() == "decorated_definition")
+                                    .unwrap_or(node)
+                            } else {
+                                node
+                            };
+                            callable_hash(hash_node, source)
                         } else {
                             0
                         },

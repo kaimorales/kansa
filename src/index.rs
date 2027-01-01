@@ -183,7 +183,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v9:{}:{}", self.grammar, self.oid)
+        format!("v10:{}:{}", self.grammar, self.oid)
     }
 }
 pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, usize)>>;
@@ -497,12 +497,12 @@ fn find_siblings(
     if start.elapsed() >= MAX_TIME {
         return Vec::new();
     }
-    let old_by_path: HashMap<&str, &Facts> = files
+    let old_by_path: HashMap<&str, (&str, &Facts)> = files
         .iter()
         .enumerate()
         .skip(heads)
         .take(base_end.saturating_sub(heads))
-        .filter_map(|(k, file)| Some((file.path.as_str(), facts.get(k)?.as_ref()?)))
+        .filter_map(|(k, file)| Some((file.path.as_str(), (file.grammar, facts.get(k)?.as_ref()?))))
         .collect();
     struct Source<'a> {
         path: &'a str,
@@ -521,10 +521,11 @@ fn find_siblings(
         if contracts::is_test(src) || is_non_runtime(src) {
             continue;
         }
-        let Some(&old_f) = old_by_path.get(diff.previous_path(src)) else {
+        let Some(&(old_grammar, old_f)) = old_by_path.get(diff.previous_path(src)) else {
             continue;
         };
-        if f.definitions.len() >= syntax::MAX_DEFINITIONS
+        if old_grammar != file.grammar
+            || f.definitions.len() >= syntax::MAX_DEFINITIONS
             || old_f.definitions.len() >= syntax::MAX_DEFINITIONS
         {
             continue;
@@ -825,9 +826,7 @@ pub fn inspect(
             let prev = diff.previous_path(s);
             if removed.len() < 64
                 && syntax::language(prev).is_some()
-                && (diff.edited.contains_key(s.as_str())
-                    || diff.removed.contains_key(prev)
-                    || (compare_base && diff.insertion_sites.contains_key(prev)))
+                && (diff.insertion_sites.contains_key(prev) || diff.removed.contains_key(prev))
                 && seen.insert(prev)
             {
                 removed.push(prev);
@@ -1838,5 +1837,49 @@ mod tests {
             "{:?}",
             ev.siblings
         );
+
+        // Python decorator changes on two methods -> detected!
+        git(dir, &["reset", "--hard", &edge_base]);
+        fs::write(
+            dir.join("lib/py_trail.py"),
+            "class PyClient:\n    @cache\n    def connect(self, x):\n        y = x + 1\n        return y\n    @cache\n    def query(self, s):\n        t = s.strip()\n        return t\n",
+        )
+        .unwrap();
+        git(dir, &["commit", "-am", "add decorators in python"]);
+        let diff = DiffMap::parse(&git(dir, &["diff", &format!("{edge_base}...HEAD")]));
+        let ev = inspect(
+            "git",
+            dir,
+            cache.path(),
+            diff.changed_files(),
+            Some((&diff, &edge_base)),
+            false,
+        )
+        .unwrap();
+        assert!(
+            ev.siblings
+                .iter()
+                .any(|s| s.source == "lib/py_trail.py" && s.shared == ["connect", "query"]),
+            "{:?}",
+            ev.siblings
+        );
+
+        // Cross-grammar rename (.js -> .ts) with comment-only edit -> 0 siblings.
+        git(dir, &["reset", "--hard", &edge_base]);
+        fs::remove_file(dir.join("lib/alternate.js")).unwrap();
+        fs::write(dir.join("lib/alternate.ts"), format!("// header\n{alt_js}")).unwrap();
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-am", "rename js to ts with comment"]);
+        let diff = DiffMap::parse(&git(dir, &["diff", "-M", &format!("{edge_base}...HEAD")]));
+        let ev = inspect(
+            "git",
+            dir,
+            cache.path(),
+            diff.changed_files(),
+            Some((&diff, &edge_base)),
+            false,
+        )
+        .unwrap();
+        assert!(ev.siblings.is_empty(), "{:?}", ev.siblings);
     }
 }
