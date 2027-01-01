@@ -218,69 +218,120 @@ pub(super) fn find(
     ]);
     let start = Instant::now();
     let hits = git.read(&args)?;
-    // Git groups hits by file and line. Keep only the current file's bounded
-    // prefix, advancing over intervening lines once to recover comment depth.
     let rows: Vec<_> = super::grep_rows(&hits)
         .filter(|(path, _, _)| !targets.contains(path))
         .collect();
+    // Allocate the bounded HEAD reads in the same order as the directory
+    // preference below. Keep Git's file and line order for equal scores.
+    let mut groups: Vec<_> = rows
+        .chunk_by(|a, b| a.0 == b.0)
+        .map(|group| {
+            let parent = Path::new(group[0].0).parent();
+            let nearby = targets.iter().any(|t| Path::new(t).parent() == parent);
+            (nearby, group)
+        })
+        .collect();
+    groups.sort_by_key(|(nearby, _)| !nearby);
+
+    let highest = (
+        true,
+        names.iter().map(String::len).max().unwrap_or_default(),
+    );
+    let score = |code: &str, snippet: &str, names: &BTreeSet<String>| {
+        let declared = declaration(code);
+        let is_override = words(code).any(|(w, _)| w == "override");
+        words(code)
+            .filter(|(word, _)| {
+                names.contains(*word)
+                    && snippet.contains(*word)
+                    && (declared != Some(*word) || is_override)
+            })
+            .map(|(word, tail)| (tail.trim_start().starts_with('('), word.len()))
+            .max()
+    };
+    let mut files_left = 32;
+    let mut bytes_left = 512 * 1024;
     let mut candidates = Vec::new();
-    for group in rows.chunk_by(|a, b| a.0 == b.0) {
+    let mut nearby_rows = 0;
+    let mut perfect_rows = 0;
+    for (nearby, group) in groups {
+        if (!nearby && nearby_rows >= 12) || perfect_rows >= 12 {
+            break;
+        }
         let path = group[0].0;
-        let mut mask = CodeMask::new(path);
-        let source = if mask.has_block_comments() {
+        let mask = CodeMask::new(path);
+        let mut pending = Vec::new();
+        let mut snippets = Vec::new();
+        let mut best = 0;
+        let before = candidates.len();
+        for &(_, number, text) in group {
+            let prefix = format!("{path}:{number}:");
+            let snippet = clipped(text.trim(), 170usize.saturating_sub(prefix.chars().count()));
+            if !names.iter().any(|name| snippet.contains(name)) {
+                continue;
+            }
+            if number > 1 && mask.has_block_comments() {
+                pending.push((path, number, text));
+                snippets.push(snippet);
+                continue;
+            }
+            // A first-line hit has no preceding comment state to recover.
+            let line = if mask.has_block_comments() {
+                text
+            } else {
+                &snippet
+            };
+            let code = code_only_for(line, path).code;
+            if let Some(rank) = score(&code, &snippet, names) {
+                best += usize::from(rank == highest);
+                candidates.push((
+                    std::cmp::Reverse((nearby, rank)),
+                    path,
+                    format!("{prefix}{snippet}"),
+                ));
+                if best == 2 {
+                    break;
+                }
+            }
+        }
+        if !pending.is_empty() && files_left > 0 && bytes_left > 0 {
             let remaining = Duration::from_secs(20).saturating_sub(start.elapsed());
             if remaining.is_zero() {
                 break;
             }
-            let Ok((source, _)) =
-                git.read_with_timeout(&["cat-file", "blob", &format!("HEAD:{path}")], remaining)
-            else {
-                continue;
-            };
-            Some(source)
-        } else {
-            None
-        };
-        let mut masked = source
-            .as_deref()
-            .map(|file| file.lines().map(|line| mask.line(line).code).enumerate());
-        for &(_, number, text) in group {
-            let prefix = format!("{path}:{number}:");
-            let snippet = clipped(text.trim(), 170usize.saturating_sub(prefix.chars().count()));
-            let code = if let Some(lines) = &mut masked {
-                // find visits every intervening line. A hit beyond the bounded
-                // prefix has unknown comment state, so leave it out.
-                let Some((_, code)) = lines.find(|(i, _)| *i + 1 == number as usize) else {
-                    break;
-                };
-                code
-            } else {
-                code_only_for(&snippet, path).code
-            };
-            let declared = declaration(&code);
-            let is_override = words(&code).any(|(w, _)| w == "override");
-            // Prefer an invocation or subclass override, then the more specific name.
-            // Stable sort preserves Git's file and line order for equally ranked matches.
-            let Some(score) = words(&code)
-                .filter(|(word, _)| {
-                    names.contains(*word)
-                        && snippet.contains(*word)
-                        && (declared != Some(*word) || is_override)
-                })
-                .map(|(word, tail)| (tail.trim_start().starts_with('('), word.len()))
-                .max()
-            else {
-                continue;
-            };
-            let nearby = targets
-                .iter()
-                .any(|t| Path::new(t).parent() == Path::new(path).parent());
-            candidates.push((
-                std::cmp::Reverse((nearby, score)),
-                path,
-                format!("{prefix}{snippet}"),
-            ));
+            files_left -= 1;
+            let names = names.clone();
+            let mut perfect = best;
+            let matches = super::commands::scan_head(
+                git,
+                &pending,
+                mask,
+                move |matches: &mut Vec<_>, index, line| {
+                    let snippet = &snippets[index];
+                    if let Some(rank) = score(&line.code, snippet, &names) {
+                        matches.push((index, rank, snippet.clone()));
+                        perfect += usize::from(rank == highest);
+                    }
+                    perfect == 2
+                },
+                remaining,
+                &mut bytes_left,
+            )
+            .unwrap_or_default();
+            for (index, rank, snippet) in matches {
+                let number = pending[index].1;
+                best += usize::from(rank == highest);
+                candidates.push((
+                    std::cmp::Reverse((nearby, rank)),
+                    path,
+                    format!("{path}:{number}:{snippet}"),
+                ));
+            }
         }
+        if nearby {
+            nearby_rows += (candidates.len() - before).min(2);
+        }
+        perfect_rows += best;
     }
     candidates.sort_by_key(|c| c.0);
     let mut counts = BTreeMap::new();
@@ -360,6 +411,100 @@ mod tests {
                 "Subtotal".to_owned(),
                 "makeCart".to_owned()
             ])
+        );
+    }
+
+    fn commit_files(git: &Repo<'_>) {
+        git.read(&["add", "."]).unwrap();
+        git.read(&[
+            "-c",
+            "user.name=Sample",
+            "-c",
+            "user.email=sample@example.com",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            "Add callers",
+        ])
+        .unwrap();
+    }
+
+    #[test]
+    fn source_bytes_are_shared_and_two_top_calls_stop_the_stream() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        for i in 0..5 {
+            // Reading through these late hits would consume the entire budget.
+            std::fs::write(
+                git.dir.join(format!("a{i}.ts")),
+                format!(
+                    "// job\nRunner();\nRunner();\n// {}\n// Runner();\n",
+                    "x".repeat(120 * 1024)
+                ),
+            )
+            .unwrap();
+            // These intervening comments really do have to be scanned.
+            std::fs::write(
+                git.dir.join(format!("c{i}.ts")),
+                format!("/* {}\nRunner();\n*/\n", "x".repeat(120 * 1024)),
+            )
+            .unwrap();
+        }
+        std::fs::write(git.dir.join("b.ts"), "// real\nRunner();\n").unwrap();
+        std::fs::write(git.dir.join("d.ts"), "// beyond budget\nRunner();\n").unwrap();
+        commit_files(&git);
+        let names = BTreeSet::from(["Runner".to_owned()]);
+        let rows = find(&git, &["index.ts"], &names).unwrap();
+        assert_eq!(rows.len(), 11, "{rows:?}");
+        assert_eq!(rows.last().unwrap(), "b.ts:2:Runner();");
+    }
+
+    #[test]
+    fn bounded_source_reads_prefer_nearby_callers_and_preserve_direct_hits() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        for dir in ["apps", "src"] {
+            std::fs::create_dir(git.dir.join(dir)).unwrap();
+        }
+        // Exhaust the file cap on distant matches that need comment state.
+        for i in 0..40 {
+            std::fs::write(
+                git.dir.join(format!("apps/{i:02}.ts")),
+                "/* example\nCheckout();\n*/\n",
+            )
+            .unwrap();
+            // First-line and invisible hits must not take a blob slot.
+            std::fs::write(
+                git.dir.join(format!("src/{i:02}.ts")),
+                format!("// Checkout();\n{}Checkout();\n", "x ".repeat(100)),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            git.dir.join("src/view.ts"),
+            "import { Checkout } from './model';\nCheckout();\nCheckout();\n",
+        )
+        .unwrap();
+        std::fs::write(git.dir.join("apps/z.ts"), "Checkout();\nCheckout();\n").unwrap();
+        commit_files(&git);
+        let names = BTreeSet::from(["Checkout".to_owned()]);
+        assert_eq!(
+            find(&git, &["src/model.ts"], &names).unwrap(),
+            [
+                "src/view.ts:2:Checkout();",
+                "src/view.ts:3:Checkout();",
+                "apps/z.ts:1:Checkout();",
+            ]
         );
     }
 

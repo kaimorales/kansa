@@ -41,17 +41,18 @@ fn change<'a>(old: &str, new: &'a str) -> Option<Invocation<'a>> {
     (old.strip_prefix(before) == Some(tail)).then_some(Invocation { tool, verb, option })
 }
 
-// Verify each hit as we reach it, charging even the bytes buffered past
-// the first real call. A failed capture leaves no budget for more reads.
-fn head_match(
+// Scan the committed lines once, until the visitor has enough evidence or
+// the last hit is reached. Charge buffered bytes even when stopping early.
+pub(super) fn scan_head<T: Default + Send + 'static>(
     git: &Repo<'_>,
     group: &[(&str, u32, &str)],
     mut mask: CodeMask,
-    matches_call: impl Fn(MaskedLine) -> bool + Send + 'static,
+    mut visit: impl FnMut(&mut T, usize, MaskedLine) -> bool + Send + 'static,
     timeout: Duration,
     bytes_left: &mut usize,
-) -> Option<usize> {
-    let limit = std::mem::take(bytes_left);
+) -> Option<T> {
+    let budget = std::mem::take(bytes_left);
+    let limit = budget.min(128 * 1024);
     if limit == 0 {
         return None;
     }
@@ -74,7 +75,7 @@ fn head_match(
             let mut reader = BufReader::with_capacity(512, input.take(limit as u64));
             let mut bytes = Vec::new();
             let mut stopped = true;
-            let mut matched = None;
+            let mut matched = T::default();
             let mut candidate = 0;
             for number in 1.. {
                 bytes.clear();
@@ -89,8 +90,7 @@ fn head_match(
                 let line = String::from_utf8_lossy(&bytes);
                 let masked = mask.line(line.trim_end_matches(['\r', '\n']));
                 if number == targets[candidate] {
-                    if matches_call(masked) {
-                        matched = Some(candidate);
+                    if visit(&mut matched, candidate, masked) {
                         break;
                     }
                     candidate += 1;
@@ -103,8 +103,8 @@ fn head_match(
         },
     )
     .ok()?;
-    *bytes_left = remaining;
-    matched.filter(|_| stopped || status.success())
+    *bytes_left = budget - limit + remaining;
+    (stopped || status.success()).then_some(matched)
 }
 
 fn shell(path: &str) -> bool {
@@ -213,14 +213,19 @@ pub(super) fn find(git: &Repo<'_>, diff: &str, paths: &[String]) -> Option<Strin
             let Some(remaining) = budget.checked_sub(start.elapsed()) else {
                 break;
             };
-            head_match(
+            let matches_call = matches_call.clone();
+            scan_head(
                 git,
                 group,
                 mask,
-                matches_call.clone(),
+                move |matched: &mut Option<_>, index, line| {
+                    *matched = matches_call(line).then_some(index);
+                    matched.is_some()
+                },
                 remaining,
                 &mut bytes_left,
             )
+            .flatten()
         } else {
             group
                 .iter()
