@@ -368,6 +368,8 @@ Kansa treats a review as clean only when the final reviewer returns `approve` wi
 
 Low confidence, duplicates, missing source, unmatched quotes and the comment limit can all cause Kansa to withhold a finding. A comment about an unchanged caller can appear in the summary. If a line doesn't exist and the quote has no exact match, Kansa removes the line reference.
 
+GitHub delivery also has a size limit, even on uncapped reviews. Kansa budgets 65,535 bytes for the review body and for each inline comment separately. Findings outside the diff share the body budget in severity and confidence order. If one doesn't fit, Kansa marks it as withheld, tries the remaining findings and leaves it eligible for the next review. If none fit, delivery fails. A dry run shows these exclusions. Local `kansa check` has no GitHub size limit.
+
 Kansa remembers a fingerprint of the previous review's eligible findings. Matching uses the file, source line, nearby context, title and severity. A uniquely identified repeated line can move. An intervening clean review clears the fingerprints. Ambiguous or short lines are intentionally excluded from this suppression, and reworded findings can still repeat. Set `suppress_repeats = false` to disable it.
 
 GitHub receives a `COMMENT` review tied to a commit ID. Kansa checks the active GitHub CLI account when matching a review marker. A final state check reduces stale submissions but cannot prevent a push in the interval between the check and GitHub processing the request.
