@@ -183,7 +183,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v10:{}:{}", self.grammar, self.oid)
+        format!("v11:{}:{}", self.grammar, self.oid)
     }
 }
 pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, usize)>>;
@@ -417,6 +417,23 @@ fn is_generic_symbol(name: &str) -> bool {
             | "stop"
             | "open"
             | "close"
+            | "Start"
+            | "Stop"
+            | "Open"
+            | "Close"
+            | "Init"
+            | "Setup"
+            | "Teardown"
+            | "Clone"
+            | "Default"
+            | "Render"
+            | "Dispose"
+            | "Destroy"
+            | "Main"
+            | "String"
+            | "Equal"
+            | "Equals"
+            | "HashCode"
     )
 }
 
@@ -472,10 +489,14 @@ fn nearby_sibling(src: &str, sib: &str) -> bool {
     !pa.is_empty() && pa == pb
 }
 
+fn runtime_callable(d: &syntax::Definition) -> bool {
+    d.callable && !d.nested && !d.test_only && d.name.len() >= 4 && !is_generic_symbol(&d.name)
+}
+
 fn callable_hashes(facts: &Facts) -> BTreeMap<&str, Vec<u64>> {
     let mut map = BTreeMap::<&str, Vec<u64>>::new();
     for d in &facts.definitions {
-        if d.callable && !d.nested && d.name.len() >= 4 && !is_generic_symbol(&d.name) {
+        if runtime_callable(d) {
             map.entry(d.name.as_str()).or_default().push(d.body_hash);
         }
     }
@@ -521,28 +542,40 @@ fn find_siblings(
         if contracts::is_test(src) || is_non_runtime(src) {
             continue;
         }
-        let Some(&(old_grammar, old_f)) = old_by_path.get(diff.previous_path(src)) else {
-            continue;
-        };
-        if old_grammar != file.grammar
-            || f.definitions.len() >= syntax::MAX_DEFINITIONS
-            || old_f.definitions.len() >= syntax::MAX_DEFINITIONS
-        {
+        if f.definitions.len() >= syntax::MAX_DEFINITIONS {
             continue;
         }
+        let old_hashes = match old_by_path.get(diff.previous_path(src)) {
+            Some(&(grammar, old))
+                if grammar == file.grammar && old.definitions.len() < syntax::MAX_DEFINITIONS =>
+            {
+                callable_hashes(old)
+            }
+            None if diff.added.contains(src) => BTreeMap::new(),
+            _ => continue,
+        };
         let new_hashes = callable_hashes(f);
-        let old_hashes = callable_hashes(old_f);
-        let edited: BTreeSet<&str> = new_hashes
-            .keys()
-            .chain(old_hashes.keys())
-            .copied()
-            .filter(|name| new_hashes.get(name) != old_hashes.get(name))
-            .collect();
-        if edited.len() >= 2 {
+        // Require two shared edits on the same side. A rename alone can
+        // match both the old and new spelling in a compatibility layer.
+        let changed_names = |side: &BTreeMap<_, _>, other: &BTreeMap<_, _>| {
+            side.iter()
+                .filter_map(|(&name, hashes)| (other.get(name) != Some(hashes)).then_some(name))
+                .collect::<BTreeSet<&str>>()
+        };
+        let after = changed_names(&new_hashes, &old_hashes);
+        let before = changed_names(&old_hashes, &new_hashes);
+        if before.len() >= 2 && before != after {
             sources.push(Source {
                 path: src,
                 lang: family(file.grammar),
-                edited,
+                edited: before,
+            });
+        }
+        if after.len() >= 2 {
+            sources.push(Source {
+                path: src,
+                lang: family(file.grammar),
+                edited: after,
             });
         }
     }
@@ -570,7 +603,7 @@ fn find_siblings(
         }
         let mut other_defs = HashMap::<&str, u32>::new();
         for d in &other.definitions {
-            if d.callable && !d.nested && d.name.len() >= 4 && !is_generic_symbol(&d.name) {
+            if runtime_callable(d) {
                 other_defs
                     .entry(d.name.as_str())
                     .and_modify(|line| *line = (*line).min(d.start))
@@ -822,11 +855,13 @@ pub fn inspect(
                 removed.push(s.as_str());
             }
         }
+        let eligible: BTreeSet<_> = files[..heads].iter().map(|f| f.path.as_str()).collect();
         for s in paths {
             let prev = diff.previous_path(s);
             if removed.len() < 64
                 && syntax::language(prev).is_some()
-                && (diff.insertion_sites.contains_key(prev) || diff.removed.contains_key(prev))
+                && (diff.removed.contains_key(prev)
+                    || (eligible.contains(s.as_str()) && diff.insertion_sites.contains_key(prev)))
                 && seen.insert(prev)
             {
                 removed.push(prev);
@@ -1404,6 +1439,157 @@ mod tests {
             "{evidence}"
         );
         assert!(!evidence.contains("unrelated.py"), "{evidence}");
+    }
+
+    #[test]
+    fn ignored_insertions_leave_room_for_eligible_base_files() {
+        let repo = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        git(dir, &["init", "-b", "main"]);
+        fs::create_dir(dir.join("dist")).unwrap();
+        let client = "function connect() {\n}\nfunction query() {\n}\n";
+        for path in ["client.js", "native.js"] {
+            fs::write(dir.join(path), client).unwrap();
+        }
+        for i in 0..64 {
+            fs::write(dir.join(format!("dist/{i}.js")), "run();\n").unwrap();
+        }
+        git(dir, &["add", "-f", "."]);
+        git(dir, &["commit", "-m", "initial"]);
+        for i in 0..64 {
+            fs::write(dir.join(format!("dist/{i}.js")), "run();\nmore();\n").unwrap();
+        }
+        fs::write(
+            dir.join("client.js"),
+            client.replace("{\n", "{\n  trace();\n"),
+        )
+        .unwrap();
+        git(dir, &["commit", "-am", "insertions only"]);
+        let diff = DiffMap::parse(&git(dir, &["diff", "HEAD^", "HEAD"]));
+        assert!(diff.removed.is_empty());
+        assert_eq!(diff.insertion_sites.len(), 65);
+        // Put all the ignored paths ahead of the runtime change.
+        let mut paths = diff.changed_files().to_vec();
+        paths.sort_by_key(|p| !p.starts_with("dist/"));
+        let ev = inspect(
+            "git",
+            dir,
+            cache.path(),
+            &paths,
+            Some((&diff, "HEAD^")),
+            false,
+        )
+        .unwrap();
+        assert_eq!(ev.siblings.len(), 1);
+        assert_eq!(ev.siblings[0].path, "native.js");
+    }
+
+    fn sibling_leads(
+        ext: &str,
+        old: Option<&str>,
+        head: &str,
+        sibling: &str,
+        diff: &DiffMap,
+    ) -> Vec<SiblingLead> {
+        let src = format!("client.{ext}");
+        let sib = format!("native.{ext}");
+        let file = |path: &str, text: &str| File {
+            path: path.into(),
+            oid: String::new(),
+            grammar: syntax::language(path).unwrap(),
+            size: text.len(),
+        };
+        let mut files = vec![file(&src, head)];
+        let mut facts = vec![syntax::parse(&src, head.as_bytes())];
+        if let Some(old) = old {
+            files.push(file(&src, old));
+            facts.push(syntax::parse(&src, old.as_bytes()));
+        }
+        let base_end = files.len();
+        files.push(file(&sib, sibling));
+        facts.push(syntax::parse(&sib, sibling.as_bytes()));
+        assert!(facts.iter().all(Option::is_some));
+        find_siblings(
+            &files,
+            &facts,
+            1,
+            base_end,
+            &BTreeSet::from([src.as_str()]),
+            diff,
+            Instant::now(),
+        )
+    }
+
+    #[test]
+    fn only_confirmed_additions_can_match_without_base_facts() {
+        let client = "function connect() {}\nfunction query() {}";
+        for (old, expected) in [("--- /dev/null\n", 1), ("--- a/client.js\n", 0), ("", 0)] {
+            let diff = DiffMap::parse(&format!("{old}+++ b/client.js\n@@ -0,0 +1,2 @@\n+function connect() {{}}\n+function query() {{}}"));
+            let leads = sibling_leads("js", None, client, client, &diff);
+            assert_eq!(leads.len(), expected, "{old}");
+        }
+    }
+
+    #[test]
+    fn sibling_threshold_requires_two_matched_edits_on_one_side() {
+        let both = "function fetchUser() {} function getUser() {}";
+        let one = "function fetchUser() {}";
+        let edit = "function fetchUser() { trace(); } function getUser() { trace(); }";
+        for (old, head, matched) in [
+            (both, edit, true),
+            ("", both, true),
+            (both, "", true),
+            (one, "function getUser() {}", false),
+            (one, edit, true),
+            // Unshared additions and deletions cannot lift a rename over the threshold.
+            (
+                "function fetchUser() {} function prev() {}",
+                "function getUser() {} function next() {}",
+                false,
+            ),
+        ] {
+            let leads = sibling_leads("js", Some(old), head, both, &DiffMap::default());
+            assert_eq!(!leads.is_empty(), matched, "{old} -> {head}");
+            if matched {
+                assert_eq!(leads[0].shared, ["fetchUser", "getUser"]);
+            }
+        }
+    }
+
+    #[test]
+    fn rust_test_only_definitions_are_excluded_on_both_sides() {
+        let runtime = "fn round_trip() {} fn rejects_invalid_input() {}";
+        let diff = DiffMap::default();
+        for tests in [
+            "#[cfg(test)] mod tests { fn round_trip() {} fn rejects_invalid_input() {} }",
+            "#[test] fn round_trip() {} #[tokio::test] async fn rejects_invalid_input() {}",
+        ] {
+            let edited = tests.replace("{}", "{ trace(); }");
+            assert!(sibling_leads("rs", Some(tests), &edited, runtime, &diff).is_empty());
+            assert!(sibling_leads("rs", Some(""), runtime, tests, &diff).is_empty());
+        }
+        assert_eq!(
+            sibling_leads("rs", Some(""), runtime, runtime, &diff).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn go_lifecycle_names_are_generic_but_matching_remains_case_sensitive() {
+        for name in [
+            "Start", "Stop", "Open", "Close", "Init", "Setup", "Teardown", "Clone", "Default",
+            "Render", "Dispose", "Destroy", "Main", "String", "Equal", "Equals", "HashCode",
+        ] {
+            assert!(is_generic_symbol(name), "{name}");
+        }
+        let go = "package client\nfunc (s Server) Start() {}\nfunc (s Server) Stop() {}\nfunc (s Server) FetchUser() {}\nfunc (s Server) Query() {}\n";
+        let edited = go.replace("{}", "{ trace() }");
+        let diff = DiffMap::default();
+        let other = go.replace("Server", "Worker").replace("Query", "query");
+        assert!(sibling_leads("go", Some(go), &edited, &other, &diff).is_empty());
+        let leads = sibling_leads("go", Some(go), &edited, go, &diff);
+        assert_eq!(leads[0].shared, ["FetchUser", "Query"]);
     }
 
     #[test]

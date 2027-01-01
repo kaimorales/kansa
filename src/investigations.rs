@@ -41,15 +41,17 @@ pub fn plan(diff: &str, calls: &DirectCalls, siblings: &[SiblingLead]) -> Vec<In
                 if text.is_empty() || text.len() > 1000 {
                     continue;
                 }
+                let path = if removed {
+                    old.as_deref().unwrap_or(path)
+                } else {
+                    path
+                };
                 let (text, code) = code_only_for(text, path);
                 if !code.is_empty() {
                     rows.push(Row {
-                        column: source.len() - source.trim_start().len(),
-                        path: if removed {
-                            old.as_deref().unwrap_or(path)
-                        } else {
-                            path
-                        },
+                        // The returned slice can start after indentation and a block comment.
+                        column: text.as_ptr().addr() - source.as_ptr().addr(),
+                        path,
                         number,
                         removed,
                         changed: removed || raw.starts_with('+'),
@@ -113,12 +115,22 @@ pub(crate) fn production(path: &str) -> bool {
             .any(|suffix| name.ends_with(suffix))
 }
 
-fn comment_style(path: &str) -> (bool, bool, bool) {
+enum HashComments {
+    Always,
+    Sql,
+    Never,
+}
+
+fn comment_style(path: &str) -> (HashComments, bool, bool) {
     let ext = path
         .rsplit_once('.')
         .map_or("", |(_, e)| e)
         .to_ascii_lowercase();
-    let hash = matches!(ext.as_str(), "py" | "pyw" | "rb" | "ex" | "php");
+    let hash = match ext.as_str() {
+        "py" | "pyw" | "rb" | "ex" | "php" => HashComments::Always,
+        "sql" => HashComments::Sql,
+        _ => HashComments::Never,
+    };
     let line_slash = !matches!(ext.as_str(), "py" | "pyw" | "rb" | "ex" | "sql" | "html");
     let block_slash = !matches!(ext.as_str(), "py" | "pyw" | "rb" | "ex" | "html");
     (hash, line_slash, block_slash)
@@ -127,7 +139,7 @@ fn comment_style(path: &str) -> (bool, bool, bool) {
 // Mask literal contents and comments before matching. No patch text except a
 // bounded, plain relative location goes into the specialist's instructions.
 pub(crate) fn code_only(text: &str, python: bool) -> (&str, String) {
-    code_only_styled(text, true, !python, !python)
+    code_only_styled(text, HashComments::Always, !python, !python)
 }
 
 fn code_only_for<'a>(text: &'a str, path: &str) -> (&'a str, String) {
@@ -135,17 +147,38 @@ fn code_only_for<'a>(text: &'a str, path: &str) -> (&'a str, String) {
     code_only_styled(text, hash, line_slash, block_slash)
 }
 
-fn code_only_styled(text: &str, hash: bool, line_slash: bool, block_slash: bool) -> (&str, String) {
-    if ["-- ", "<!--"].iter().any(|s| text.starts_with(s))
-        || (block_slash && (text == "*" || ["* ", "/*", "*/"].iter().any(|s| text.starts_with(s))))
-    {
+fn code_only_styled(
+    text: &str,
+    hash: HashComments,
+    line_slash: bool,
+    block_slash: bool,
+) -> (&str, String) {
+    let mut text = text.trim_start();
+    while block_slash && (text == "*" || ["* ", "*/", "/*"].iter().any(|s| text.starts_with(s))) {
+        let Some((_, rest)) = text.strip_prefix("/*").unwrap_or(text).split_once("*/") else {
+            return ("", String::new());
+        };
+        text = rest.trim_start();
+    }
+    if ["-- ", "<!--"].iter().any(|s| text.starts_with(s)) {
         return ("", String::new());
     }
     let mut code = String::new();
     let mut chars = text.char_indices().peekable();
     let mut end = text.len();
     while let Some((i, c)) = chars.next() {
-        if (hash && c == '#')
+        // MySQL hash comments coexist with SQL Server identifiers like #temp.
+        let hash_comment = c == '#'
+            && match hash {
+                HashComments::Always => true,
+                HashComments::Sql => {
+                    i == 0
+                        || (text[..i].ends_with(char::is_whitespace)
+                            && chars.peek().is_none_or(|(_, next)| next.is_whitespace()))
+                }
+                HashComments::Never => false,
+            };
+        if hash_comment
             || (c == '/'
                 && ((line_slash && matches!(chars.peek(), Some((_, '/'))))
                     || (block_slash && matches!(chars.peek(), Some((_, '*'))))))
@@ -499,6 +532,62 @@ mod tests {
 
     fn names(diff: &str) -> Vec<&'static str> {
         plan(diff).into_iter().map(|t| t.name).collect()
+    }
+
+    #[test]
+    fn code_after_leading_block_comments_keeps_its_call_site() {
+        for prefix in [
+            "  */ ",
+            "/* example */ ",
+            "* example */ ",
+            "/**/ /* more */ ",
+        ] {
+            let line = format!("{prefix}await parcel('pack');");
+            assert_eq!(
+                code_only(&line, false),
+                ("await parcel('pack');", "await parcel(_);".into())
+            );
+            let diff = format!("+++ b/main.ts\n@@ -0,0 +1 @@\n+{prefix}retry(parse(data));");
+            let checks = names(&diff);
+            assert!(checks.contains(&"recovery") && checks.contains(&"boundaries"));
+        }
+        for comment in [
+            "  */",
+            "/* retry(parse(data)) */",
+            "/* retry(parse(data))",
+            "* retry()",
+        ] {
+            assert!(code_only_for(comment, "main.ts").1.is_empty());
+        }
+        let tasks = indexed_plan(
+            "app.ts",
+            "/* example\n",
+            "  */ worker('pause');\n+/* again */ worker('resume');",
+            "",
+        );
+        assert!(tasks.iter().any(|task| task.name == "callable"));
+    }
+
+    #[test]
+    fn renamed_file_masks_comments_in_each_revision_language() {
+        let diff = "--- a/main.py\n+++ b/main.js\n@@ -1 +1 @@\n-# retry(parse(data))\n+// retry(parse(data))";
+        assert!(plan(diff).is_empty());
+        let reverse = "--- a/main.js\n+++ b/main.py\n@@ -1 +1 @@\n-// retry(parse(data))\n+# retry(parse(data))";
+        assert!(plan(reverse).is_empty());
+    }
+
+    #[test]
+    fn sql_hash_comments_preserve_temp_tables_and_literals() {
+        for prefix in ["  # ", "#", "SELECT 1; # ", "SELECT 1;\t# "] {
+            let diff = format!("+++ b/query.sql\n@@ -0,0 +1 @@\n+{prefix}retry(parse(value))");
+            assert!(plan(&diff).is_empty(), "{prefix}");
+        }
+        let (text, code) = code_only_for(
+            "SELECT #temp, ' # value' FROM ##table # comment",
+            "query.sql",
+        );
+        assert_eq!(text, "SELECT #temp, ' # value' FROM ##table");
+        assert_eq!(code.trim_end(), "SELECT #temp, _ FROM ##table");
     }
 
     #[test]

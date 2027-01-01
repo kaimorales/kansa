@@ -52,6 +52,7 @@ pub struct Definition {
     pub end: u32,
     pub callable: bool,
     pub nested: bool,
+    pub test_only: bool,
     pub body_hash: u64,
 }
 
@@ -123,7 +124,7 @@ pub fn parse(path: &str, bytes: &[u8]) -> Option<Facts> {
         )
     })?;
     let mut facts = Facts::default();
-    facts.visit(&mut tree.walk(), source, None, false, Role::Use, 0);
+    facts.visit(&mut tree.walk(), source, Scope::default(), Role::Use, 0);
     Some(facts)
 }
 
@@ -344,6 +345,35 @@ fn call_end(mut node: Node<'_>) -> u32 {
     line
 }
 
+#[derive(Clone, Copy, Default)]
+struct Scope<'a> {
+    caller: Option<&'a str>,
+    in_callable: bool,
+    test_only: bool,
+}
+
+fn rust_test_attribute(item: Node<'_>, source: &str) -> bool {
+    let Some(attr) = item.named_child(0) else {
+        return false;
+    };
+    let Some(path) = attr.named_child(0) else {
+        return false;
+    };
+    let name = &source[path.byte_range()];
+    match name {
+        "cfg" => attr.child_by_field_name("arguments").is_some_and(|args| {
+            source[args.byte_range()]
+                .split_whitespace()
+                .collect::<String>()
+                == "(test)"
+        }),
+        _ => name
+            .rsplit("::")
+            .next()
+            .is_some_and(|last| last.trim() == "test"),
+    }
+}
+
 impl Facts {
     pub fn direct_calls(&self) -> std::collections::BTreeSet<(u32, usize)> {
         self.references
@@ -357,11 +387,15 @@ impl Facts {
         &mut self,
         cursor: &mut TreeCursor<'_>,
         source: &str,
-        caller: Option<&str>,
-        in_callable: bool,
+        scope: Scope<'_>,
         role: Role,
         depth: usize,
     ) {
+        let Scope {
+            caller,
+            in_callable,
+            test_only,
+        } = scope;
         let node = cursor.node();
         let kind = node.kind();
         if depth >= 128
@@ -452,7 +486,7 @@ impl Facts {
         }
         let declared = definition(node, caller.is_none());
         let declared_node = declared.map(|(n, _)| n);
-        let mut scope = caller;
+        let mut next_caller = caller;
         let next_in_callable = in_callable
             || declared.is_some_and(|(_, callable)| callable)
             || matches!(
@@ -472,7 +506,7 @@ impl Facts {
             );
         if let Some((decl_node, callable)) = declared {
             if let Some(name) = declared_name(decl_node, source) {
-                scope = Some(name);
+                next_caller = Some(name);
                 if self.definitions.len() < MAX_DEFINITIONS {
                     let end = node.end_position();
                     self.definitions.push(Definition {
@@ -481,6 +515,7 @@ impl Facts {
                         end: end.row as u32 + u32::from(end.column != 0),
                         callable,
                         nested: in_callable,
+                        test_only,
                         body_hash: if callable && !in_callable {
                             let hash_node = if kind == "function_definition" {
                                 node.parent()
@@ -498,17 +533,32 @@ impl Facts {
             }
         }
         if cursor.goto_first_child() {
+            // Rust outer attributes are siblings of the declaration they govern.
+            // Keep stacked attributes across comments, then consume them once.
+            let mut pending_test = false;
             loop {
-                let field = cursor.field_name().unwrap_or_default();
-                if Some(cursor.node()) != declared_node {
-                    self.visit(
-                        cursor,
-                        source,
-                        scope,
-                        next_in_callable,
-                        child_role(kind, field, role),
-                        depth + 1,
-                    );
+                let child = cursor.node();
+                match child.kind() {
+                    "attribute_item" => pending_test |= rust_test_attribute(child, source),
+                    "line_comment" | "block_comment" => {}
+                    _ => {
+                        let child_scope = Scope {
+                            caller: next_caller,
+                            in_callable: next_in_callable,
+                            test_only: test_only || pending_test,
+                        };
+                        pending_test = false;
+                        if Some(child) != declared_node {
+                            let field = cursor.field_name().unwrap_or_default();
+                            self.visit(
+                                cursor,
+                                source,
+                                child_scope,
+                                child_role(kind, field, role),
+                                depth + 1,
+                            );
+                        }
+                    }
                 }
                 if !cursor.goto_next_sibling() {
                     break;
@@ -530,6 +580,56 @@ mod tests {
             .filter(|r| r.call)
             .map(|r| (r.name.as_str(), r.line, r.caller.as_deref()))
             .collect()
+    }
+
+    #[test]
+    fn rust_test_attributes_mark_only_their_scope_and_keep_syntax_evidence() {
+        let src = r#"
+#[cfg( test )]
+mod tests {
+    fn round_trip() { encode(); }
+    impl Thing { fn helper(&self) {} }
+}
+#[test]
+#[ignore]
+// still attached to the next function
+fn rejects_invalid_input() { reject(); }
+#[tokio::test(flavor = "current_thread")]
+async fn async_case() {}
+#[cfg(not(test))]
+fn runtime() { #[test] fn local_case() {} }
+fn trailing() {}
+"#;
+        let facts = parse("lib.rs", src.as_bytes()).unwrap();
+        let marked: Vec<_> = facts
+            .definitions
+            .iter()
+            .filter(|d| d.test_only)
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(
+            marked,
+            [
+                "tests",
+                "round_trip",
+                "helper",
+                "rejects_invalid_input",
+                "async_case",
+                "local_case"
+            ]
+        );
+        assert!(facts
+            .definitions
+            .iter()
+            .any(|d| d.name == "runtime" && !d.test_only));
+        assert!(facts
+            .references
+            .iter()
+            .any(|r| r.name == "encode" && r.caller.as_deref() == Some("round_trip")));
+        assert!(facts
+            .references
+            .iter()
+            .any(|r| r.name == "reject" && r.call));
     }
 
     #[test]
