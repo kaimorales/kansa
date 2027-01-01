@@ -113,7 +113,7 @@ pub fn plan_with_source(
                 // prefix. On unchanged context, apply the same repair to
                 // both sides unless an edit changed their lexical state.
                 let old_line = (!added).then(|| {
-                    if !removed && old_mask == new_mask {
+                    if !removed && old_mask.continued() && old_mask == new_mask {
                         old_mask.head_line(input, path, number, indent, calls)
                     } else {
                         old_mask.line(input)
@@ -224,6 +224,8 @@ enum StringStyle {
     JavaScript,
     Go,
     Dart,
+    Java,
+    Kotlin,
     Rust,
     Other,
 }
@@ -271,6 +273,8 @@ fn comment_style(path: &str) -> CommentStyle {
             _ if javascript => StringStyle::JavaScript,
             "go" => StringStyle::Go,
             "dart" => StringStyle::Dart,
+            "java" => StringStyle::Java,
+            "kt" | "kts" => StringStyle::Kotlin,
             "rs" => StringStyle::Rust,
             _ => StringStyle::Other,
         },
@@ -346,16 +350,18 @@ fn js_expression_start(prefix: &str) -> bool {
         )
 }
 
-// A line break alone does not end a JS expression. A slash after a value
-// continues division, while a control statement can introduce a regex.
-fn js_ends_value(code: &str) -> bool {
-    if code.ends_with(')')
-        && code.split_once('(').is_some_and(|(head, _)| {
-            matches!(head.trim(), "if" | "else if" | "while" | "for" | "with")
-        })
-    {
-        return false;
+fn js_control_keyword(prefix: &str) -> bool {
+    let prefix = prefix.trim_end();
+    let head = prefix.trim_end_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'));
+    match &prefix[head.len()..] {
+        "if" | "while" | "for" | "with" => !head.trim_end().ends_with('.'),
+        "await" => head.trim_end().ends_with("for"),
+        _ => false,
     }
+}
+
+// A line break alone does not end a JS expression.
+fn js_ends_value(code: &str) -> bool {
     code.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | ')' | ']'))
         && !js_expression_start(code)
         && !matches!(code, "else" | "do" | "break" | "continue")
@@ -441,6 +447,8 @@ enum MultilineQuote {
     Template,
     GoRaw,
     Dart { quote: char, raw: bool },
+    Java,
+    Kotlin,
     Rust,
     RustRaw { hashes: usize },
 }
@@ -451,6 +459,8 @@ impl MultilineQuote {
         match style {
             StringStyle::JavaScript if quote == '`' => Some(Self::Template),
             StringStyle::Go if quote == '`' => Some(Self::GoRaw),
+            StringStyle::Java if rest.trim_end() == "\"\"\"" => Some(Self::Java),
+            StringStyle::Kotlin if rest.starts_with("\"\"\"") => Some(Self::Kotlin),
             StringStyle::Dart if rest.starts_with("'''") || rest.starts_with("\"\"\"") => {
                 let raw = prefix.strip_suffix('r').is_some_and(|s| !s.ends_with(word));
                 Some(Self::Dart { quote, raw })
@@ -475,12 +485,20 @@ impl MultilineQuote {
         chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
         interpolations: &mut Vec<(Self, usize)>,
     ) -> Option<Self> {
-        // JS and non-raw Dart strings allow escapes and embedded expressions.
-        let template = matches!(self, Self::Template | Self::Dart { raw: false, .. });
-        let escapes = template || matches!(self, Self::Rust);
+        // Java text blocks process escapes. Kotlin raw strings instead allow
+        // interpolation even when a backslash precedes the dollar sign.
+        let template = matches!(
+            self,
+            Self::Template | Self::Dart { raw: false, .. } | Self::Kotlin
+        );
+        let escapes = matches!(
+            self,
+            Self::Template | Self::Dart { raw: false, .. } | Self::Rust | Self::Java
+        );
         let (quote, suffix, count) = match self {
             Self::Template | Self::GoRaw => ('`', '`', 0),
             Self::Dart { quote, .. } => (quote, quote, 2),
+            Self::Java | Self::Kotlin => ('"', '"', 2),
             Self::Rust => ('"', '"', 0),
             Self::RustRaw { hashes } => ('"', '#', hashes),
         };
@@ -495,6 +513,10 @@ impl MultilineQuote {
             } else if c == quote
                 && (0..count).all(|_| chars.next_if(|(_, x)| *x == suffix).is_some())
             {
+                // The last three quotes of a Kotlin quote run close the string.
+                if matches!(self, Self::Kotlin) {
+                    while chars.next_if(|(_, x)| *x == '"').is_some() {}
+                }
                 return None;
             }
         }
@@ -508,6 +530,9 @@ pub(crate) struct CodeMask {
     depth: usize,
     multiline: Option<MultilineQuote>,
     js_after_value: bool,
+    js_after_keyword: bool,
+    // Each open parenthesis records whether it introduces a control condition.
+    js_parens: Vec<bool>,
     // Brace depth for each active interpolation, including nested templates.
     interpolations: Vec<(MultilineQuote, usize)>,
 }
@@ -519,12 +544,18 @@ impl CodeMask {
             depth: 0,
             multiline: None,
             js_after_value: false,
+            js_after_keyword: false,
+            js_parens: Vec::new(),
             interpolations: Vec::new(),
         }
     }
 
     pub(crate) fn has_block_comments(&self) -> bool {
         !matches!(self.style.blocks, BlockComments::None)
+    }
+
+    fn continued(&self) -> bool {
+        self.multiline.is_some() || self.depth > 0
     }
 
     fn head_line(
@@ -538,7 +569,7 @@ impl CodeMask {
         // At a hunk boundary a closing backtick can look like an opener.
         // Only reset the scanner if HEAD confirms the first candidate token
         // is an actual call, not an example near a different call.
-        let continued = self.multiline.is_some() || self.depth > 0;
+        let continued = self.continued();
         let masked = self.line(text);
         if !continued || !masked.code.is_empty() {
             return masked;
@@ -579,7 +610,9 @@ impl CodeMask {
         }
         let mut start = None;
         let mut gap = false;
-        let mut regex_possible = matches!(self.style.strings, StringStyle::JavaScript);
+        let javascript = matches!(self.style.strings, StringStyle::JavaScript);
+        let mut regex_possible = javascript;
+        let mut after_condition = false;
         while let Some((i, c)) = chars.next() {
             let rest = &text[i..];
             let opener = block_slash && rest.starts_with("/*") && !escaped(&text[..i]);
@@ -651,7 +684,7 @@ impl CodeMask {
             if c == '/'
                 && regex_possible
                 && (!clean.is_empty() || !self.js_after_value)
-                && js_expression_start(&clean)
+                && (after_condition || js_expression_start(&clean))
                 && !jsx_closing_tag(&clean, &rest[1..])
             {
                 // A failed scan has already reached the end of this line.
@@ -669,7 +702,10 @@ impl CodeMask {
                 if let Some(literal) =
                     MultilineQuote::opener(&self.style.strings, &text[..i], rest, c)
                 {
-                    if matches!(literal, MultilineQuote::Dart { .. }) {
+                    if matches!(
+                        literal,
+                        MultilineQuote::Dart { .. } | MultilineQuote::Java | MultilineQuote::Kotlin
+                    ) {
                         chars.nth(1); // Consume the two remaining opening quotes.
                     }
                     // A hunk can start at a template terminator with no visible opener.
@@ -703,6 +739,16 @@ impl CodeMask {
                     }
                 }
             }
+            if javascript && !c.is_whitespace() {
+                if c == '(' {
+                    self.js_parens.push(if clean.is_empty() {
+                        self.js_after_keyword
+                    } else {
+                        js_control_keyword(&clean)
+                    });
+                }
+                after_condition = c == ')' && self.js_parens.pop().unwrap_or(false);
+            }
             let end = chars.peek().map_or(text.len(), |&(pos, _)| pos);
             clean.push_str(&text[i..end]);
         }
@@ -711,8 +757,10 @@ impl CodeMask {
         }
         clean.truncate(clean.trim_end().len());
         code.truncate(code.trim_end().len());
-        if matches!(self.style.strings, StringStyle::JavaScript) && !code.is_empty() {
-            self.js_after_value = js_ends_value(&code);
+        if javascript && !code.is_empty() {
+            self.js_after_keyword = js_control_keyword(&code);
+            self.js_after_value =
+                !self.js_after_keyword && !after_condition && js_ends_value(&code);
         }
         MaskedLine {
             column: start.unwrap_or_default(),
@@ -1220,6 +1268,44 @@ mod tests {
     }
 
     #[test]
+    fn java_text_blocks_and_kotlin_raw_strings_keep_globs_opaque() {
+        for (path, open) in [
+            ("Main.java", "String assets = \"\"\""),
+            ("Main.kt", "val assets = \"\"\""),
+        ] {
+            let mut mask = CodeMask::new(path);
+            mask.line(open);
+            assert!(mask.line("assets/*.png").code.is_empty(), "{path}");
+            assert!(mask.line("retry(parse(fake))").code.is_empty(), "{path}");
+            mask.line("\"\"\";");
+            assert_eq!(mask.line("run();").code, "run();", "{path}");
+            let patch = format!("+++ b/{path}\n@@ -1,3 +1,4 @@\n {open}\n assets/*.png\n \"\"\";\n+return retry(parse(data));");
+            let checks = names(&patch);
+            assert!(
+                checks.contains(&"recovery") && checks.contains(&"boundaries"),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn java_and_kotlin_triple_quotes_have_distinct_escape_rules() {
+        let mut java = CodeMask::new("Main.java");
+        java.line("String text = \"\"\"");
+        assert!(java.line("\\\"\"\" ${retry(fake)}").code.is_empty());
+        assert_eq!(java.line("\\\\\"\"\"; run();").code, "; run();");
+
+        let mut kotlin = CodeMask::new("main.kts");
+        kotlin.line("val text = \"\"\"");
+        let expr = kotlin.line("\\${retry(real)} hidden()");
+        assert!(expr.code.contains("retry(real)"));
+        assert!(!expr.code.contains("hidden"));
+        assert_eq!(kotlin.line("\\\"\"\"; run();").code, "; run();");
+        kotlin.line("val quoted = \"\"\"");
+        assert_eq!(kotlin.line("\"word\"\"\"\"; run();").code, "; run();");
+    }
+
+    #[test]
     fn dart_triple_strings_only_expose_real_interpolations() {
         for (prefix, visible) in [("", true), ("r", false)] {
             let mut mask = CodeMask::new("app.dart");
@@ -1293,6 +1379,36 @@ mod tests {
     }
 
     #[test]
+    fn js_regex_after_a_control_condition_keeps_later_calls_visible() {
+        let patch = "+++ b/app.js\n@@ -1 +1,2 @@\n if (enabled) /[/*]/.test(value) && notify();\n+return retry(parse(data));";
+        let checks = names(patch);
+        assert!(checks.contains(&"recovery") && checks.contains(&"boundaries"));
+
+        for prefix in [
+            "if (enabled)",
+            "else if (check(value)) /* note */",
+            "while (ready && ok())",
+            "for (const item of items)",
+            "if (\n  test(value)\n)",
+            "if /* note */\n  (ready)",
+            "for await (const item of items)",
+        ] {
+            let mut mask = CodeMask::new("app.ts");
+            let source = format!("{prefix} /[/*]retry(fake)/.test(value);");
+            let last = source.lines().map(|line| mask.line(line)).last().unwrap();
+            assert!(last.code.ends_with("_.test(value);"), "{prefix}");
+            assert_eq!(mask.line("run()").code, "run()", "{prefix}");
+        }
+        for line in [
+            "getTotal() / Number(count) / 100;",
+            "if (ok) getTotal() / Number(count) / 100;",
+            "object.if(value) / Number(count) / 100;",
+        ] {
+            assert_eq!(code_only_for(line, "app.js").code, line);
+        }
+    }
+
+    #[test]
     fn js_regex_can_start_a_new_expression_on_the_next_line() {
         for prefix in [
             "const test =",
@@ -1351,6 +1467,21 @@ mod tests {
         assert_eq!(mask.line("run()").code, "run()");
         mask.line(r"unrecognized \\/*");
         assert!(mask.line("hidden()").code.is_empty());
+    }
+
+    #[test]
+    fn masked_offsets_follow_code_across_comments_and_literals() {
+        let mut mask = CodeMask::new("app.ts");
+        mask.line("const example = `");
+        let text = r#"  long text`; log("Ä"); /* abc */ Checkout /* why */ ();"#;
+        let line = mask.line(text);
+        for token in ["log", "Checkout", "();"] {
+            let pos = line.code.find(token).unwrap() + token.len() - 1;
+            assert_eq!(
+                line.source_offset(pos),
+                text.find(token).unwrap() + token.len() - 1
+            );
+        }
     }
 
     #[test]
@@ -1422,21 +1553,6 @@ mod tests {
             "",
         );
         assert!(tasks.iter().any(|task| task.name == "callable"));
-    }
-
-    #[test]
-    fn masked_offsets_follow_code_across_comments_and_literals() {
-        let mut mask = CodeMask::new("app.ts");
-        mask.line("const example = `");
-        let text = r#"  long text`; log("Ä"); /* abc */ Checkout /* why */ ();"#;
-        let line = mask.line(text);
-        for token in ["log", "Checkout", "();"] {
-            let pos = line.code.find(token).unwrap() + token.len() - 1;
-            assert_eq!(
-                line.source_offset(pos),
-                text.find(token).unwrap() + token.len() - 1
-            );
-        }
     }
 
     #[test]
