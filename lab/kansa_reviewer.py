@@ -92,10 +92,10 @@ def _observed_sessions(sessions: list):
         if row is None:
             continue
         session_id = row[6]
-        if session_id is None:
-            yield row
-        else:
-            snapshots.setdefault((session_id, row[0]), []).append(row)
+        # Anonymous copies cannot be distinguished within the same role and
+        # parent. Keep a conservative observation, never certify the aggregate.
+        identity = session_id if session_id is not None else (row[5], row[7], row[8])
+        snapshots.setdefault((identity, row[0]), []).append(row)
 
     # Rollout files are unordered. Only use an actual snapshot that covers
     # every observed counter, including uncached inputs. Never add copies.
@@ -118,6 +118,8 @@ def _launch_complete(launch: dict) -> bool:
     by_id: dict[str, list] = {}
     for row in sessions:
         session_id = row[6]
+        if session_id is None and len(sessions) > 1:
+            return False
         if session_id is not None:
             if session_id in by_id:
                 return False

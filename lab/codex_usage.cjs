@@ -44,6 +44,8 @@ async function usage(file) {
   let corrupt = false;
   let meta = null;
   let metaCorrupt = false;
+  // A bad source prevents certification but a consistent ID still identifies copies.
+  const sessionIds = new Set();
   const closedTurns = new Set();
   const openNewTurn = (id, fromTaskStart) => {
     if (turnOpen && typeof turnId === "string") closedTurns.add(turnId);
@@ -88,6 +90,7 @@ async function usage(file) {
         const rawId = payload.id;
         const idOk = rawId === undefined || rawId === null || validId(rawId);
         const sessionId = validId(rawId) ? rawId : null;
+        if (sessionId !== null) sessionIds.add(sessionId);
         const forked = payload.forked_from_id;
         if (idOk) {
           if (payload.source === "exec") {
@@ -127,8 +130,10 @@ async function usage(file) {
       }
     }
     if (type === "turn_context") {
+      const id = readTurnId(payload);
+      if (closedTurns.has(id)) continue;
       const next = payload?.model;
-      startTurn(readTurnId(payload), true);
+      startTurn(id, true);
       if (typeof next !== "string" || !next.trim() || (model !== undefined && model !== next)) {
         corrupt = true;
         totals = undefined;
@@ -186,7 +191,10 @@ async function usage(file) {
     }
   }
   if (corrupt || typeof model !== "string" || !model.trim() || !totals) return null;
-  if (metaCorrupt || meta === null) return [model, ...totals, complete, null, null, null, null];
+  if (metaCorrupt || meta === null) {
+    const id = sessionIds.size === 1 ? sessionIds.values().next().value : null;
+    return [model, ...totals, complete, null, id, null, null];
+  }
   return [model, ...totals, complete, meta.root, meta.sessionId, meta.parentId, meta.depth];
 }
 
