@@ -352,6 +352,8 @@ class SessionTests(unittest.TestCase):
         context = dict(type="turn_context", payload=dict(model="model", turn_id="a"))
         start, finish = event("task_started"), event("task_complete")
         closed = event("task_complete", turn_id="a")
+        begin_b = event("task_started", turn_id="b")
+        end_b = event("task_complete", turn_id="b")
         with tempfile.TemporaryDirectory() as directory:
             sessions = Path(directory) / "sessions"
             sessions.mkdir()
@@ -361,6 +363,9 @@ class SessionTests(unittest.TestCase):
                   tokens(12), finish], False),
                 ([tokens(0), closed, start, tokens(12), closed], False),
                 ([tokens(12), finish, finish], True),
+                ([tokens(12), finish, begin_b, tokens(15), finish, end_b], True),
+                ([tokens(12), finish, begin_b, finish, tokens(15), end_b], True),
+                ([tokens(12), finish, begin_b, tokens(15), finish], False),
                 ([tokens(12), finish, tokens(15), finish], False),
                 ([tokens(12), finish, start, finish], False),
                 ([tokens(12), finish, start, tokens(15), finish], True),
