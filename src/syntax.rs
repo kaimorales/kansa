@@ -146,6 +146,38 @@ fn identifier<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
     source.get(node.byte_range()).filter(|name| *name != "_")
 }
 
+// Parentheses and TypeScript assertions leave the runtime initializer intact.
+fn unwrap_initializer(mut value: Node<'_>) -> Node<'_> {
+    while matches!(
+        value.kind(),
+        "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "type_assertion"
+            | "non_null_expression"
+            | "instantiation_expression"
+    ) {
+        // A prefix assertion places type arguments before the expression.
+        let Some(inner) = value
+            .named_children(&mut value.walk())
+            .find(|n| !n.is_extra() && n.kind() != "type_arguments")
+        else {
+            break;
+        };
+        value = inner;
+    }
+    value
+}
+
+fn callable_initializer(value: Node<'_>) -> Option<Node<'_>> {
+    let inner = unwrap_initializer(value);
+    matches!(
+        inner.kind(),
+        "arrow_function" | "function_expression" | "generator_function" | "lambda"
+    )
+    .then_some(inner)
+}
+
 fn definition(node: Node<'_>, top_level: bool) -> Option<(Node<'_>, bool)> {
     let (field, callable) = match node.kind() {
         "function_item"
@@ -189,13 +221,11 @@ fn definition(node: Node<'_>, top_level: bool) -> Option<(Node<'_>, bool)> {
                 "assignment_expression" | "assignment" => ("left", "right"),
                 _ => ("name", "value"),
             };
-            let is_fn = node.child_by_field_name(value).is_some_and(|v| {
-                matches!(
-                    v.kind(),
-                    "arrow_function" | "function_expression" | "generator_function" | "lambda"
-                )
-            });
-            if is_fn {
+            if node
+                .child_by_field_name(value)
+                .and_then(callable_initializer)
+                .is_some()
+            {
                 (name, true)
             } else if top_level && matches!(node.kind(), "variable_declarator" | "assignment") {
                 (name, false)
@@ -226,6 +256,13 @@ fn syntax_hash(root: Node<'_>, source: &str, is_rust: bool) -> u64 {
         state: u64,
     ) -> u64 {
         let node = cursor.node();
+        // Keep the binding, modifiers and assignment target in the fingerprint.
+        // Only normalize the callable initializer, never expressions in its body.
+        if depth == 1 && matches!(cursor.field_name(), Some("value" | "right")) {
+            if let Some(inner) = callable_initializer(node).filter(|&inner| inner != node) {
+                return visit(&mut inner.walk(), source, is_rust, depth, state);
+            }
+        }
         let kind = node.kind();
         let mut hash = hash_bytes(state, kind.as_bytes());
         if depth >= 128 || !cursor.goto_first_child() {
@@ -373,29 +410,8 @@ struct Scope<'a> {
     guards: RustGuards,
 }
 
-// Parentheses and TypeScript assertions leave the runtime initializer intact.
-fn introduces_owner(mut value: Node<'_>) -> bool {
-    loop {
-        match value.kind() {
-            "object" | "class" => return true,
-            "parenthesized_expression"
-            | "as_expression"
-            | "satisfies_expression"
-            | "type_assertion"
-            | "non_null_expression"
-            | "instantiation_expression" => {
-                // A prefix assertion places type arguments before the expression.
-                let Some(inner) = value
-                    .named_children(&mut value.walk())
-                    .find(|n| !n.is_extra() && n.kind() != "type_arguments")
-                else {
-                    return false;
-                };
-                value = inner;
-            }
-            _ => return false,
-        }
-    }
+fn introduces_owner(value: Node<'_>) -> bool {
+    matches!(unwrap_initializer(value).kind(), "object" | "class")
 }
 
 // Fold only owner names into the path. Hashing a whole class would make
@@ -835,6 +851,56 @@ mod tests {
         assert_ne!(
             plain,
             owners("api.ts", "const other = (class { connect() {} });")
+        );
+    }
+
+    #[test]
+    fn wrapped_callable_initializers_preserve_identity_and_track_body_edits() {
+        let fingerprint = |path: &str, src: &str| {
+            let facts = parse(path, src.as_bytes()).unwrap();
+            let def = facts
+                .definitions
+                .iter()
+                .find(|d| d.name == "connect")
+                .unwrap();
+            assert!(def.callable && !def.nested, "{src}");
+            (def.owner_hash, def.body_hash)
+        };
+        for (path, plain, wrapped) in [
+            (
+                "api.js",
+                "const connect = x => load(x);",
+                "const connect = (/* note */ x => load(x));",
+            ),
+            (
+                "api.js",
+                "const api = { connect: function() { return load(); } };",
+                "const api = { connect: ((function() { return load(); })) };",
+            ),
+            (
+                "api.ts",
+                "exports.connect = function*() { yield load(); };",
+                "exports.connect = <Factory> (function*() { yield load(); });",
+            ),
+            (
+                "api.tsx",
+                "class Api { connect = x => load(x); }",
+                "class Api { connect = ((x => load(x)) as Handler)! satisfies Handler; }",
+            ),
+            (
+                "api.py",
+                "connect = lambda x: load(x)",
+                "connect = (lambda x: load(x))",
+            ),
+        ] {
+            let before = fingerprint(path, plain);
+            assert_eq!(before, fingerprint(path, wrapped), "{wrapped}");
+            let edited = wrapped.replace("load", "save");
+            assert_ne!(before, fingerprint(path, &edited), "{edited}");
+        }
+        assert_ne!(
+            fingerprint("api.js", "exports.connect = (x => x);"),
+            fingerprint("api.js", "client.connect = (x => x);")
         );
     }
 
