@@ -45,7 +45,7 @@ attempt = len((root_home / "calls").read_text().splitlines())
 result = os.environ["RESULT"]
 if result == "log_error" and attempt == 1:
     (root_home / "fail-mktemp").touch()
-if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "missing_final_total", "decreasing_counter", "decreasing_uncached", "child_only", "extra_root", "missing_meta", "malformed_child_meta", "interrupted_followup", "interrupted_turn_context", "switched_model") or (
+if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "missing_final_total", "decreasing_counter", "decreasing_uncached", "child_only", "extra_root", "missing_meta", "malformed_child_meta", "malformed_child_obj", "malformed_child_spawn", "valid_child_spawn", "zero_usage", "zero_then_nonzero", "interrupted_followup", "interrupted_turn_context", "switched_model") or (
     result in ("repeat_partial", "repeat_double_first", "readonly_meter", "readonly_fail") and attempt == 1
 ) or (
     result == "partial" and model == "gpt-6.2-astra"
@@ -61,10 +61,22 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
         files.append((sessions / f"rollout-missing-meta-{attempt}.jsonl", None, "gpt-6.2-sol"))
     if result == "malformed_child_meta" and attempt == 1:
         files.append((sessions / f"rollout-malformed-child-{attempt}.jsonl", "bad_child", "gpt-6.2-sol"))
+    if result == "malformed_child_obj" and attempt == 1:
+        files.append((sessions / f"rollout-malformed-child-obj-{attempt}.jsonl", "bad_child_obj", "gpt-6.2-sol"))
+    if result == "malformed_child_spawn" and attempt == 1:
+        files.append((sessions / f"rollout-malformed-child-spawn-{attempt}.jsonl", "bad_child_spawn", "gpt-6.2-sol"))
+    if result == "valid_child_spawn" and attempt == 1:
+        files.append((sessions / f"rollout-valid-child-spawn-{attempt}.jsonl", "valid_child_spawn", "gpt-6.2-sol"))
     for path, is_root, file_model in files:
         with path.open("w") as log:
             if is_root == "bad_child":
                 print(json.dumps(dict(type="session_meta", payload=dict(source=dict(subagent=None)))), file=log)
+            elif is_root == "bad_child_obj":
+                print(json.dumps(dict(type="session_meta", payload=dict(source=dict(subagent={"": None})))), file=log)
+            elif is_root == "bad_child_spawn":
+                print(json.dumps(dict(type="session_meta", payload=dict(source=dict(subagent=dict(thread_spawn=dict(parent_thread_id="", depth=1)))))), file=log)
+            elif is_root == "valid_child_spawn":
+                print(json.dumps(dict(type="session_meta", payload=dict(source=dict(subagent=dict(thread_spawn=dict(parent_thread_id="01a2-root", depth=1)))))), file=log)
             elif is_root is not None:
                 source = "exec" if is_root else dict(subagent="collab")
                 print(json.dumps(dict(type="session_meta", payload=dict(source=source))), file=log)
@@ -75,13 +87,17 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
                                  info=dict(total_token_usage=dict(input_tokens=60, cached_input_tokens=2, output_tokens=4))))), file=log)
             print(json.dumps(dict(type="turn_context", payload=dict(model=reported_model))), file=log)
             if result == "decreasing_uncached" and model == "gpt-6.2-sol":
-                snapshots = ((100, 0), (110, 50))
+                snapshots = ((100, 0, 4), (110, 50, 4))
             elif result == "decreasing_counter" and model == "gpt-6.2-sol":
-                snapshots = ((100, 2), (5, 2))
+                snapshots = ((100, 2, 4), (5, 2, 4))
+            elif result == "zero_usage" and model == "gpt-6.2-sol":
+                snapshots = ((0, 0, 0),)
+            elif result == "zero_then_nonzero" and model == "gpt-6.2-sol":
+                snapshots = ((0, 0, 0), (100, 2, 4))
             else:
-                snapshots = ((5, 2), (100, 2))
-            for inp, cached in snapshots:
-                usage = dict(input_tokens=inp, cached_input_tokens=cached, output_tokens=4)
+                snapshots = ((5, 2, 4), (100, 2, 4))
+            for inp, cached, out in snapshots:
+                usage = dict(input_tokens=inp, cached_input_tokens=cached, output_tokens=out)
                 print(json.dumps(dict(type="event_msg", payload=dict(type="token_count",
                                  info=dict(total_token_usage=usage)))), file=log)
                 if result == "clean":
@@ -109,7 +125,7 @@ if result == "fail" or (result == "readonly_fail" and attempt == 2):
 finding = dict(path="order.py", line=1, severity="high", confidence=1.0,
                title="Total", body="Tax omitted", source_line="total = subtotal")
 print(json.dumps(dict(summary="Checked", verdict="comment",
-                      findings=[finding] if result in ("bug", "repeat", "repeat_partial", "repeat_double_first", "extra_root", "missing_meta", "malformed_child_meta", "replace_race") else [])))
+                      findings=[finding] if result in ("bug", "repeat", "repeat_partial", "repeat_double_first", "extra_root", "missing_meta", "malformed_child_meta", "malformed_child_obj", "malformed_child_spawn", "valid_child_spawn", "replace_race") else [])))
 """
 
 
@@ -470,7 +486,7 @@ class ReviewerTests(unittest.TestCase):
         self.assertIsNone(self.context.n_cache_tokens)
 
     def test_missing_session_metadata_excludes_rollout_from_trial_total(self):
-        for case in ("missing_meta", "malformed_child_meta"):
+        for case in ("missing_meta", "malformed_child_meta", "malformed_child_obj", "malformed_child_spawn"):
             with self.subTest(case=case):
                 if (self.root / "tmp/kansa-review").exists():
                     shutil.rmtree(self.root / "tmp/kansa-review")
@@ -482,6 +498,28 @@ class ReviewerTests(unittest.TestCase):
                 self.assertIsNone(self.context.n_input_tokens)
                 self.assertIsNone(self.context.n_output_tokens)
                 self.assertIsNone(self.context.n_cache_tokens)
+
+    def test_valid_thread_spawn_child_rollout_is_included_in_trial_total(self):
+        self.review_task("valid_child_spawn")
+        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
+        self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, 100)
+        self.assertEqual(self.context.n_input_tokens, 200)
+        self.assertEqual(self.context.n_cache_tokens, 4)
+        self.assertEqual(self.context.n_output_tokens, 8)
+
+    def test_all_zero_rollout_does_not_certify_trial_total(self):
+        self.review_task("zero_usage")
+        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
+        self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, 0)
+        self.assertIsNone(self.context.n_input_tokens)
+        self.assertIsNone(self.context.n_output_tokens)
+        self.assertIsNone(self.context.n_cache_tokens)
+        shutil.rmtree(self.root / "tmp/kansa-review")
+        self.review.unlink()
+        self.review_task("zero_then_nonzero")
+        self.assertEqual(self.context.n_input_tokens, 200)
+        self.assertEqual(self.context.n_cache_tokens, 4)
+        self.assertEqual(self.context.n_output_tokens, 8)
 
     def test_sha256_repository_is_rejected_before_codex(self):
         repo = self.root / "app"

@@ -3,13 +3,30 @@ const fs = require("node:fs");
 const path = require("node:path");
 const readline = require("node:readline");
 
+const isObject = v => v !== null && typeof v === "object" && !Array.isArray(v);
 const validId = v => typeof v === "string" && v.trim().length > 0;
-const validSubagent = v =>
-  (typeof v === "string" && v.trim().length > 0) ||
-  (v !== null && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length > 0);
+const validSubagent = v => {
+  if (validId(v)) return true;
+  if (!isObject(v)) return false;
+  const keys = Object.keys(v);
+  if (keys.length !== 1) return false;
+  const [kind] = keys;
+  const value = v[kind];
+  if (kind === "thread_spawn") {
+    return (
+      isObject(value) &&
+      validId(value.parent_thread_id) &&
+      Number.isSafeInteger(value.depth) &&
+      value.depth >= 1
+    );
+  }
+  if (kind === "other") return validId(value);
+  return false;
+};
 
 async function usage(file) {
   let model, totals, prev;
+  let turnBase = [0, 0, 0];
   let taskCounted = false;
   let complete = false;
   let corrupt = false;
@@ -48,6 +65,7 @@ async function usage(file) {
     }
     if (type === "turn_context") {
       const next = payload?.model;
+      turnBase = prev || [0, 0, 0];
       taskCounted = false;
       complete = false;
       if (typeof next !== "string" || !next.trim() || (model !== undefined && model !== next)) {
@@ -59,6 +77,7 @@ async function usage(file) {
     }
     if (type !== "event_msg") continue;
     if (payload?.type === "task_started") {
+      turnBase = prev || [0, 0, 0];
       complete = false;
       taskCounted = false;
     } else if (payload?.type === "task_complete") {
@@ -81,7 +100,7 @@ async function usage(file) {
       } else {
         prev = counts;
         totals = counts;
-        taskCounted = true;
+        taskCounted = counts.some((n, i) => n > turnBase[i]);
       }
     }
   }
