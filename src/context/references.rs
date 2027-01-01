@@ -90,8 +90,7 @@ pub(super) fn symbols_with_source(
     let mut new = None;
     let mut mask = CodeMask::new(path);
     let mut lines = text.lines();
-    let mut record = |line: &str, code: String, header: bool| {
-        let bucket = if header { &mut headers } else { &mut names };
+    let record = |bucket: &mut BTreeSet<String>, line: &str, code: String| {
         if line.len() <= 2048 && bucket.len() < 10 {
             if let Some(name) = declaration(&code).filter(|n| (4..=64).contains(&n.len())) {
                 bucket.insert(name.to_string());
@@ -121,26 +120,37 @@ pub(super) fn symbols_with_source(
             }
             if let Some(mut hunk) = Hunk::parse(line) {
                 let path = new.as_deref().or(old.as_deref()).unwrap_or_default();
-                record(line, CodeMask::new(path).line(line).code, true);
-                let (before, after) = masks.begin(
-                    old.as_deref().unwrap_or(path),
-                    path,
-                    hunk.next_new,
-                    &mut read_head,
-                );
+                record(&mut headers, line, CodeMask::new(path).line(line).code);
+                if headers.len() == 10 {
+                    return headers;
+                }
+                // Keep consuming the hunk even when only later headers can
+                // contribute. Reserve HEAD reads for searchable source files.
+                let mut pair = (names.len() < 10 && (path.is_empty() || !sources(path).is_empty()))
+                    .then(|| {
+                        masks.begin(
+                            old.as_deref().unwrap_or(path),
+                            new.as_deref().unwrap_or_default(),
+                            hunk.next_new,
+                            &mut read_head,
+                        )
+                    });
                 while !hunk.done() {
                     let Some(raw) = lines.next() else { break };
                     if raw.starts_with(r"\ No newline") {
                         continue;
                     }
                     hunk.consume(raw);
+                    let Some((before, after)) = pair.as_deref_mut() else {
+                        continue;
+                    };
                     let Some(source) = raw.get(1..) else { continue };
                     // A context declaration may be commented out on only one side.
                     if !raw.starts_with('+') {
-                        record(raw, before.line(source).code, false);
+                        record(&mut names, raw, before.line(source).code);
                     }
                     if !raw.starts_with('-') {
-                        record(raw, after.line(source).code, false);
+                        record(&mut names, raw, after.line(source).code);
                     }
                 }
                 masks.next = hunk.next_new;
@@ -152,7 +162,7 @@ pub(super) fn symbols_with_source(
         } else {
             line
         };
-        record(line, mask.line(source).code, false);
+        record(&mut names, line, mask.line(source).code);
     }
     headers.extend(names.into_iter().take(10 - headers.len()));
     headers
@@ -379,6 +389,68 @@ mod tests {
             "var q = `SELECT\n one\n two\n LIMIT 1`\nfunc loadOrder() {\n    retry(parse(id))";
         let names = symbols_with_source(patch, "", |_| Some(source.into()));
         assert_eq!(names, BTreeSet::from(["loadOrder".to_owned()]));
+    }
+
+    #[test]
+    fn non_source_hunks_preserve_prefix_budget_for_go_declarations() {
+        let mut patch = String::new();
+        for i in 0..16 {
+            let file = [
+                "package.json",
+                "README.md",
+                "Cargo.toml",
+                "Cargo.lock",
+                "notes.txt",
+                "LICENSE",
+            ][i % 6];
+            patch.push_str(&format!(
+                "--- a/{i}/{file}\n+++ b/{i}/{file}\n@@ -5 +5 @@\n-old\n+new\n"
+            ));
+        }
+        patch.push_str("--- a/src/db.go\n+++ b/src/db.go\n@@ -4,2 +4,3 @@\n LIMIT 1`\n func loadOrder() {\n+    retry(parse(id))");
+        let mut reads = Vec::new();
+        let names = symbols_with_source(&patch, "", |path| {
+            reads.push(path.to_owned());
+            (reads.len() <= 16 && path == "src/db.go")
+                .then(|| "var q = `SELECT\n one\n two\n".into())
+        });
+        assert_eq!(names, BTreeSet::from(["loadOrder".to_owned()]));
+        assert_eq!(reads, ["src/db.go"]);
+    }
+
+    #[test]
+    fn supported_components_and_tests_keep_prefix_masking() {
+        for path in [
+            "ui/view.vue",
+            "ui/view.svelte",
+            "tests/test.ts",
+            "test/Cart.kt",
+        ] {
+            let patch =
+                format!("--- a/{path}\n+++ b/{path}\n@@ -2 +2,2 @@\n+function hidden() {{}}\n */");
+            let mut reads = 0;
+            let names = symbols_with_source(&patch, "", |file| {
+                assert_eq!(file, path);
+                reads += 1;
+                Some("/* example\n".into())
+            });
+            assert_eq!(reads, 1, "{path}");
+            assert!(names.is_empty(), "{path}");
+        }
+    }
+
+    #[test]
+    fn full_body_bucket_still_accepts_headers_without_reading_more_prefixes() {
+        let mut patch = String::from("--- /dev/null\n+++ b/first.rs\n@@ -0,0 +1,10 @@\n");
+        for i in 0..10 {
+            patch.push_str(&format!("+fn entry{i}() {{}}\n"));
+        }
+        patch.push_str(
+            "--- a/next.rs\n+++ b/next.rs\n@@ -5 +5 @@ fn caller() {\n-old();\n+new();\n",
+        );
+        let names = symbols_with_source(&patch, "", |path| panic!("unnecessary read of {path}"));
+        assert_eq!(names.len(), 10);
+        assert!(names.contains("caller"));
     }
 
     #[test]
