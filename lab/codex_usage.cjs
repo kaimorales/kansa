@@ -9,8 +9,9 @@ const readTurnId = payload => {
   if (!isObject(payload) || payload.turn_id === undefined || payload.turn_id === null) return undefined;
   return validId(payload.turn_id) ? payload.turn_id : null;
 };
+const STANDALONE_SUBAGENTS = new Set(["review", "compact", "memory_consolidation"]);
 const validSubagent = v => {
-  if (validId(v)) return true;
+  if (typeof v === "string") return STANDALONE_SUBAGENTS.has(v);
   if (!isObject(v)) return false;
   const keys = Object.keys(v);
   if (keys.length !== 1) return false;
@@ -125,6 +126,8 @@ async function usage(file) {
         turnId = undefined;
       } else {
         complete = false;
+        if (typeof turnId === "string") closedTurns.add(turnId);
+        if (typeof id === "string") closedTurns.add(id);
         if (turnOpen) turnId = null;
       }
     } else if (payload?.type === "token_count" && payload.info != null) {

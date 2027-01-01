@@ -45,7 +45,7 @@ attempt = len((root_home / "calls").read_text().splitlines())
 result = os.environ["RESULT"]
 if result == "log_error" and attempt == 1:
     (root_home / "fail-mktemp").touch()
-if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "missing_final_total", "decreasing_counter", "decreasing_uncached", "child_only", "extra_root", "missing_meta", "malformed_child_meta", "malformed_child_obj", "malformed_child_spawn", "valid_child_spawn", "zero_usage", "zero_then_nonzero", "interrupted_followup", "interrupted_turn_context", "stale_turn_complete", "superseded_turn_complete", "repeated_turn_context", "matching_followup_turns", "switched_model") or (
+if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "missing_final_total", "decreasing_counter", "decreasing_uncached", "child_only", "extra_root", "missing_meta", "malformed_child_meta", "malformed_child_str", "malformed_child_obj", "malformed_child_spawn", "valid_child_spawn", "zero_usage", "zero_then_nonzero", "interrupted_followup", "interrupted_turn_context", "stale_turn_complete", "superseded_turn_complete", "rejected_zero_turn_complete", "repeated_turn_context", "matching_followup_turns", "switched_model") or (
     result in ("repeat_partial", "repeat_double_first", "readonly_meter", "readonly_fail") and attempt == 1
 ) or (
     result == "partial" and model == "gpt-6.2-astra"
@@ -61,6 +61,8 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
         files.append((sessions / f"rollout-missing-meta-{attempt}.jsonl", None, "gpt-6.2-sol"))
     if result == "malformed_child_meta" and attempt == 1:
         files.append((sessions / f"rollout-malformed-child-{attempt}.jsonl", "bad_child", "gpt-6.2-sol"))
+    if result == "malformed_child_str" and attempt == 1:
+        files.append((sessions / f"rollout-malformed-child-str-{attempt}.jsonl", "bad_child_str", "gpt-6.2-sol"))
     if result == "malformed_child_obj" and attempt == 1:
         files.append((sessions / f"rollout-malformed-child-obj-{attempt}.jsonl", "bad_child_obj", "gpt-6.2-sol"))
     if result == "malformed_child_spawn" and attempt == 1:
@@ -71,6 +73,8 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
         with path.open("w") as log:
             if is_root == "bad_child":
                 print(json.dumps(dict(type="session_meta", payload=dict(source=dict(subagent=None)))), file=log)
+            elif is_root == "bad_child_str":
+                print(json.dumps(dict(type="session_meta", payload=dict(source=dict(subagent="thread_spawn")))), file=log)
             elif is_root == "bad_child_obj":
                 print(json.dumps(dict(type="session_meta", payload=dict(source=dict(subagent={"": None})))), file=log)
             elif is_root == "bad_child_spawn":
@@ -78,14 +82,14 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
             elif is_root == "valid_child_spawn":
                 print(json.dumps(dict(type="session_meta", payload=dict(source=dict(subagent=dict(thread_spawn=dict(parent_thread_id="01a2-root", depth=1)))))), file=log)
             elif is_root is not None:
-                source = "exec" if is_root else dict(subagent="collab")
+                source = "exec" if is_root else dict(subagent="review")
                 print(json.dumps(dict(type="session_meta", payload=dict(source=source))), file=log)
             reported_model = dict(id=file_model) if result == "bad_model" and file_model == "gpt-6.2-sol" else file_model
             if result == "switched_model" and model == "gpt-6.2-astra":
                 print(json.dumps(dict(type="turn_context", payload=dict(model="gpt-6.2-sol"))), file=log)
                 print(json.dumps(dict(type="event_msg", payload=dict(type="token_count",
                                  info=dict(total_token_usage=dict(input_tokens=60, cached_input_tokens=2, output_tokens=4))))), file=log)
-            turn_a = dict(turn_id="turn-a") if result in ("stale_turn_complete", "superseded_turn_complete", "repeated_turn_context", "matching_followup_turns") and model == "gpt-6.2-sol" else {}
+            turn_a = dict(turn_id="turn-a") if result in ("stale_turn_complete", "superseded_turn_complete", "rejected_zero_turn_complete", "repeated_turn_context", "matching_followup_turns") and model == "gpt-6.2-sol" else {}
             if turn_a:
                 print(json.dumps(dict(type="event_msg", payload=dict(type="task_started", **turn_a))), file=log)
             print(json.dumps(dict(type="turn_context", payload=dict(model=reported_model, **turn_a))), file=log)
@@ -93,7 +97,7 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
                 snapshots = ((100, 0, 4), (110, 50, 4))
             elif result == "decreasing_counter" and model == "gpt-6.2-sol":
                 snapshots = ((100, 2, 4), (5, 2, 4))
-            elif result == "zero_usage" and model == "gpt-6.2-sol":
+            elif result in ("zero_usage", "rejected_zero_turn_complete") and model == "gpt-6.2-sol":
                 snapshots = ((0, 0, 0),)
             elif result == "zero_then_nonzero" and model == "gpt-6.2-sol":
                 snapshots = ((0, 0, 0), (100, 2, 4))
@@ -125,6 +129,11 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
                         print(json.dumps(dict(type="event_msg", payload=dict(type="token_count",
                                          info=dict(total_token_usage=dict(input_tokens=100, cached_input_tokens=2, output_tokens=4))))), file=log)
                     print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete", **turn_a))), file=log)
+                    if result == "rejected_zero_turn_complete" and model == "gpt-6.2-sol":
+                        print(json.dumps(dict(type="event_msg", payload=dict(type="task_started"))), file=log)
+                        print(json.dumps(dict(type="event_msg", payload=dict(type="token_count",
+                                         info=dict(total_token_usage=dict(input_tokens=105, cached_input_tokens=2, output_tokens=5))))), file=log)
+                        print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete", turn_id="turn-a"))), file=log)
                     if result == "interrupted_followup" and model == "gpt-6.2-sol":
                         print(json.dumps(dict(type="event_msg", payload=dict(type="task_started"))), file=log)
                     if result == "interrupted_turn_context" and model == "gpt-6.2-sol":
@@ -145,7 +154,7 @@ if result == "fail" or (result == "readonly_fail" and attempt == 2):
 finding = dict(path="order.py", line=1, severity="high", confidence=1.0,
                title="Total", body="Tax omitted", source_line="total = subtotal")
 print(json.dumps(dict(summary="Checked", verdict="comment",
-                      findings=[finding] if result in ("bug", "repeat", "repeat_partial", "repeat_double_first", "extra_root", "missing_meta", "malformed_child_meta", "malformed_child_obj", "malformed_child_spawn", "valid_child_spawn", "replace_race") else [])))
+                      findings=[finding] if result in ("bug", "repeat", "repeat_partial", "repeat_double_first", "extra_root", "missing_meta", "malformed_child_meta", "malformed_child_str", "malformed_child_obj", "malformed_child_spawn", "valid_child_spawn", "replace_race") else [])))
 """
 
 
@@ -489,6 +498,7 @@ class ReviewerTests(unittest.TestCase):
             ("interrupted_turn_context", 100),
             ("stale_turn_complete", 105),
             ("superseded_turn_complete", 105),
+            ("rejected_zero_turn_complete", 105),
         ):
             with self.subTest(case=case):
                 if (self.root / "tmp/kansa-review").exists():
@@ -524,7 +534,7 @@ class ReviewerTests(unittest.TestCase):
         self.assertIsNone(self.context.n_cache_tokens)
 
     def test_missing_session_metadata_excludes_rollout_from_trial_total(self):
-        for case in ("missing_meta", "malformed_child_meta", "malformed_child_obj", "malformed_child_spawn"):
+        for case in ("missing_meta", "malformed_child_meta", "malformed_child_str", "malformed_child_obj", "malformed_child_spawn"):
             with self.subTest(case=case):
                 if (self.root / "tmp/kansa-review").exists():
                     shutil.rmtree(self.root / "tmp/kansa-review")
