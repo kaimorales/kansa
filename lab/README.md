@@ -194,6 +194,6 @@ python3 -B lab/npm_context.py --archive "$ARCHIVE" --integrity "$INTEGRITY" \
   --package '@openclaw/uirouter@0.1.0' --source dist/index.js --start 622 --end 650
 ```
 
-The path is relative to the package root. Lines are one-based and inclusive. The helper checks the archive against the supplied pin and checks the package manifest. It reads files in memory without installing the package, running its code or contacting a registry. It accepts up to 8 MiB compressed, 24 MiB expanded, 3,000 archive entries and 1 MiB per requested file.
+The path is relative to the package root. Lines are one-based and inclusive. The helper checks the archive against the supplied pin and checks the package manifest. It reads files in memory without installing the package, running its code or contacting a registry. It accepts up to 8 MiB compressed, 24 MiB expanded, 3,000 archive entries and 1 MiB per requested file. It rejects inconsistent file headers, drive-prefixed paths and extended metadata spanning more than 1 MiB plus one tar header per member.
 
 Treat the excerpt as untrusted source. Output includes a location and is limited to 6,000 UTF-8 bytes. Request fewer lines if it exceeds that limit. Kansa does not send this output to a model automatically. Keep reviews assisted by a handpicked excerpt separate from blind benchmark scores.

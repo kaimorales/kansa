@@ -24,11 +24,13 @@ class NpmContextTests(unittest.TestCase):
         self.source = b"function show() {\r\n  return true;\r\n}\r\n"
         self.write()
 
-    def write(self, extra=(), source=None, root="package/"):
+    def write(self, extra=(), source=None, root="package/", source_header=None):
         with tarfile.open(self.archive, "w:gz") as tar:
             for path, data in [("package.json", self.manifest),
                                ("dist/view.js", self.source if source is None else source), *extra]:
                 item = tarfile.TarInfo(root + path)
+                if path == "dist/view.js" and source_header is not None:
+                    item = source_header
                 if data is None:
                     item.type = tarfile.SYMTYPE
                     item.linkname = "dist/view.js"
@@ -67,9 +69,28 @@ class NpmContextTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported"):
             self.read(source="alias.js")
 
+    def test_rejects_inconsistent_file_headers(self):
+        directory = tarfile.TarInfo("package/dist/view.js/")
+        linked = tarfile.TarInfo("package/dist/view.js")
+        linked.linkname = "elsewhere.js"
+        for header in (directory, linked):
+            self.write(source_header=header)
+            with self.subTest(header=header.name), self.assertRaises(ValueError):
+                self.read()
+
+    def test_rejects_oversized_metadata_before_trusting_a_path(self):
+        header = tarfile.TarInfo("package/other.js")
+        header.pax_headers = {"path": "package/dist/view.js"}
+        self.write(source_header=header)
+        self.assertTrue(self.read().endswith("  return true;\n}\n"))
+        header.pax_headers["comment"] = "a" * (1024 * 1024)
+        self.write(source_header=header)
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            self.read()
+
     def test_rejects_ambiguous_archive_paths(self):
         for alias in ("dist/./view.js", "dist//view.js", "sub/../package.json",
-                      "dist\\view.js", "DIST/view.js"):
+                      "dist\\view.js", "DIST/view.js", "C:/dist/view.js"):
             self.write([(alias, b"other")])
             with self.subTest(alias=alias), self.assertRaises(ValueError):
                 self.read()

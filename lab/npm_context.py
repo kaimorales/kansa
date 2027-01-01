@@ -16,6 +16,7 @@ import zlib
 MAX_ARCHIVE = 8 * 1024 * 1024
 MAX_EXPANDED = 24 * 1024 * 1024
 MAX_EXCERPT = 6000
+MAX_METADATA = 1024 * 1024
 
 
 def unique_fields(pairs):
@@ -49,20 +50,30 @@ def excerpt(archive, integrity, package, source, start, end):
     folded = {path.casefold() for path in wanted}
     files = {}
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tar:
+        next_header = 0
         for index, entry in enumerate(tar):
             if index >= 3000:
                 raise ValueError("Too many archive members")
+            # npm skips extended headers over 1 MiB. Bound the whole metadata
+            # span, including its own header, before using any path overrides.
+            metadata = entry.offset_data - next_header - tarfile.BLOCKSIZE
+            if metadata > MAX_METADATA + tarfile.BLOCKSIZE:
+                raise ValueError("Unsupported archive metadata size")
+            next_header = tar.offset
             # npm strips one raw component, including a leading dot, before
             # normalizing the remaining package-relative path.
             parts = entry.name.split("/")
             if not parts[0] or "\\" in entry.name or ".." in parts:
                 raise ValueError("Unsupported npm archive path")
             path = "/".join(part for part in parts[1:] if part not in ("", "."))
+            if re.match(r"[A-Za-z]:", path):
+                raise ValueError("Unsupported drive-prefixed archive path")
             if path not in wanted:
                 if path.casefold() in folded:
                     raise ValueError("Ambiguous case in source member")
                 continue
-            if path in files or not entry.isfile() or entry.issparse():
+            if (path in files or entry.type not in (tarfile.REGTYPE, tarfile.AREGTYPE)
+                    or entry.issparse() or entry.linkname or entry.name.endswith("/")):
                 raise ValueError("Duplicate or unsupported source member")
             if not 0 <= entry.size <= 1024 * 1024:
                 raise ValueError("Source file too large")
