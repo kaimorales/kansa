@@ -65,14 +65,17 @@ async function usage(file) {
     }
   };
   const startTurn = (id, isContext) => {
+    // Context can precede task_started. An explicit start for the same
+    // turn strengthens the completion requirement without resetting usage.
+    if (turnOpen && typeof id === "string" && turnId === id) {
+      if (!isContext) taskHasTurnId = true;
+      return;
+    }
     if (!isContext || !turnOpen) {
       openNewTurn(id, !isContext);
       return;
     }
     if (id === undefined) {
-      return;
-    }
-    if (typeof id === "string" && turnId === id) {
       return;
     }
     if (typeof id === "string" && turnId === undefined && !taskCounted) {

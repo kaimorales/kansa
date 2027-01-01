@@ -88,20 +88,24 @@ class KansaOptions(InstalledAgentOptions):
 def _observed_sessions(sessions: list):
     """Count each named session once per model within this invocation."""
     snapshots = {}
-    # A launch has one root. A copy can lose its ID but retain its role.
-    roots = {r[6] for r in sessions if r is not None and r[5] is True and r[6] is not None}
+    # Resolve missing IDs in a separate pass so file order cannot affect
+    # attribution. Role, parent and depth distinguish unrelated child groups.
+    named = {}
+    for row in sessions:
+        if row is not None and row[6] is not None:
+            group = (row[0], row[5], row[7], row[8])
+            named.setdefault(group, set()).add(row[6])
     for row in sessions:
         if row is None:
             continue
-        session_id = row[6]
-        if session_id is None and row[5] is True and roots:
-            if len(roots) != 1:
-                # Conflicting named roots leave no unique anonymous attribution.
+        identity = row[6]
+        if identity is None:
+            group = (row[0], row[5], row[7], row[8])
+            matches = named.get(group, set())
+            if len(matches) > 1:
+                # A possible copy of several siblings cannot safely add usage.
                 continue
-            session_id = next(iter(roots))
-        # Anonymous copies cannot be distinguished within the same role and
-        # parent. Keep a conservative observation, never certify the aggregate.
-        identity = session_id if session_id is not None else (row[5], row[7], row[8])
+            identity = next(iter(matches), group)
         snapshots.setdefault((identity, row[0]), []).append(row)
 
     # Rollout files are unordered. Only use an actual snapshot that covers
