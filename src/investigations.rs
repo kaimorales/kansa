@@ -175,13 +175,16 @@ fn staged_start(rows: &[Row], index: usize) -> bool {
         let (receiver, method) = callee.trim().rsplit_once('.')?;
         (matches!(method, "push" | "append" | "add") && !receiver.is_empty()).then_some(receiver)
     }
-    let Some(queue) = rows[..=index]
-        .iter()
-        .rev()
-        .filter(|r| !r.removed)
-        .take(4)
-        .find_map(|r| registration(&r.code))
-    else {
+    let mut in_async_callback = false;
+    let mut queue = None;
+    for row in rows[..=index].iter().rev().filter(|r| !r.removed).take(4) {
+        in_async_callback |= row.has("async") && (row.code.contains("=>") || row.has("function"));
+        if let Some(receiver) = registration(&row.code) {
+            queue = Some(receiver);
+            break;
+        }
+    }
+    let Some(queue) = queue.filter(|_| in_async_callback) else {
         return false;
     };
     rows[index + 1..]
@@ -535,6 +538,9 @@ mod tests {
 
     #[test]
     fn startup_sequence_requires_a_real_followup_on_the_same_side() {
+        // Recording progress around an await does not register startup callbacks.
+        let log = "+++ b/worker.ts\n@@ -0,0 +1,3 @@\n+events.push(phase);\n+await startWorker();\n+events.push(done);";
+        assert!(!plan(log).iter().any(|t| t.brief.contains("later stage")));
         for next in [
             "+// stages.push(onReconnect);",
             "+const example = 'stages.push(onReconnect)';",
