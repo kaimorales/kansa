@@ -28,6 +28,17 @@ impl HunkMasks {
         start: u32,
         read_head: &mut impl FnMut(&str) -> Option<String>,
     ) -> &mut (CodeMask, CodeMask) {
+        self.begin_with_gap(old, new, start, read_head, |_, _, _| {})
+    }
+
+    fn begin_with_gap(
+        &mut self,
+        old: &str,
+        new: &str,
+        start: u32,
+        read_head: &mut impl FnMut(&str) -> Option<String>,
+        mut changed: impl FnMut(u32, MaskedLine, MaskedLine),
+    ) -> &mut (CodeMask, CodeMask) {
         let fresh = || (CodeMask::new(old), CodeMask::new(new));
         let pair = self.pair.get_or_insert_with(fresh);
         let next = self.next.max(1);
@@ -49,8 +60,16 @@ impl HunkMasks {
             self.cursor += 1;
             if self.cursor >= next {
                 let line = rest[..len].trim_end_matches(['\r', '\n']);
-                pair.0.line(line);
-                pair.1.line(line);
+                let before = pair.0.line(line);
+                let after = pair.1.line(line);
+                // The first prefix only establishes lexical state. Subsequent
+                // gaps can contain real changes caused by earlier delimiters.
+                if self.next != 0
+                    && line.trim().len() <= 1000
+                    && (before.code != after.code || before.clean != after.clean)
+                {
+                    changed(self.cursor, before, after);
+                }
             }
         }
         pair
@@ -87,12 +106,21 @@ pub fn plan_with_source(
             let path = new.as_deref().or(old.as_deref()).filter(|p| production(p));
             let mut rows = Vec::new();
             let old_path = old.as_deref().or(path).unwrap_or_default();
-            let (old_mask, new_mask) = masks.begin(
+            let (old_mask, new_mask) = masks.begin_with_gap(
                 old_path,
                 path.unwrap_or_default(),
                 hunk.next_new,
                 &mut read_head,
+                |number, before, after| {
+                    if let Some(path) = path {
+                        record_lines(&mut rows, path, number, 0, Some(before), Some(after));
+                    }
+                },
             );
+            if !rows.is_empty() {
+                leads.inspect(&rows, calls);
+                rows.clear();
+            }
             while !hunk.done() {
                 let Some(raw) = lines.next() else { break };
                 if raw.starts_with(r"\ No newline") {
@@ -124,33 +152,14 @@ pub fn plan_with_source(
                 if input.trim_end().len() > 1000 {
                     continue;
                 }
-                // Comment delimiters can change whether untouched lines execute.
-                // Treat the two representations as edits only when they differ.
-                let changed = match (&old_line, &new_line) {
-                    (Some(a), Some(b)) => a.code != b.code || a.clean != b.clean,
-                    _ => true,
-                };
-                let mut record = |masked: MaskedLine, old_side: bool| {
-                    if !masked.code.is_empty() {
-                        rows.push(Row {
-                            column: indent + masked.column,
-                            path: if removed { old_path } else { path },
-                            number,
-                            removed: old_side,
-                            deleted: removed,
-                            changed,
-                            text: masked.clean,
-                            words: words(&masked.code),
-                            code: masked.code,
-                        });
-                    }
-                };
-                if let Some(line) = old_line.filter(|_| changed) {
-                    record(line, true);
-                }
-                if let Some(line) = new_line {
-                    record(line, false);
-                }
+                record_lines(
+                    &mut rows,
+                    if removed { old_path } else { path },
+                    number,
+                    indent,
+                    old_line,
+                    new_line,
+                );
             }
             masks.next = hunk.next_new;
             if hunk.done() {
@@ -895,6 +904,44 @@ struct Row<'a> {
     text: String,
     code: String,
     words: String,
+}
+
+fn record_lines<'a>(
+    rows: &mut Vec<Row<'a>>,
+    path: &'a str,
+    number: u32,
+    indent: usize,
+    old_line: Option<MaskedLine>,
+    new_line: Option<MaskedLine>,
+) {
+    let deleted = new_line.is_none();
+    // Comment delimiters can change whether untouched lines execute.
+    // Treat the two representations as edits only when they differ.
+    let changed = match (&old_line, &new_line) {
+        (Some(a), Some(b)) => a.code != b.code || a.clean != b.clean,
+        _ => true,
+    };
+    let mut record = |masked: MaskedLine, old_side: bool| {
+        if !masked.code.is_empty() {
+            rows.push(Row {
+                column: indent + masked.column,
+                path,
+                number,
+                removed: old_side,
+                deleted,
+                changed,
+                text: masked.clean,
+                words: words(&masked.code),
+                code: masked.code,
+            });
+        }
+    };
+    if let Some(line) = old_line.filter(|_| changed) {
+        record(line, true);
+    }
+    if let Some(line) = new_line {
+        record(line, false);
+    }
 }
 
 impl Row<'_> {
@@ -2171,6 +2218,46 @@ mod tests {
         assert_eq!(tasks[0].name, "contracts");
         assert!(tasks[0].brief.contains("unchanged consumers"));
         assert!(tasks[0].brief.contains("version gates"));
+    }
+
+    #[test]
+    fn comment_boundaries_change_executable_lines_between_hunks() {
+        let patch = "--- a/old.js\n+++ b/store.js\n@@ -1,3 +1,4 @@\n+/*\n a();\n b();\n c();\n@@ -5,3 +6,4 @@\n d();\n e();\n f();\n+*/";
+        let source = "/*\na();\nb();\nc();\n  fsync(fd);\nd();\ne();\nf();\n*/";
+        let checks = |text: &str, head: &str| {
+            super::plan_with_source(text, &DirectCalls::new(), &[], |_| Some(head.into()))
+        };
+        let tasks = checks(patch, source);
+        assert!(
+            tasks.iter().any(|task| task.name == "durability"
+                && task.brief.contains("head location `store.js:5`")),
+            "{tasks:?}"
+        );
+
+        // Do not infer a hidden operation without complete source evidence.
+        for head in ["", "/*\na();\nb();\nc();\n"] {
+            assert!(!checks(patch, head)
+                .iter()
+                .any(|task| task.name == "durability"));
+        }
+        let plain = patch.replace("+/*", "+// start").replace("+*/", "+// end");
+        assert!(checks(&plain, &source.replace("/*", "// start")).is_empty());
+    }
+
+    #[test]
+    fn removing_comment_boundaries_exposes_calls_in_the_gap() {
+        let patch =
+            "--- a/app.js\n+++ b/app.js\n@@ -1,2 +1 @@\n-/*\n a();\n@@ -4,2 +3 @@\n b();\n-*/";
+        let source = "a();\nretry(parse(data));\nb();";
+        let tasks =
+            super::plan_with_source(patch, &DirectCalls::new(), &[], |_| Some(source.into()));
+        assert!(
+            tasks
+                .iter()
+                .any(|task| task.name == "boundaries"
+                    && task.brief.contains("head location `app.js:2`")),
+            "{tasks:?}"
+        );
     }
 
     #[test]
