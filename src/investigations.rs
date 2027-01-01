@@ -109,7 +109,16 @@ pub fn plan_with_source(
                 let input = source.trim_start();
                 let added = raw.starts_with('+');
                 let indent = source.len() - input.len();
-                let old_line = (!added).then(|| old_mask.line(input));
+                // An indexed call can repair stale state after a truncated
+                // prefix. On unchanged context, apply the same repair to
+                // both sides unless an edit changed their lexical state.
+                let old_line = (!added).then(|| {
+                    if !removed && old_mask == new_mask {
+                        old_mask.head_line(input, path, number, indent, calls)
+                    } else {
+                        old_mask.line(input)
+                    }
+                });
                 let new_line =
                     (!removed).then(|| new_mask.head_line(input, path, number, indent, calls));
                 if input.trim_end().len() > 1000 {
@@ -196,18 +205,21 @@ pub(crate) fn production(path: &str) -> bool {
             .any(|suffix| name.ends_with(suffix))
 }
 
+#[derive(PartialEq)]
 enum HashComments {
     Always,
     Sql,
     Never,
 }
 
+#[derive(PartialEq)]
 enum BlockComments {
     None,
     Flat,
     Nested,
 }
 
+#[derive(PartialEq)]
 enum StringStyle {
     JavaScript,
     Go,
@@ -216,6 +228,7 @@ enum StringStyle {
     Other,
 }
 
+#[derive(PartialEq)]
 struct CommentStyle {
     hash: HashComments,
     line_slash: bool,
@@ -412,6 +425,7 @@ fn rust_lifetime(after_quote: &str) -> bool {
     rest.len() != after_quote.len() && !rest.starts_with('\'')
 }
 
+#[derive(PartialEq)]
 enum MultilineQuote {
     Template,
     GoRaw,
@@ -477,6 +491,7 @@ impl MultilineQuote {
     }
 }
 
+#[derive(PartialEq)]
 pub(crate) struct CodeMask {
     style: CommentStyle,
     depth: usize,
@@ -1104,6 +1119,20 @@ mod tests {
 
         let tail = "+++ b/main.ts\n@@ -7 +7,2 @@\n `;\n+retry(parse(data))";
         assert!(names(tail).contains(&"recovery"));
+    }
+
+    #[test]
+    fn recovering_at_unchanged_calls_does_not_turn_them_into_edits() {
+        let prefix = format!("const text = `{}\ncontinued\n", "x".repeat(128 * 1024));
+        let source = format!("{prefix}end`;\n// new\nworker('pause');\nworker('resume');");
+        let calls = crate::syntax::parse("app.ts", source.as_bytes())
+            .unwrap()
+            .direct_calls();
+        let calls = DirectCalls::from([("app.ts".into(), calls)]);
+        let patch = "--- a/app.ts\n+++ b/app.ts\n@@ -3,4 +3,4 @@\n end`;\n-// old\n+// new\n worker('pause');\n worker('resume');";
+        let tasks =
+            super::plan_with_source(patch, &calls, &[], |_| Some(prefix[..128 * 1024].into()));
+        assert!(tasks.is_empty(), "{tasks:?}");
     }
 
     #[test]
