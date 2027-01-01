@@ -195,17 +195,23 @@ pub(super) fn find(git: &Repo<'_>, diff: &str, paths: &[String]) -> Option<Strin
         })
         .collect();
     let mut rows = Vec::new();
-    let masked_call = format!("{tool}(_)");
+    let tool_len = tool.len();
     let matches_call = move |masked: MaskedLine| {
         let statement = masked.clean.as_str();
         let wrapper = statement.strip_suffix(';').unwrap_or(statement).trim_end();
-        let call = wrappers.iter().any(|w| {
-            wrapper
-                .strip_suffix(w)
-                .is_some_and(|s| s.is_empty() || s.ends_with([' ', '=', '.']))
-        });
-        (call && masked.code.contains(&masked_call))
-            || (argv.iter().any(|a| statement.contains(a)) && masked.code.contains("[_, _]"))
+        // Each exact pattern begins its first argument after '(' or '['.
+        // Check that quote at this occurrence, even if the same line also
+        // contains a different executable call inside an interpolation.
+        wrappers.iter().any(|w| {
+            wrapper.strip_suffix(w).is_some_and(|prefix| {
+                (prefix.is_empty() || prefix.ends_with([' ', '=', '.']))
+                    && masked.starts_literal(prefix.len() + tool_len + 1)
+            })
+        }) || argv.iter().any(|a| {
+            statement
+                .match_indices(a)
+                .any(|(start, _)| masked.starts_literal(start + 1))
+        })
     };
     for group in candidates.chunk_by(|a, b| a.0 == b.0) {
         if rows.len() == 6 {
@@ -358,6 +364,40 @@ mod tests {
                 "b.ts:2:book('list');",
                 "c.ts:2:book('list');",
                 "e.ts:1:book('list');",
+            ]
+        );
+    }
+
+    #[test]
+    fn command_arguments_must_be_in_the_executable_array() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        std::fs::write(
+            git.dir.join("example.ts"),
+            "const help = `['parcel', 'pack'] ${JSON.stringify(['x', 'y'])}`;\nrun(['parcel', 'pack']);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            git.dir.join("job.js"),
+            "const help = `['parcel', 'pack'] ${run(['parcel', 'pack'])}`;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            git.dir.join("notes.ts"),
+            "const help = `\n${run(['x', 'y'])} ['parcel', 'pack']`;\n",
+        )
+        .unwrap();
+        commit_files(&git);
+        let output = find(&git, "-parcel pack\n+parcel pack --receipt", &[]).unwrap();
+        assert_eq!(
+            output.lines().skip(1).collect::<Vec<_>>(),
+            [
+                "example.ts:2:run(['parcel', 'pack']);",
+                "job.js:1:const help = `['parcel', 'pack'] ${run(['parcel', 'pack'])}`;"
             ]
         );
     }
