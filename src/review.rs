@@ -720,7 +720,12 @@ impl ReviewEngine {
             }
         }
         let plan = if cfg.targeted_checks {
-            crate::investigations::plan(diff, &direct_calls, &siblings)
+            crate::investigations::plan_with_source(
+                diff,
+                &direct_calls,
+                &siblings,
+                crate::context::hunk_prefixes(&self.cfg.github.git_bin, path),
+            )
         } else {
             vec![]
         };

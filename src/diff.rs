@@ -318,7 +318,7 @@ pub(crate) struct Hunk {
     old_remaining: u32,
     empty_old_range: bool,
     new_remaining: u32,
-    next_new: u32,
+    pub(crate) next_new: u32,
     pub(crate) next_old: u32,
 }
 

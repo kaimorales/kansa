@@ -215,6 +215,13 @@ echo '{"summary":"verified clean","verdict":"approve","findings":[]}'
 }
 
 fn explain(root: &Path, store: &Path, options: &str) -> String {
+    explain_plan(root, store, options)["evidence"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn explain_plan(root: &Path, store: &Path, options: &str) -> serde_json::Value {
     let cfg = store.join("inspect.toml");
     fs::write(&cfg,format!("[github]\nowners=['example']\n[storage]\ndata_dir={store:?}\n[reviewer]\nbackend='agy'\nmodel='fixture'\nbin='not-a-model'\n{options}\n")).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_kansa"))
@@ -231,7 +238,37 @@ fn explain(root: &Path, store: &Path, options: &str) -> String {
     );
     let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(result["plan"]["max_calls"], 1);
-    result["plan"]["evidence"].as_str().unwrap().to_owned()
+    result["plan"].clone()
+}
+
+#[test]
+fn hunks_inside_committed_literals_keep_only_executable_operations() {
+    for (name, statement) in [
+        ("db.go", "retry(parse(q))"),
+        ("db.ts", "return retry(parse(q))"),
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let store = tempfile::tempdir().unwrap();
+        git(root, &["init", "-b", "main"]);
+        let path = root.join(name);
+        let text = "const q = `SELECT\n one\n two\n three\n four\n LIMIT 1`\n";
+        fs::write(&path, text).unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "Query"]);
+        git(root, &["switch", "-c", "topic"]);
+        fs::write(&path, format!("{text}{statement}\n")).unwrap();
+        git(root, &["commit", "-am", "Execute query"]);
+        fs::write(&path, "uncommitted local changes\n").unwrap();
+        let plan = explain_plan(root, store.path(), "syntax_index=false");
+        let checks = plan["checks"].as_array().unwrap();
+        for expected in ["recovery", "boundaries"] {
+            assert!(
+                checks.iter().any(|c| c["name"] == expected),
+                "{name} {checks:?}"
+            );
+        }
+    }
 }
 
 #[test]

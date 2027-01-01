@@ -9,24 +9,71 @@ pub struct Investigation {
     pub brief: String,
 }
 
-pub fn plan(diff: &str, calls: &DirectCalls, siblings: &[SiblingLead]) -> Vec<Investigation> {
+#[cfg(test)]
+fn plan(diff: &str, calls: &DirectCalls, siblings: &[SiblingLead]) -> Vec<Investigation> {
+    plan_with_source(diff, calls, siblings, |_| None)
+}
+
+pub fn plan_with_source(
+    diff: &str,
+    calls: &DirectCalls,
+    siblings: &[SiblingLead],
+    mut read_head: impl FnMut(&str) -> Option<String>,
+) -> Vec<Investigation> {
     let mut leads = Leads::default();
     let mut lines = diff.lines();
     let (mut old, mut new) = (None, None);
+    let mut masks = None;
+    let mut prefix;
+    let mut committed = "".lines().enumerate().peekable();
+    let mut next = 1u32;
     while let Some(line) = lines.next() {
         if line.starts_with("diff --git ") {
+            masks = None;
             (old, new) = (None, None);
         } else if let Some(raw) = line.strip_prefix("--- ") {
+            masks = None;
             old = clean_diff_path(raw, "a/");
             new = None;
         } else if let Some(raw) = line.strip_prefix("+++ ") {
+            masks = None;
             new = clean_diff_path(raw, "b/");
         } else if let Some(mut hunk) = Hunk::parse(line) {
             let path = new.as_deref().or(old.as_deref()).filter(|p| production(p));
             let mut rows = Vec::new();
             let old_path = old.as_deref().or(path).unwrap_or_default();
-            let mut old_mask = CodeMask::new(old_path);
-            let mut new_mask = CodeMask::new(path.unwrap_or_default());
+            if masks.is_none() {
+                let name = path.unwrap_or_default();
+                let head = CodeMask::new(name);
+                // Gaps between hunks are unchanged. Replay just those lines on
+                // both sides, so the patch supplies the edits exactly once.
+                prefix = if path.is_some() && new.is_some() && head.has_block_comments() {
+                    read_head(name).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                committed = prefix.lines().enumerate().peekable();
+                next = 1;
+                masks = Some((CodeMask::new(old_path), head));
+            }
+            let (old_mask, new_mask) = masks.as_mut().unwrap();
+            let start = hunk.next_new;
+            while committed
+                .peek()
+                .is_some_and(|(i, _)| i + 1 < start as usize)
+            {
+                let (i, text) = committed.next().unwrap();
+                if i + 1 >= next as usize {
+                    old_mask.line(text);
+                    new_mask.line(text);
+                    next = next.saturating_add(1);
+                }
+            }
+            if start > next {
+                // No usable prefix beyond the read limit. Fall back to the hunk.
+                *old_mask = CodeMask::new(old_path);
+                *new_mask = CodeMask::new(path.unwrap_or_default());
+            }
             while !hunk.done() {
                 let Some(raw) = lines.next() else { break };
                 if raw.starts_with(r"\ No newline") {
@@ -42,33 +89,41 @@ pub fn plan(diff: &str, calls: &DirectCalls, siblings: &[SiblingLead]) -> Vec<In
                 };
                 let input = source.trim_start();
                 let added = raw.starts_with('+');
-                // A context line can open a return object on just one side.
-                let base_context = (!removed && !added).then(|| old_mask.line(input).code);
-                let (path, masked) = if removed {
-                    (old_path, old_mask.line(input))
-                } else {
-                    (
-                        path,
-                        new_mask.head_line(input, path, number, source.len() - input.len(), calls),
-                    )
+                let indent = source.len() - input.len();
+                let old_line = (!added).then(|| old_mask.line(input));
+                let new_line =
+                    (!removed).then(|| new_mask.head_line(input, path, number, indent, calls));
+                if input.trim_end().len() > 1000 {
+                    continue;
+                }
+                // Comment delimiters can change whether untouched lines execute.
+                // Treat the two representations as edits only when they differ.
+                let changed = match (&old_line, &new_line) {
+                    (Some(a), Some(b)) => a.code != b.code || a.clean != b.clean,
+                    _ => true,
                 };
-                let base_context = base_context.filter(|code| code != &masked.code);
-                if (!masked.code.is_empty() || base_context.is_some())
-                    && input.trim_end().len() <= 1000
-                {
-                    rows.push(Row {
-                        column: source.len() - input.len() + masked.column,
-                        path,
-                        number,
-                        removed,
-                        changed: removed || added,
-                        base_context,
-                        text: masked.clean,
-                        words: words(&masked.code),
-                        code: masked.code,
-                    });
+                let mut record = |masked: MaskedLine, removed: bool| {
+                    if !masked.code.is_empty() {
+                        rows.push(Row {
+                            column: indent + masked.column,
+                            path: if removed { old_path } else { path },
+                            number: if removed { before } else { number },
+                            removed,
+                            changed,
+                            text: masked.clean,
+                            words: words(&masked.code),
+                            code: masked.code,
+                        });
+                    }
+                };
+                if let Some(line) = old_line.filter(|_| changed) {
+                    record(line, true);
+                }
+                if let Some(line) = new_line {
+                    record(line, false);
                 }
             }
+            next = hunk.next_new;
             if hunk.done() {
                 leads.inspect(&rows, calls);
             }
@@ -589,7 +644,6 @@ struct Row<'a> {
     number: u32,
     removed: bool,
     changed: bool,
-    base_context: Option<String>,
     text: String,
     code: String,
     words: String,
@@ -678,12 +732,7 @@ impl Leads {
         for removed in [false, true] {
             let mut depth = 0usize;
             for row in rows.iter().filter(|r| !r.changed || r.removed == removed) {
-                let code = if removed {
-                    row.base_context.as_deref().unwrap_or(&row.code)
-                } else {
-                    &row.code
-                };
-                let compact = code.split_whitespace().collect::<String>();
+                let compact = row.code.split_whitespace().collect::<String>();
                 if depth == 0 && !(compact.contains("return{") || compact.contains("=>({")) {
                     continue;
                 }
@@ -1516,13 +1565,43 @@ mod tests {
     }
 
     #[test]
+    fn literal_state_survives_an_unchanged_gap_between_hunks() {
+        let patch = "+++ b/query.go\n@@ -1 +1,2 @@\n var q = `SELECT\n+one\n@@ -6,2 +7,4 @@\n+retry(parse(example))\n LIMIT 1`\n+retry(parse(q))\n done()";
+        let source = "var q = `SELECT\none\ntwo\nthree\nfour\nfive\nretry(parse(example))\nLIMIT 1`\nretry(parse(q))\ndone()";
+        let tasks =
+            super::plan_with_source(patch, &DirectCalls::new(), &[], |_| Some(source.into()));
+        assert!(tasks.iter().any(|task| task.name == "recovery"));
+        assert!(
+            tasks.iter().all(|task| task.brief.contains("query.go:9")),
+            "{tasks:?}"
+        );
+    }
+
+    #[test]
+    fn changed_comment_boundaries_alter_context_fields() {
+        for patch in [
+            "@@ -1,3 +1,5 @@\n return {\n+/*\n   total,\n+*/\n }",
+            "@@ -1,5 +1,3 @@\n return {\n-/*\n   total,\n-*/\n }",
+        ] {
+            let diff = format!("--- a/cart.js\n+++ b/cart.js\n{patch}");
+            assert_eq!(names(&diff), ["contracts"]);
+        }
+        let quiet = "+++ b/cart.js\n@@ -1,3 +1,5 @@\n return {\n+/*\n   // total,\n+*/\n }";
+        assert!(names(quiet).is_empty());
+    }
+
+    #[test]
     fn return_shape_context_is_masked_on_each_revision() {
         let patch =
             "--- a/cart.js\n+++ b/cart.js\n@@ -1,3 +1,4 @@\n+/*\n return {\n-  total,\n };\n+*/";
         assert_eq!(names(patch), ["contracts"]);
         let patch =
             "--- a/cart.js\n+++ b/cart.js\n@@ -1,5 +1,2 @@\n-/*\n return {\n-  total,\n };\n-*/";
-        assert!(names(patch).is_empty());
+        // The return itself is newly executable. The deleted total was
+        // already commented out and must not be cited as a removed field.
+        let checks = plan(patch);
+        assert_eq!(checks[0].name, "contracts");
+        assert!(checks[0].brief.contains("head location `cart.js:1`"));
     }
 
     #[test]

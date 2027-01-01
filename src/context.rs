@@ -63,6 +63,21 @@ fn grep_rows(hits: &str) -> impl Iterator<Item = (&str, u32, &str)> {
     })
 }
 
+// Bound the work spent reconstructing multiline state outside changed hunks.
+// Read committed blobs only, never the working tree.
+pub fn hunk_prefixes<'a>(bin: &'a str, dir: &'a Path) -> impl FnMut(&str) -> Option<String> + 'a {
+    let repo = Repo { bin, dir };
+    let start = std::time::Instant::now();
+    let mut remaining = 16usize;
+    move |path| {
+        remaining = remaining.checked_sub(1)?;
+        let timeout = Duration::from_secs(3).checked_sub(start.elapsed())?;
+        repo.read_with_timeout(&["cat-file", "blob", &format!("HEAD:{path}")], timeout)
+            .ok()
+            .map(|(source, _)| source)
+    }
+}
+
 pub fn ownership_hint(bin: &str, dir: &Path, patch: &crate::diff::DiffMap) -> Option<String> {
     ownership::inspect(&Repo { bin, dir }, patch)
 }
