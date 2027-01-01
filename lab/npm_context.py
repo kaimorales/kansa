@@ -5,7 +5,7 @@ import gzip
 import hashlib
 import io
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import sys
 import tarfile
@@ -30,6 +30,27 @@ def invalid_constant(value):
     raise ValueError(f"Invalid JSON constant in package manifest: {value}")
 
 
+def member_path(entry, global_headers):
+    # tarfile can silently apply global names, trim directory suffixes or
+    # change sizes from sparse metadata that npm does not interpret.
+    if (entry.issparse() or "path" in global_headers
+            or any(k.startswith("GNU.sparse.") for k in entry.pax_headers)
+            or (not entry.isdir() and entry.pax_headers.get("path", "").endswith("/"))):
+        raise ValueError("Unsupported archive path or sparse metadata")
+    size = entry.pax_headers.get("size")
+    if entry.size < 0 or (size is not None and not re.fullmatch(r"[0-9]+", size)):
+        raise ValueError("Invalid archive member size")
+    # npm strips one raw component, including a leading dot, before
+    # normalizing the remaining package-relative path.
+    parts = entry.name.split("/")
+    if not parts[0] or "\\" in entry.name or ".." in parts:
+        raise ValueError("Unsupported npm archive path")
+    path = "/".join(part for part in parts[1:] if part not in ("", "."))
+    if re.match(r"[A-Za-z]:", parts[0]) or re.match(r"[A-Za-z]:", path):
+        raise ValueError("Unsupported drive-prefixed archive path")
+    return path
+
+
 def excerpt(archive, integrity, package, source, start, end):
     if not re.fullmatch(r"(?:@[a-zA-Z0-9_.-]+/)?[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.+-]+", package):
         raise ValueError("Expected an exact npm name@version")
@@ -52,6 +73,8 @@ def excerpt(archive, integrity, package, source, start, end):
 
     wanted = {"package.json", source}
     folded = {path.casefold() for path in wanted}
+    parents = {str(parent).casefold() for parent in PurePosixPath(source).parents}
+    children = tuple(path + "/" for path in folded)
     files = {}
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tar:
         next_header = 0
@@ -64,22 +87,18 @@ def excerpt(archive, integrity, package, source, start, end):
             if metadata > MAX_METADATA + tarfile.BLOCKSIZE:
                 raise ValueError("Unsupported archive metadata size")
             next_header = tar.offset
-            # npm strips one raw component, including a leading dot, before
-            # normalizing the remaining package-relative path.
-            parts = entry.name.split("/")
-            if not parts[0] or "\\" in entry.name or ".." in parts:
-                raise ValueError("Unsupported npm archive path")
-            path = "/".join(part for part in parts[1:] if part not in ("", "."))
-            if re.match(r"[A-Za-z]:", path):
-                raise ValueError("Unsupported drive-prefixed archive path")
+            path = member_path(entry, tar.pax_headers)
+            key = path.casefold()
+            if (key in parents and not entry.isdir()) or key.startswith(children):
+                raise ValueError("File and directory paths conflict")
             if path not in wanted:
-                if path.casefold() in folded:
+                if key in folded:
                     raise ValueError("Ambiguous case in source member")
                 continue
             if (path in files or entry.type not in (tarfile.REGTYPE, tarfile.AREGTYPE)
-                    or entry.issparse() or entry.linkname or entry.name.endswith("/")):
+                    or entry.linkname or entry.name.endswith("/")):
                 raise ValueError("Duplicate or unsupported source member")
-            if not 0 <= entry.size <= 1024 * 1024:
+            if entry.size > 1024 * 1024:
                 raise ValueError("Source file too large")
             files[path] = tar.extractfile(entry).read().decode("utf-8-sig")
         # tarfile stops at the first zero block. npm can read another member

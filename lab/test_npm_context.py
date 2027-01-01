@@ -28,7 +28,7 @@ class NpmContextTests(unittest.TestCase):
         with tarfile.open(self.archive, "w:gz") as tar:
             for path, data in [("package.json", self.manifest),
                                ("dist/view.js", self.source if source is None else source), *extra]:
-                item = tarfile.TarInfo(root + path)
+                item = path if isinstance(path, tarfile.TarInfo) else tarfile.TarInfo(root + path)
                 if path == "dist/view.js" and source_header is not None:
                     item = source_header
                 if data is None:
@@ -69,6 +69,42 @@ class NpmContextTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported"):
             self.read(source="alias.js")
 
+    def test_rejects_global_path_metadata(self):
+        # A global PAX path must not silently rename later members.
+        data = gzip.decompress(self.archive.read_bytes())
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            tar.getmembers()
+            offset = tar.offset
+        header = tarfile.TarInfo.create_pax_global_header({"path": "package/other.js"})
+        self.archive.write_bytes(gzip.compress(data[:offset] + header + data))
+        self.pin()
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            self.read()
+
+    def test_rejects_ambiguous_pax_fields(self):
+        for fields in ({"path": "package/dist/view.js/"}, {"GNU.sparse.realsize": "11"}):
+            header = tarfile.TarInfo("package/dist/view.js")
+            header.pax_headers = fields
+            self.write(source_header=header)
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                self.read(start=1, end=1)
+
+    def test_accepts_directory_but_not_a_link_as_parent(self):
+        parent = tarfile.TarInfo("package/dist")
+        parent.type = tarfile.DIRTYPE
+        self.write([(parent, b"")])
+        self.assertTrue(self.read().endswith("  return true;\n}\n"))
+        self.write([("dist", None)])
+        with self.assertRaisesRegex(ValueError, "conflict"):
+            self.read()
+
+    def test_validates_size_even_on_unselected_members(self):
+        other = tarfile.TarInfo("package/other.txt")
+        other.pax_headers["size"] = "1_0"
+        self.write([(other, b"0123456789")])
+        with self.assertRaisesRegex(ValueError, "size"):
+            self.read()
+
     def test_rejects_inconsistent_file_headers(self):
         directory = tarfile.TarInfo("package/dist/view.js/")
         linked = tarfile.TarInfo("package/dist/view.js")
@@ -90,10 +126,16 @@ class NpmContextTests(unittest.TestCase):
 
     def test_rejects_ambiguous_archive_paths(self):
         for alias in ("dist/./view.js", "dist//view.js", "sub/../package.json",
-                      "dist\\view.js", "DIST/view.js", "C:/dist/view.js"):
+                      "dist\\view.js", "DIST/view.js", "C:/dist/view.js", "dist", "DIST",
+                      "dist/view.js/nested"):
             self.write([(alias, b"other")])
             with self.subTest(alias=alias), self.assertRaises(ValueError):
                 self.read()
+
+    def test_drive_letter_is_not_an_archive_root(self):
+        self.write(root="C:/")
+        with self.assertRaisesRegex(ValueError, "drive"):
+            self.read()
 
     def test_strips_one_archive_root_before_matching(self):
         for root in ("./", "display-1.0.2/"):
