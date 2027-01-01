@@ -14,6 +14,7 @@ from harbor.agents.options import InstalledAgentOptions
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext, ModelUsage
 from harbor.models.trial.result import AgentInfo
+from pydantic import field_validator
 from validation_bench.agents import write_review
 from validation_bench.output import BASE_TAG, REPO_DIR, ReviewInfraError, normalize, task_coordinates
 
@@ -28,6 +29,13 @@ class KansaOptions(InstalledAgentOptions):
     adaptive_effort: bool = True
     judge_model: str | None = None
     disable_web_search: Literal[True] = True
+
+    @field_validator("judge_model")
+    @classmethod
+    def explicit_verifier(cls, value: str | None) -> str | None:
+        if value is not None and (value.strip() in ("", "default") or value != value.strip()):
+            raise ValueError("Specify an explicit judge_model or omit it for a single pass")
+        return value
 
 
 class KansaReviewer(BaseInstalledAgent):
@@ -96,7 +104,7 @@ timeout_secs = 900
             for session in sessions:
                 if session is None:
                     continue
-                model, inputs, cached, outputs = session
+                model, inputs, cached, outputs, _ = session
                 counts = usage.setdefault(model, ModelUsage())
                 counts.n_input_tokens += inputs
                 counts.n_cache_tokens += cached
@@ -104,7 +112,8 @@ timeout_secs = 900
             if usage:
                 context.model_usage = usage
             # Repeated launches of the same model need distinct, complete rollouts.
-            if expected and None not in sessions and Counter(row[0] for row in sessions) == Counter(expected):
+            complete = all(row is not None and row[4] for row in sessions)
+            if expected and complete and Counter(row[0] for row in sessions) == Counter(expected):
                 context.n_input_tokens = sum(row.n_input_tokens for row in usage.values())
                 context.n_cache_tokens = sum(row.n_cache_tokens for row in usage.values())
                 context.n_output_tokens = sum(row.n_output_tokens for row in usage.values())

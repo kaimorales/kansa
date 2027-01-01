@@ -4,11 +4,19 @@ const readline = require("node:readline");
 
 async function usage(file) {
   let model, totals;
+  let complete = false;
   const lines = readline.createInterface({ input: fs.createReadStream(file) });
   for await (const line of lines) {
     const { type, payload } = JSON.parse(line);
     if (type === "turn_context") model = payload.model;
-    if (type === "event_msg" && payload.type === "token_count" && payload.info?.total_token_usage) {
+    if (type !== "event_msg") continue;
+    if (payload.type === "task_started") {
+      complete = false;
+      totals = undefined;
+    } else if (payload.type === "task_complete") {
+      complete = true;
+    } else if (payload.type === "token_count" && payload.info?.total_token_usage) {
+      complete = false;
       // Every update is cumulative within this session.
       totals = payload.info.total_token_usage;
     }
@@ -16,7 +24,7 @@ async function usage(file) {
   if (!model || !totals) return null;
   const counts = [totals.input_tokens, totals.cached_input_tokens, totals.output_tokens];
   if (!counts.every(n => Number.isSafeInteger(n) && n >= 0) || counts[1] > counts[0]) return null;
-  return [model, ...counts];
+  return [model, ...counts, complete];
 }
 
 async function main() {
@@ -25,9 +33,15 @@ async function main() {
     // A truncated rollout must not obscure measurements from other passes.
     sessions.push(await usage(file).catch(() => null));
   }
-  const invocations = fs.existsSync("invocations")
-    ? fs.readFileSync("invocations", "utf8").split("\n").slice(0, -1)
-    : [];
+  let invocations = [];
+  try {
+    if (!fs.existsSync("incomplete-meter")) {
+      const log = fs.readFileSync("invocations", "utf8");
+      if (log.endsWith("\n")) invocations = log.slice(0, -1).split("\n");
+    }
+  } catch {
+    // An unavailable launch log only invalidates the aggregate.
+  }
   console.log(JSON.stringify({ invocations, sessions }));
 }
 

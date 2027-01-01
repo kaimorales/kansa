@@ -42,7 +42,10 @@ with (home / "calls").open("a") as log:
     print(model, file=log)
 attempt = len((home / "calls").read_text().splitlines())
 result = os.environ["RESULT"]
-if result in ("clean", "truncated", "repeat") or (result == "repeat_partial" and attempt == 1) or (
+if result == "log_error" and attempt == 1:
+    (home / "invocations").unlink()
+    (home / "invocations").mkdir()
+if result in ("clean", "truncated", "repeat", "log_error", "unfinished") or (result == "repeat_partial" and attempt == 1) or (
     result == "partial" and model == "gpt-6.2-astra"
 ):
     sessions = home / "sessions" / "2026"
@@ -53,6 +56,10 @@ if result in ("clean", "truncated", "repeat") or (result == "repeat_partial" and
             usage = dict(input_tokens=n, cached_input_tokens=2, output_tokens=4)
             print(json.dumps(dict(type="event_msg", payload=dict(type="token_count",
                              info=dict(total_token_usage=usage)))), file=log)
+            if result == "unfinished" and model == "gpt-6.2-sol":
+                break
+        else:
+            print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete"))), file=log)
         if result == "truncated" and model == "gpt-6.2-sol":
             print("{", file=log)
 if result == "fail":
@@ -186,6 +193,25 @@ class ReviewerTests(unittest.TestCase):
         self.assertEqual(list(self.context.model_usage), ["gpt-6.2-astra"])
         self.assertIsNone(self.context.n_input_tokens)
         self.assertTrue(self.review.exists())
+
+    def test_meter_failure_does_not_abort_verification(self):
+        self.review_task("log_error")
+        self.assertEqual(json.loads(self.review.read_text())["comments"], [])
+        self.assertIsNone(self.context.n_input_tokens)
+        self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, 100)
+
+    def test_complete_json_lines_alone_do_not_prove_completion(self):
+        self.review_task("unfinished")
+        self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, 5)
+        self.assertIsNone(self.context.n_input_tokens)
+        self.assertIsNone(self.context.n_output_tokens)
+        self.assertIsNone(self.context.n_cache_tokens)
+
+    def test_default_verifier_is_rejected_before_review(self):
+        self.job.agents[0].kwargs["judge_model"] = "default"
+        with self.assertRaisesRegex(ValueError, "judge_model"):
+            self.review_task("clean")
+        self.assertFalse((self.root / "tmp/kansa-review/codex/calls").exists())
 
     def test_partial_retry_usage_never_becomes_a_trial_total(self):
         self.review_task("repeat_partial")
