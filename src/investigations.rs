@@ -121,7 +121,13 @@ enum HashComments {
     Never,
 }
 
-fn comment_style(path: &str) -> (HashComments, bool, bool) {
+enum BlockComments {
+    None,
+    Flat,
+    Nested,
+}
+
+fn comment_style(path: &str) -> (HashComments, bool, BlockComments) {
     let ext = path
         .rsplit_once('.')
         .map_or("", |(_, e)| e)
@@ -132,30 +138,68 @@ fn comment_style(path: &str) -> (HashComments, bool, bool) {
         _ => HashComments::Never,
     };
     let line_slash = !matches!(ext.as_str(), "py" | "pyw" | "rb" | "ex" | "sql" | "html");
-    let block_slash = !matches!(ext.as_str(), "py" | "pyw" | "rb" | "ex" | "html");
-    (hash, line_slash, block_slash)
+    let blocks = match ext.as_str() {
+        "py" | "pyw" | "rb" | "ex" | "html" => BlockComments::None,
+        "rs" | "kt" | "swift" | "scala" | "dart" => BlockComments::Nested,
+        _ => BlockComments::Flat,
+    };
+    (hash, line_slash, blocks)
 }
 
 // Mask literal contents and comments before matching. No patch text except a
 // bounded, plain relative location goes into the specialist's instructions.
 pub(crate) fn code_only(text: &str, python: bool) -> (&str, String) {
-    code_only_styled(text, HashComments::Always, !python, !python)
+    let blocks = if python {
+        BlockComments::None
+    } else {
+        BlockComments::Flat
+    };
+    code_only_styled(text, HashComments::Always, !python, blocks)
 }
 
 fn code_only_for<'a>(text: &'a str, path: &str) -> (&'a str, String) {
-    let (hash, line_slash, block_slash) = comment_style(path);
-    code_only_styled(text, hash, line_slash, block_slash)
+    let (hash, line_slash, blocks) = comment_style(path);
+    code_only_styled(text, hash, line_slash, blocks)
+}
+
+// A leading '*' may continue a comment that started before this patch line.
+// Return a slice of the original line so call columns remain byte-accurate.
+fn after_block_comment<'a>(text: &'a str, blocks: &BlockComments) -> Option<&'a str> {
+    let body = text.strip_prefix("/*").unwrap_or(text);
+    if !matches!(blocks, BlockComments::Nested) {
+        return body.split_once("*/").map(|(_, rest)| rest);
+    }
+    let mut depth = 1;
+    let mut i = 0;
+    while let Some(pair) = body.as_bytes().get(i..i + 2) {
+        match pair {
+            b"/*" => depth += 1,
+            b"*/" => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&body[i + 2..]);
+                }
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        }
+        i += 2;
+    }
+    None
 }
 
 fn code_only_styled(
     text: &str,
     hash: HashComments,
     line_slash: bool,
-    block_slash: bool,
+    blocks: BlockComments,
 ) -> (&str, String) {
+    let block_slash = !matches!(blocks, BlockComments::None);
     let mut text = text.trim_start();
     while block_slash && (text == "*" || ["* ", "*/", "/*"].iter().any(|s| text.starts_with(s))) {
-        let Some((_, rest)) = text.strip_prefix("/*").unwrap_or(text).split_once("*/") else {
+        let Some(rest) = after_block_comment(text, &blocks) else {
             return ("", String::new());
         };
         text = rest.trim_start();
@@ -172,9 +216,12 @@ fn code_only_styled(
             && match hash {
                 HashComments::Always => true,
                 HashComments::Sql => {
-                    i == 0
-                        || (text[..i].ends_with(char::is_whitespace)
-                            && chars.peek().is_none_or(|(_, next)| next.is_whitespace()))
+                    let prefix = text[..i].trim_end();
+                    prefix.is_empty()
+                        || prefix.ends_with(';')
+                        || chars
+                            .peek()
+                            .is_none_or(|(_, next)| next.is_whitespace() || *next == '!')
                 }
                 HashComments::Never => false,
             };
@@ -569,11 +616,61 @@ mod tests {
     }
 
     #[test]
+    fn nested_comments_hide_examples_and_preserve_executable_byte_columns() {
+        for path in [
+            "main.rs",
+            "main.kt",
+            "main.swift",
+            "main.scala",
+            "main.dart",
+        ] {
+            for suffix in [" */", ""] {
+                let diff = format!("+++ b/{path}\n@@ -0,0 +1 @@\n+/* outer /* example */ retry(parse(value)){suffix}");
+                assert!(plan(&diff).is_empty(), "{path}");
+            }
+            let prefix = "  /* café /* inner */ */ ";
+            let line = format!("{prefix}retry(parse(value))");
+            let (text, code) = code_only_for(&line, path);
+            assert_eq!(text, "retry(parse(value))");
+            assert_eq!(code, text);
+            assert_eq!(text.as_ptr().addr() - line.as_ptr().addr(), prefix.len());
+        }
+        assert_eq!(
+            code_only_for("/* outer /* inner */ run()", "main.js").0,
+            "run()"
+        );
+    }
+
+    #[test]
     fn renamed_file_masks_comments_in_each_revision_language() {
         let diff = "--- a/main.py\n+++ b/main.js\n@@ -1 +1 @@\n-# retry(parse(data))\n+// retry(parse(data))";
         assert!(plan(diff).is_empty());
         let reverse = "--- a/main.js\n+++ b/main.py\n@@ -1 +1 @@\n-// retry(parse(data))\n+# retry(parse(data))";
         assert!(plan(reverse).is_empty());
+    }
+
+    #[test]
+    fn inline_mysql_comments_do_not_trigger_investigations() {
+        for suffix in ["# ", "#", "  #", "#!"] {
+            let diff = format!("--- a/query.sql\n+++ b/query.sql\n@@ -1 +1 @@\n-SELECT 1;\n+SELECT 1;{suffix}retry(parse(value))");
+            assert!(plan(&diff).is_empty(), "{suffix}");
+        }
+        for sql in [
+            "SELECT 1# retry(value)",
+            "SELECT 1 # retry(value)",
+            "SELECT 1#!hint",
+            "SELECT 1#",
+        ] {
+            assert_eq!(code_only_for(sql, "query.sql").0, "SELECT 1");
+        }
+        for sql in [
+            "CREATE TABLE #retry",
+            "SELECT * FROM ##parse_cache",
+            "SELECT data #> '{retry}'",
+            "SELECT data #>> '{retry}'",
+        ] {
+            assert_eq!(code_only_for(sql, "query.sql").0, sql);
+        }
     }
 
     #[test]

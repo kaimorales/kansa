@@ -352,6 +352,32 @@ struct Scope<'a> {
     test_only: bool,
 }
 
+// Tree-sitter keeps nested parentheses and literals in separate nodes, so
+// only commas directly inside this token tree separate predicates.
+fn cfg_requires_test(op: &str, args: Node<'_>, source: &str, depth: usize) -> bool {
+    if depth >= 128 || (depth > 0 && !matches!(op, "all" | "any")) {
+        return false;
+    }
+    let mut cursor = args.walk();
+    let tokens: Vec<_> = args
+        .children(&mut cursor)
+        .filter(|n| !n.is_extra() && !matches!(n.kind(), "(" | ")"))
+        .collect();
+    let mut predicates = tokens.split(|n| n.kind() == ",").filter(|p| !p.is_empty());
+    let requires_test = |predicate: &[Node<'_>]| match predicate {
+        [name] => &source[name.byte_range()] == "test",
+        [name, group] if group.kind() == "token_tree" => {
+            cfg_requires_test(&source[name.byte_range()], *group, source, depth + 1)
+        }
+        _ => false,
+    };
+    match op {
+        "all" => predicates.any(requires_test),
+        "any" => predicates.next().is_some_and(requires_test) && predicates.all(requires_test),
+        _ => predicates.next().is_some_and(requires_test) && predicates.next().is_none(),
+    }
+}
+
 fn rust_test_attribute(item: Node<'_>, source: &str) -> bool {
     let Some(attr) = item.named_child(0) else {
         return false;
@@ -361,12 +387,9 @@ fn rust_test_attribute(item: Node<'_>, source: &str) -> bool {
     };
     let name = &source[path.byte_range()];
     match name {
-        "cfg" => attr.child_by_field_name("arguments").is_some_and(|args| {
-            source[args.byte_range()]
-                .split_whitespace()
-                .collect::<String>()
-                == "(test)"
-        }),
+        "cfg" => attr
+            .child_by_field_name("arguments")
+            .is_some_and(|args| cfg_requires_test("cfg", args, source, 0)),
         _ => name
             .rsplit("::")
             .next()
@@ -535,17 +558,20 @@ impl Facts {
         if cursor.goto_first_child() {
             // Rust outer attributes are siblings of the declaration they govern.
             // Keep stacked attributes across comments, then consume them once.
+            // Inner attributes precede the contents of their enclosing scope.
+            let mut scope_test = test_only;
             let mut pending_test = false;
             loop {
                 let child = cursor.node();
                 match child.kind() {
+                    "inner_attribute_item" => scope_test |= rust_test_attribute(child, source),
                     "attribute_item" => pending_test |= rust_test_attribute(child, source),
                     "line_comment" | "block_comment" => {}
                     _ => {
                         let child_scope = Scope {
                             caller: next_caller,
                             in_callable: next_in_callable,
-                            test_only: test_only || pending_test,
+                            test_only: scope_test || pending_test,
                         };
                         pending_test = false;
                         if Some(child) != declared_node {
@@ -580,6 +606,48 @@ mod tests {
             .filter(|r| r.call)
             .map(|r| (r.name.as_str(), r.line, r.caller.as_deref()))
             .collect()
+    }
+
+    #[test]
+    fn rust_cfg_must_require_test_in_every_enabled_configuration() {
+        for (guard, expected) in [
+            ("#[cfg(all(test, unix))]", true),
+            ("#[cfg(any(test, all(unix, test),))]", true),
+            ("#[cfg(all(feature = \"a,b\", /* reason */ test))]", true),
+            ("#[cfg(any())]", false),
+            ("#[cfg(not(test))]", false),
+            ("#[cfg(any(test, feature = \"bench\"))]", false),
+            ("#[cfg_attr(test, allow(dead_code))]", false),
+        ] {
+            let source = format!("{guard} mod m {{ fn guarded() {{}} }} fn outside() {{}}");
+            let facts = parse("lib.rs", source.as_bytes()).unwrap();
+            let guarded = facts
+                .definitions
+                .iter()
+                .find(|d| d.name == "guarded")
+                .unwrap();
+            assert_eq!(guarded.test_only, expected, "{guard}");
+            assert!(facts
+                .definitions
+                .iter()
+                .any(|d| d.name == "outside" && !d.test_only));
+        }
+    }
+
+    #[test]
+    fn rust_inner_test_guards_apply_to_the_whole_enclosing_scope() {
+        let src = "mod m { #![cfg(all(test, unix))] fn first() {} fn second() {} } fn outside() {}";
+        let facts = parse("lib.rs", src.as_bytes()).unwrap();
+        let marked: Vec<_> = facts
+            .definitions
+            .iter()
+            .filter(|d| d.test_only)
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(marked, ["first", "second"]);
+        let file = parse("lib.rs", b"#![cfg(test)] fn first() {} fn second() {}").unwrap();
+        assert_eq!(file.definitions.len(), 2);
+        assert!(file.definitions.iter().all(|d| d.test_only));
     }
 
     #[test]

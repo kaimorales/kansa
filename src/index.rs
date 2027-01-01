@@ -21,6 +21,27 @@ const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_REFS: usize = 500_000;
 const MAX_TIME: Duration = Duration::from_secs(20);
 
+fn indexable_path(path: &str) -> bool {
+    path.len() <= 400
+        && !path.chars().any(char::is_control)
+        && !path.ends_with(".min.js")
+        && !path.ends_with(".pb.go")
+        && !path.split('/').any(|part| {
+            matches!(
+                part,
+                "node_modules"
+                    | "vendor"
+                    | "dist"
+                    | "target"
+                    | "build"
+                    | ".venv"
+                    | ".next"
+                    | "coverage"
+                    | "__pycache__"
+            )
+        })
+}
+
 struct Git<'a> {
     bin: &'a str,
     dir: &'a Path,
@@ -66,7 +87,7 @@ impl Git<'_> {
         let targets: Vec<_> = paths
             .iter()
             .map(String::as_str)
-            .filter(|p| p.len() <= 400 && syntax::language(p).is_some())
+            .filter(|p| indexable_path(p) && syntax::language(p).is_some())
             .take(64)
             .collect();
         ensure!(!targets.is_empty(), "No eligible syntax paths");
@@ -110,26 +131,7 @@ impl Git<'_> {
                     }
                     let oid = fields.next()?;
                     let size = fields.next()?.parse().ok()?;
-                    if size > MAX_FILE
-                        || path.len() > 400
-                        || path.chars().any(char::is_control)
-                        || path.split('/').any(|part| {
-                            matches!(
-                                part,
-                                "node_modules"
-                                    | "vendor"
-                                    | "dist"
-                                    | "target"
-                                    | "build"
-                                    | ".venv"
-                                    | ".next"
-                                    | "coverage"
-                                    | "__pycache__"
-                            )
-                        })
-                        || path.ends_with(".min.js")
-                        || path.ends_with(".pb.go")
-                    {
+                    if size > MAX_FILE || !indexable_path(path) {
                         return None;
                     }
                     Some(File {
@@ -183,7 +185,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v11:{}:{}", self.grammar, self.oid)
+        format!("v12:{}:{}", self.grammar, self.oid)
     }
 }
 pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, usize)>>;
@@ -446,7 +448,12 @@ fn file_basename(path: &str) -> &str {
 }
 
 fn is_non_runtime(path: &str) -> bool {
-    if !crate::investigations::production(path) {
+    if contracts::is_test(path)
+        || !crate::investigations::production(path)
+        || path
+            .split('/')
+            .any(|dir| matches!(dir, "doc" | "docs" | "example" | "examples"))
+    {
         return true;
     }
     let base = file_basename(path).to_ascii_lowercase();
@@ -506,6 +513,23 @@ fn callable_hashes(facts: &Facts) -> BTreeMap<&str, Vec<u64>> {
     map
 }
 
+fn changed_names<'a>(
+    side: &BTreeMap<&'a str, Vec<u64>>,
+    other: &BTreeMap<&str, Vec<u64>>,
+) -> BTreeSet<&'a str> {
+    side.iter()
+        .filter_map(|(&name, hashes)| {
+            // Consume matches one at a time in sorted order. An extra copy
+            // on the opposite side only counts when comparing in reverse.
+            let mut remaining = other.get(name).into_iter().flatten();
+            let unmatched = hashes
+                .iter()
+                .any(|hash| remaining.find(|h| *h >= hash) != Some(hash));
+            unmatched.then_some(name)
+        })
+        .collect()
+}
+
 fn find_siblings(
     files: &[File],
     facts: &[Option<Facts>],
@@ -539,7 +563,7 @@ fn find_siblings(
             continue;
         };
         let src = file.path.as_str();
-        if contracts::is_test(src) || is_non_runtime(src) {
+        if is_non_runtime(src) {
             continue;
         }
         if f.definitions.len() >= syntax::MAX_DEFINITIONS {
@@ -557,11 +581,6 @@ fn find_siblings(
         let new_hashes = callable_hashes(f);
         // Require two shared edits on the same side. A rename alone can
         // match both the old and new spelling in a compatibility layer.
-        let changed_names = |side: &BTreeMap<_, _>, other: &BTreeMap<_, _>| {
-            side.iter()
-                .filter_map(|(&name, hashes)| (other.get(name) != Some(hashes)).then_some(name))
-                .collect::<BTreeSet<&str>>()
-        };
         let after = changed_names(&new_hashes, &old_hashes);
         let before = changed_names(&old_hashes, &new_hashes);
         if before.len() >= 2 && before != after {
@@ -591,7 +610,7 @@ fn find_siblings(
             continue;
         };
         let sib = file.path.as_str();
-        if changed.contains(sib) || contracts::is_test(sib) || is_non_runtime(sib) {
+        if changed.contains(sib) || is_non_runtime(sib) {
             continue;
         }
         let lang = family(file.grammar);
@@ -812,6 +831,46 @@ fn prior_source(
     ))
 }
 
+fn base_paths<'a>(
+    paths: &'a [String],
+    diff: &'a DiffMap,
+    heads: &[File],
+    compare_base: bool,
+) -> Vec<&'a str> {
+    let runtime_heads: BTreeSet<_> = heads
+        .iter()
+        .map(|f| f.path.as_str())
+        .filter(|path| !is_non_runtime(path))
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut selected = Vec::new();
+    // Preserve removal priority and patch order within each runtime tier.
+    // Only compare_base needs insertion sites without a usable HEAD file.
+    for runtime in [true, false] {
+        let removals = paths
+            .iter()
+            .map(String::as_str)
+            .filter(|path| diff.removed.contains_key(*path) && is_non_runtime(path) != runtime);
+        let mapped = paths
+            .iter()
+            .filter(|path| runtime_heads.contains(path.as_str()) == runtime)
+            .map(|path| diff.previous_path(path))
+            .filter(|prev| {
+                diff.removed.contains_key(*prev)
+                    || (runtime || compare_base) && diff.insertion_sites.contains_key(*prev)
+            });
+        for prev in removals.chain(mapped) {
+            if indexable_path(prev) && syntax::language(prev).is_some() && seen.insert(prev) {
+                selected.push(prev);
+                if selected.len() == 64 {
+                    return selected;
+                }
+            }
+        }
+    }
+    selected
+}
+
 pub fn inspect(
     bin: &str,
     dir: &Path,
@@ -844,35 +903,13 @@ pub fn inspect(
     let heads = files.len();
     let mut ancestor = None;
     if let Some((diff, base)) = patch {
-        let mut removed: Vec<&str> = Vec::new();
-        let mut seen = BTreeSet::new();
-        for s in paths {
-            if removed.len() < 64
-                && syntax::language(s).is_some()
-                && diff.removed.contains_key(s.as_str())
-                && seen.insert(s.as_str())
-            {
-                removed.push(s.as_str());
-            }
-        }
-        let eligible: BTreeSet<_> = files[..heads].iter().map(|f| f.path.as_str()).collect();
-        for s in paths {
-            let prev = diff.previous_path(s);
-            if removed.len() < 64
-                && syntax::language(prev).is_some()
-                && (diff.removed.contains_key(prev)
-                    || (eligible.contains(s.as_str()) && diff.insertion_sites.contains_key(prev)))
-                && seen.insert(prev)
-            {
-                removed.push(prev);
-            }
-        }
-        if !removed.is_empty() {
+        let selected = base_paths(paths, diff, &files, compare_base);
+        if !selected.is_empty() {
             // gh and local checks both compare from the common ancestor.
             let old = (|| -> Result<Vec<File>> {
                 let oid = git.read(&["merge-base", base, "HEAD"], None, 100)?;
                 let revision = std::str::from_utf8(&oid)?.trim();
-                let old = git.files(revision, &removed)?;
+                let old = git.files(revision, &selected)?;
                 if compare_base {
                     ancestor = Some((revision.to_owned(), diff));
                 }
@@ -1442,47 +1479,145 @@ mod tests {
     }
 
     #[test]
+    fn only_runtime_heads_need_insertion_lookups_for_parity() {
+        let paths = [
+            "docs/demo.js",
+            "examples/demo.js",
+            "tests/demo.js",
+            "src/client.js",
+        ];
+        let patch: String = paths
+            .iter()
+            .map(|path| format!("--- a/{path}\n+++ b/{path}\n@@ -1 +1,2 @@\n run();\n+trace();\n"))
+            .collect();
+        let diff = DiffMap::parse(&patch);
+        let heads: Vec<_> = paths
+            .iter()
+            .map(|path| File {
+                path: path.to_string(),
+                oid: String::new(),
+                grammar: "javascript",
+                size: 0,
+            })
+            .collect();
+        assert_eq!(
+            base_paths(diff.changed_files(), &diff, &heads, false),
+            ["src/client.js"]
+        );
+        assert_eq!(
+            base_paths(diff.changed_files(), &diff, &heads, true),
+            [
+                "src/client.js",
+                "docs/demo.js",
+                "examples/demo.js",
+                "tests/demo.js"
+            ]
+        );
+    }
+
+    #[test]
     fn ignored_insertions_leave_room_for_eligible_base_files() {
+        check_base_budget("dist", true, "src/client.js", "src/native/client.js");
+    }
+
+    #[test]
+    fn ignored_modifications_and_deletions_do_not_spend_base_budget() {
+        check_base_budget("dist", false, "src/client.js", "src/native/client.js");
+    }
+
+    #[test]
+    fn runtime_insertions_precede_fixture_churn_in_the_base_budget() {
+        check_base_budget("fixtures", true, "lib/client.js", "lib/native.js");
+    }
+
+    fn check_base_budget(noise: &str, insert_only: bool, src: &str, sibling: &str) {
         let repo = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
         let dir = repo.path();
         git(dir, &["init", "-b", "main"]);
-        fs::create_dir(dir.join("dist")).unwrap();
+        fs::create_dir(dir.join(noise)).unwrap();
         let client = "function connect() {\n}\nfunction query() {\n}\n";
-        for path in ["client.js", "native.js"] {
+        for path in [src, sibling] {
+            fs::create_dir_all(dir.join(parent_dir(path))).unwrap();
             fs::write(dir.join(path), client).unwrap();
         }
         for i in 0..64 {
-            fs::write(dir.join(format!("dist/{i}.js")), "run();\n").unwrap();
+            fs::write(dir.join(format!("{noise}/{i}.js")), "run();\n").unwrap();
         }
         git(dir, &["add", "-f", "."]);
         git(dir, &["commit", "-m", "initial"]);
         for i in 0..64 {
-            fs::write(dir.join(format!("dist/{i}.js")), "run();\nmore();\n").unwrap();
+            let path = dir.join(format!("{noise}/{i}.js"));
+            if insert_only {
+                fs::write(path, "run();\nmore();\n").unwrap();
+            } else if i % 2 == 0 {
+                fs::remove_file(path).unwrap();
+            } else {
+                fs::write(path, "changed();\n").unwrap();
+            }
         }
+        fs::write(dir.join(src), client.replace("{\n", "{\n  trace();\n")).unwrap();
+        git(
+            dir,
+            &["commit", "-am", "trace calls and update unrelated files"],
+        );
+        let diff = DiffMap::parse(&git(dir, &["diff", "HEAD^", "HEAD"]));
+        assert_eq!(diff.removed.len(), if insert_only { 0 } else { 64 });
+        assert_eq!(diff.changed_files().last().unwrap(), src);
+        for compare_base in [false, true] {
+            let ev = inspect(
+                "git",
+                dir,
+                cache.path(),
+                diff.changed_files(),
+                Some((&diff, "HEAD^")),
+                compare_base,
+            )
+            .unwrap();
+            assert_eq!(ev.siblings.len(), 1, "{noise}, compare_base={compare_base}");
+            assert_eq!(ev.siblings[0].path, sibling);
+            assert_eq!(ev.siblings[0].shared, ["connect", "query"]);
+            if noise == "fixtures" && !compare_base {
+                // 65 changed files, one base blob and one sibling.
+                assert_eq!(ev.parsed + ev.reused, 67);
+            }
+        }
+    }
+
+    #[test]
+    fn compare_base_keeps_the_prior_source_when_an_insertion_exceeds_the_head_limit() {
+        let repo = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        git(dir, &["init", "-b", "main"]);
+        let old = "def amount():\n    return 42\n";
+        fs::write(dir.join("prices.py"), old).unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "initial"]);
         fs::write(
-            dir.join("client.js"),
-            client.replace("{\n", "{\n  trace();\n"),
+            dir.join("prices.py"),
+            format!("{old}#{}\n", "x".repeat(MAX_FILE)),
         )
         .unwrap();
-        git(dir, &["commit", "-am", "insertions only"]);
+        git(dir, &["commit", "-am", "append large comment"]);
         let diff = DiffMap::parse(&git(dir, &["diff", "HEAD^", "HEAD"]));
         assert!(diff.removed.is_empty());
-        assert_eq!(diff.insertion_sites.len(), 65);
-        // Put all the ignored paths ahead of the runtime change.
-        let mut paths = diff.changed_files().to_vec();
-        paths.sort_by_key(|p| !p.starts_with("dist/"));
+        assert!(diff.insertion_sites.contains_key("prices.py"));
         let ev = inspect(
             "git",
             dir,
             cache.path(),
-            &paths,
+            diff.changed_files(),
             Some((&diff, "HEAD^")),
-            false,
+            true,
         )
         .unwrap();
-        assert_eq!(ev.siblings.len(), 1);
-        assert_eq!(ev.siblings[0].path, "native.js");
+        assert!(
+            ev.text.contains("Earlier source at merge base"),
+            "{}",
+            ev.text
+        );
+        assert!(ev.text.contains("return 42"), "{}", ev.text);
     }
 
     fn sibling_leads(
@@ -1558,11 +1693,49 @@ mod tests {
     }
 
     #[test]
+    fn changed_names_consumes_each_matching_hash_once() {
+        let before = BTreeMap::from([("fetchUser", vec![1, 2, 2, 3])]);
+        let after = BTreeMap::from([("fetchUser", vec![2, 3])]);
+        assert_eq!(
+            changed_names(&before, &after),
+            BTreeSet::from(["fetchUser"])
+        );
+        assert!(changed_names(&after, &before).is_empty());
+        let fewer = BTreeMap::from([("fetchUser", vec![1, 2, 3])]);
+        assert_eq!(
+            changed_names(&before, &fewer),
+            BTreeSet::from(["fetchUser"])
+        );
+    }
+
+    #[test]
+    fn renaming_one_of_two_same_named_methods_counts_only_the_rename() {
+        let sibling = "class Native { fetchUser() {} getUser() {} }";
+        let diff = DiffMap::default();
+        for old in [
+            "class A { fetchUser() {} } class B { fetchUser() {} }",
+            "class A { fetchUser() { load(); } } class B { fetchUser() {} }",
+        ] {
+            let renamed = old.replacen("fetchUser", "getUser", 1);
+            for (before, after) in [(old, renamed.as_str()), (renamed.as_str(), old)] {
+                assert!(sibling_leads("js", Some(before), after, sibling, &diff).is_empty());
+            }
+        }
+        let both = "class A { fetchUser() {} getUser() {} } class B { fetchUser() {} }";
+        let edited = both.replacen("{}", "{ trace(); }", 2);
+        let leads = sibling_leads("js", Some(both), &edited, sibling, &diff);
+        assert_eq!(leads[0].shared, ["fetchUser", "getUser"]);
+    }
+
+    #[test]
     fn rust_test_only_definitions_are_excluded_on_both_sides() {
         let runtime = "fn round_trip() {} fn rejects_invalid_input() {}";
         let diff = DiffMap::default();
         for tests in [
             "#[cfg(test)] mod tests { fn round_trip() {} fn rejects_invalid_input() {} }",
+            "#[cfg(all(test, unix))] mod m { fn round_trip() {} fn rejects_invalid_input() {} }",
+            "#![cfg(test)] fn round_trip() {} fn rejects_invalid_input() {}",
+            "mod m { #![cfg(all(test, unix))] fn round_trip() {} fn rejects_invalid_input() {} }",
             "#[test] fn round_trip() {} #[tokio::test] async fn rejects_invalid_input() {}",
         ] {
             let edited = tests.replace("{}", "{ trace(); }");
