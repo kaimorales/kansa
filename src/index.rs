@@ -257,6 +257,7 @@ fn load(
     db: &mut Option<Connection>,
     stats: &mut Evidence,
     max_refs: usize,
+    keep_references: impl Fn(usize) -> bool,
 ) -> Result<Vec<Option<Facts>>> {
     let mut result = Vec::new();
     let mut refs = 0;
@@ -290,7 +291,9 @@ fn load(
                 serde_json::from_slice::<Facts>(&json).ok()
             });
             if let Some(facts) = &cached {
-                read_ahead += facts.references.len();
+                if keep_references(end) {
+                    read_ahead += facts.references.len();
+                }
             } else {
                 misses.push(f);
                 bytes += f.size;
@@ -323,7 +326,9 @@ fn load(
                 }
                 parsed
             };
-            refs += facts.as_ref().map_or(0, |f| f.references.len());
+            if keep_references(i) {
+                refs += facts.as_ref().map_or(0, |f| f.references.len());
+            }
             result.push(facts);
         }
         if !updates.is_empty() {
@@ -355,6 +360,15 @@ fn load(
                 if let Err(error) = write() {
                     tracing::warn!(%error,"Index cache write skipped");
                     *db = None;
+                }
+            }
+        }
+        // The cache is keyed by blob, independent of its role in this review.
+        // Drop unused references only after persisting the complete facts.
+        for (offset, entry) in result[first..].iter_mut().enumerate() {
+            if !keep_references(first + offset) {
+                if let Some(facts) = entry {
+                    facts.references = Vec::new();
                 }
             }
         }
@@ -965,7 +979,11 @@ pub fn inspect(
     let mut db = cache(store)
         .map_err(|e| tracing::warn!(error=%e,"Index cache unavailable"))
         .ok();
-    let mut facts = load(&git, &files, &mut db, &mut stats, MAX_REFS)?;
+    // Only removed lines contribute call sites on the base side. Insertion-only
+    // comparisons need definitions without displacing unchanged HEAD callers.
+    let mut facts = load(&git, &files, &mut db, &mut stats, MAX_REFS, |i| {
+        i < heads || patch.is_some_and(|(diff, _)| diff.removed.contains_key(&files[i].path))
+    })?;
     let priority = if rest.len() > 800 && facts.len() == files.len() {
         matching_paths(&git, &files, &facts, heads, patch.map(|p| p.0)).unwrap_or_default()
     } else {
@@ -1007,6 +1025,7 @@ pub fn inspect(
             &mut db,
             &mut stats,
             MAX_REFS.saturating_sub(used),
+            |_| true,
         );
         match others {
             Ok(items) => {
@@ -1397,13 +1416,68 @@ mod tests {
             start: Instant::now(),
         };
         let files = repo.files("HEAD", &["core.py"]).unwrap();
-        let facts = load(&repo, &files, &mut None, &mut Evidence::default(), 100).unwrap();
+        let facts = load(
+            &repo,
+            &files,
+            &mut None,
+            &mut Evidence::default(),
+            100,
+            |_| true,
+        )
+        .unwrap();
         let diff = DiffMap::parse(
             "--- a/core.py\n+++ b/core.py\n@@ -2 +2 @@\n-    return 0\n+    return value",
         );
         let paths = matching_paths(&repo, &files, &facts, 1, Some(&diff)).unwrap();
         assert!(paths.contains("z report.py"), "{paths:?}");
         assert!(!paths.contains("unrelated.py"));
+    }
+
+    #[test]
+    fn definition_only_bases_leave_room_for_callers_and_cache_full_facts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-b", "main"]);
+        fs::write(
+            dir.join("a.py"),
+            "def calculate(): return compute(first(), second())\n",
+        )
+        .unwrap();
+        fs::write(dir.join("b.py"), "def render(): return calculate()\n").unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "Two dense base blobs"]);
+        let g = Git {
+            bin: "git",
+            dir,
+            start: Instant::now(),
+        };
+        let files = g.files("HEAD", &[]).unwrap();
+        let mut db = Some(cache(dir).unwrap());
+        for warm in [false, true] {
+            let mut stats = Evidence::default();
+            let facts = load(&g, &files, &mut db, &mut stats, 1, |i| i == 1).unwrap();
+            assert_eq!(facts.len(), 2);
+            assert_eq!(stats.reused, if warm { 2 } else { 0 });
+            let base = facts[0].as_ref().unwrap();
+            assert_eq!(base.definitions[0].name, "calculate");
+            assert!(base.references.is_empty());
+            assert!(facts[1]
+                .as_ref()
+                .unwrap()
+                .references
+                .iter()
+                .any(|r| r.call && r.name == "calculate"));
+        }
+        // The same immutable blob may be a HEAD file on the next review.
+        let mut stats = Evidence::default();
+        let full = load(&g, &files[..1], &mut db, &mut stats, 1, |_| true).unwrap();
+        assert_eq!(stats.reused, 1);
+        assert!(full[0]
+            .as_ref()
+            .unwrap()
+            .references
+            .iter()
+            .any(|r| r.call && r.name == "compute"));
     }
 
     #[test]
@@ -1426,9 +1500,17 @@ mod tests {
         };
         let files = g.files("HEAD", &[]).unwrap();
         let mut db = Some(cache(dir).unwrap());
-        load(&g, &files[1..], &mut db, &mut Evidence::default(), 100).unwrap();
+        load(
+            &g,
+            &files[1..],
+            &mut db,
+            &mut Evidence::default(),
+            100,
+            |_| true,
+        )
+        .unwrap();
         let mut stats = Evidence::default();
-        let facts = load(&g, &files, &mut db, &mut stats, 1).unwrap();
+        let facts = load(&g, &files, &mut db, &mut stats, 1, |_| true).unwrap();
         assert_eq!(stats.parsed, 1);
         assert_eq!(stats.skipped, 1);
         assert_eq!(facts[0].as_ref().unwrap().definitions[0].name, "charge");
