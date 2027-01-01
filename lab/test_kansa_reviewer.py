@@ -45,7 +45,7 @@ attempt = len((root_home / "calls").read_text().splitlines())
 result = os.environ["RESULT"]
 if result == "log_error" and attempt == 1:
     (root_home / "fail-mktemp").touch()
-if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "decreasing_counter", "decreasing_uncached", "child_only", "extra_root", "missing_meta", "malformed_child_meta", "interrupted_followup", "switched_model") or (
+if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "missing_final_total", "decreasing_counter", "decreasing_uncached", "child_only", "extra_root", "missing_meta", "malformed_child_meta", "interrupted_followup", "switched_model") or (
     result in ("repeat_partial", "repeat_double_first", "readonly_meter", "readonly_fail") and attempt == 1
 ) or (
     result == "partial" and model == "gpt-6.2-astra"
@@ -89,9 +89,9 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
                     print(json.dumps(dict(type="event_msg", payload=dict(type="token_count", info=None))), file=log)
                 if result == "unfinished" and model == "gpt-6.2-sol":
                     break
-                if result == "malformed_final" and model == "gpt-6.2-sol":
-                    print(json.dumps(dict(type="event_msg", payload=dict(type="token_count",
-                                     info=dict(total_token_usage=None)))), file=log)
+                if result in ("malformed_final", "missing_final_total") and model == "gpt-6.2-sol":
+                    info = dict(total_token_usage=None) if result == "malformed_final" else dict(last_token_usage=usage)
+                    print(json.dumps(dict(type="event_msg", payload=dict(type="token_count", info=info))), file=log)
                     print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete"))), file=log)
                     break
             else:
@@ -321,12 +321,18 @@ class ReviewerTests(unittest.TestCase):
         self.assertIsNone(self.context.n_cache_tokens)
 
     def test_malformed_final_token_count_does_not_reuse_stale_totals(self):
-        self.review_task("malformed_final")
-        self.assertEqual(list(self.context.model_usage), ["gpt-6.2-astra"])
-        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
-        self.assertIsNone(self.context.n_input_tokens)
-        self.assertIsNone(self.context.n_output_tokens)
-        self.assertIsNone(self.context.n_cache_tokens)
+        for case in ("malformed_final", "missing_final_total"):
+            with self.subTest(case=case):
+                if (self.root / "tmp/kansa-review").exists():
+                    shutil.rmtree(self.root / "tmp/kansa-review")
+                if self.review.exists():
+                    self.review.unlink()
+                self.review_task(case)
+                self.assertEqual(list(self.context.model_usage), ["gpt-6.2-astra"])
+                self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
+                self.assertIsNone(self.context.n_input_tokens)
+                self.assertIsNone(self.context.n_output_tokens)
+                self.assertIsNone(self.context.n_cache_tokens)
 
     def test_decreasing_cumulative_token_count_is_rejected(self):
         for case in ("decreasing_counter", "decreasing_uncached"):

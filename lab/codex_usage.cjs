@@ -63,12 +63,12 @@ async function usage(file) {
       taskCounted = false;
     } else if (payload?.type === "task_complete") {
       complete = taskCounted;
-    } else if (payload?.type === "token_count" && Object.hasOwn(payload.info ?? {}, "total_token_usage")) {
+    } else if (payload?.type === "token_count" && payload.info != null) {
       complete = false;
       taskCounted = false;
       // Every update is cumulative within this session; reject malformed or
       // decreasing snapshots instead of reusing stale totals.
-      const raw = payload.info.total_token_usage;
+      const raw = payload.info?.total_token_usage;
       const counts = raw ? [raw.input_tokens, raw.cached_input_tokens, raw.output_tokens] : null;
       if (
         !counts ||
