@@ -330,36 +330,43 @@ fn sql_hash_comment(prefix: &str, suffix: &str) -> bool {
         )
 }
 
+fn js_last_word(prefix: &str) -> (&str, &str) {
+    let prefix = prefix.trim_end();
+    let head = prefix.trim_end_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'));
+    (head.trim_end(), &prefix[head.len()..])
+}
+
 fn js_expression_start(prefix: &str) -> bool {
     let prefix = prefix.trim_end();
-    prefix.is_empty()
-        || prefix.ends_with(|c: char| "([{,;:?!=+-*%&|^~<>".contains(c))
-        || matches!(
-            prefix
-                .rsplit(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$'))
-                .next(),
-            Some(
-                "return"
-                    | "case"
-                    | "throw"
-                    | "in"
-                    | "of"
-                    | "typeof"
-                    | "void"
-                    | "delete"
-                    | "await"
-                    | "yield"
-                    | "new"
-            )
+    if prefix.is_empty() || prefix.ends_with(|c: char| "([{,;:?!=+-*%&|^~<>".contains(c)) {
+        return true;
+    }
+    // The export keyword may be on an earlier line. In options.default,
+    // default is a property name and the slash still means division.
+    let (head, word) = js_last_word(prefix);
+    !head.ends_with('.')
+        && matches!(
+            word,
+            "default"
+                | "return"
+                | "case"
+                | "throw"
+                | "in"
+                | "of"
+                | "typeof"
+                | "void"
+                | "delete"
+                | "await"
+                | "yield"
+                | "new"
         )
 }
 
 fn js_control_keyword(prefix: &str) -> bool {
-    let prefix = prefix.trim_end();
-    let head = prefix.trim_end_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'));
-    match &prefix[head.len()..] {
-        "if" | "while" | "for" | "with" => !head.trim_end().ends_with('.'),
-        "await" => head.trim_end().ends_with("for"),
+    let (head, word) = js_last_word(prefix);
+    match word {
+        "if" | "while" | "for" | "with" => !head.ends_with('.'),
+        "await" => head.ends_with("for"),
         _ => false,
     }
 }
@@ -651,6 +658,7 @@ impl CodeMask {
         let javascript = matches!(self.style.strings, StringStyle::JavaScript);
         let mut regex_possible = javascript;
         let mut after_condition = false;
+        let mut after_postfix = false;
         while let Some((i, c)) = chars.next() {
             let rest = &text[i..];
             let opener = block_slash && rest.starts_with("/*") && !escaped(&text[..i]);
@@ -719,8 +727,16 @@ impl CodeMask {
                     _ => {}
                 }
             }
+            // Postfix assertions and updates finish an operand. The same
+            // tokens in prefix position can precede a regex instead.
+            let update = javascript && (rest.starts_with("++") || rest.starts_with("--"));
+            let postfix = javascript
+                && (c == '!' || update)
+                && !after_condition
+                && (after_postfix || js_ends_value(code.trim_end()));
             if c == '/'
                 && regex_possible
+                && !after_postfix
                 && (!clean.is_empty() || !self.js_after_value)
                 && (after_condition || js_expression_start(&clean))
                 && !jsx_closing_tag(&clean, &rest[1..])
@@ -786,6 +802,11 @@ impl CodeMask {
                 }
             }
             if javascript && !c.is_whitespace() {
+                if update {
+                    chars.next();
+                    code.push(c);
+                }
+                after_postfix = postfix;
                 if c == '(' {
                     self.js_parens.push(if clean.is_empty() {
                         self.js_after_keyword
@@ -805,8 +826,8 @@ impl CodeMask {
         code.truncate(code.trim_end().len());
         if javascript && !code.is_empty() {
             self.js_after_keyword = js_control_keyword(&code);
-            self.js_after_value =
-                !self.js_after_keyword && !after_condition && js_ends_value(&code);
+            self.js_after_value = after_postfix
+                || (!self.js_after_keyword && !after_condition && js_ends_value(&code));
         }
         MaskedLine {
             column: start.unwrap_or_default(),
@@ -1477,6 +1498,52 @@ mod tests {
             code_only_for("n--; retry(1)", "main.js").code,
             "n--; retry(1)"
         );
+    }
+
+    #[test]
+    fn js_postfix_operators_preserve_division_and_prefix_operators_allow_regexes() {
+        for value in ["total!", "getTotal()!", "counts[0]!!", "total++", "total--"] {
+            let line = format!("const ratio = {value} / Number(count) / 100;");
+            assert_eq!(code_only_for(&line, "app.ts").code, line);
+            let patch = format!("+++ b/app.ts\n@@ -0,0 +1 @@\n+{line}");
+            assert!(names(&patch).contains(&"boundaries"), "{value}");
+
+            let mut mask = CodeMask::new("app.ts");
+            mask.line(&format!("const ratio = {value} /* units */"));
+            let division = "/ Number(count) / 100;";
+            assert_eq!(mask.line(division).code, division, "{value}");
+        }
+        for prefix in ["return !", "const ok = !!", "if (enabled) !", "++", "--"] {
+            let line = format!("{prefix}/[/*]/.lastIndex;");
+            assert_eq!(
+                code_only_for(&line, "app.js").code,
+                format!("{prefix}_.lastIndex;")
+            );
+        }
+    }
+
+    #[test]
+    fn js_export_default_can_introduce_a_regex_across_lines() {
+        let patch = "+++ b/app.js\n@@ -1,3 +1,4 @@\n export default /[/*]/;\n function run(data) {\n+  return retry(parse(data));\n }";
+        let checks = names(patch);
+        assert!(checks.contains(&"recovery") && checks.contains(&"boundaries"));
+
+        for prefix in [
+            "export default ",
+            "setup();export default",
+            "export /* note */ default\n",
+            "export\ndefault\n",
+        ] {
+            let mut mask = CodeMask::new("app.mjs");
+            let source = format!("{prefix}/[/*]retry(fake)/gi;");
+            let last = source.lines().map(|line| mask.line(line)).last().unwrap();
+            assert!(last.code.ends_with("_;"), "{prefix}");
+            assert_eq!(mask.line("run()").code, "run()");
+        }
+        for value in ["options.default", "options?.default", "defaultLimit"] {
+            let line = format!("{value} / Number(count) / 100;");
+            assert_eq!(code_only_for(&line, "app.js").code, line);
+        }
     }
 
     #[test]
