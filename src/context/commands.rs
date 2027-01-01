@@ -41,20 +41,23 @@ fn change<'a>(old: &str, new: &'a str) -> Option<Invocation<'a>> {
     (old.strip_prefix(before) == Some(tail)).then_some(Invocation { tool, verb, option })
 }
 
-// Stop after the last candidate, charging even the bytes buffered past it.
-// A failed capture with unknown consumption leaves no budget for more reads.
-fn head_prefix(
+// Verify each hit as we reach it, charging even the bytes buffered past
+// the first real call. A failed capture leaves no budget for more reads.
+fn head_match(
     git: &Repo<'_>,
-    path: &str,
-    last: u32,
+    group: &[(&str, u32, &str)],
+    mut mask: CodeMask,
+    matches_call: impl Fn(MaskedLine) -> bool + Send + 'static,
     timeout: Duration,
     bytes_left: &mut usize,
-) -> Option<String> {
+) -> Option<usize> {
     let limit = std::mem::take(bytes_left);
     if limit == 0 {
         return None;
     }
-    let (status, (bytes, remaining), _, stopped) = crate::process::capture_with(
+    let path = group[0].0;
+    let targets: Vec<_> = group.iter().map(|&(_, number, _)| number).collect();
+    let (status, (matched, remaining), _, stopped) = crate::process::capture_with(
         Command::new(git.bin)
             .current_dir(git.dir)
             .args([
@@ -71,23 +74,37 @@ fn head_prefix(
             let mut reader = BufReader::with_capacity(512, input.take(limit as u64));
             let mut bytes = Vec::new();
             let mut stopped = true;
-            for _ in 0..last {
-                let start = bytes.len();
+            let mut matched = None;
+            let mut candidate = 0;
+            for number in 1.. {
+                bytes.clear();
                 if reader.read_until(b'\n', &mut bytes)? == 0 || !bytes.ends_with(b"\n") {
+                    // Trust an unterminated line only at a successful EOF,
+                    // never when the budget cut the line short.
                     stopped = reader.get_ref().limit() == 0;
-                    if stopped {
-                        // A line cut by the byte limit cannot be verified.
-                        bytes.truncate(start);
+                    if stopped || bytes.is_empty() {
+                        break;
                     }
-                    break;
+                }
+                let line = String::from_utf8_lossy(&bytes);
+                let masked = mask.line(line.trim_end_matches(['\r', '\n']));
+                if number == targets[candidate] {
+                    if matches_call(masked) {
+                        matched = Some(candidate);
+                        break;
+                    }
+                    candidate += 1;
+                    if candidate == targets.len() {
+                        break;
+                    }
                 }
             }
-            Ok(((bytes, reader.get_ref().limit() as usize), stopped))
+            Ok(((matched, reader.get_ref().limit() as usize), stopped))
         },
     )
     .ok()?;
     *bytes_left = remaining;
-    (stopped || status.success()).then(|| String::from_utf8_lossy(&bytes).into_owned())
+    matched.filter(|_| stopped || status.success())
 }
 
 fn shell(path: &str) -> bool {
@@ -165,7 +182,7 @@ pub(super) fn find(git: &Repo<'_>, diff: &str, paths: &[String]) -> Option<Strin
         .collect();
     let mut rows = Vec::new();
     let masked_call = format!("{tool}(_)");
-    let matches_call = |masked: MaskedLine| {
+    let matches_call = move |masked: MaskedLine| {
         let statement = masked.clean.as_str();
         let wrapper = statement.strip_suffix(';').unwrap_or(statement).trim_end();
         let call = wrappers.iter().any(|w| {
@@ -191,38 +208,27 @@ pub(super) fn find(git: &Repo<'_>, diff: &str, paths: &[String]) -> Option<Strin
         if group.is_empty() {
             continue;
         }
-        let last = group[group.len() - 1].1;
-        // Git groups hits by file and line. Scan intervening lines once, so
-        // an example inside a block comment cannot claim the file's only row.
-        let mut mask = CodeMask::new(path);
-        let source = if mask.has_block_comments() {
+        let mask = CodeMask::new(path);
+        let matched = if mask.has_block_comments() {
             let Some(remaining) = budget.checked_sub(start.elapsed()) else {
                 break;
             };
-            let Some(source) = head_prefix(git, path, last, remaining, &mut bytes_left) else {
-                continue;
-            };
-            Some(source)
+            head_match(
+                git,
+                group,
+                mask,
+                matches_call.clone(),
+                remaining,
+                &mut bytes_left,
+            )
         } else {
-            None
+            group
+                .iter()
+                .position(|&(_, _, text)| matches_call(code_only_for(text, path)))
         };
-        let mut lines = source
-            .as_deref()
-            .map(|file| file.lines().map(|line| mask.line(line)).enumerate());
-        for &(_, number, text) in group {
-            let masked = if let Some(lines) = &mut lines {
-                let Some((_, line)) = lines.find(|(i, _)| *i + 1 == number as usize) else {
-                    // A hit beyond the bounded prefix has unknown comment state.
-                    break;
-                };
-                line
-            } else {
-                code_only_for(text, path)
-            };
-            if matches_call(masked) {
-                rows.push(format!("{path}:{number}:{text}"));
-                break;
-            }
+        if let Some(index) = matched {
+            let (_, number, text) = group[index];
+            rows.push(format!("{path}:{number}:{text}"));
         }
     }
     (!rows.is_empty()).then(|| format!(
@@ -250,6 +256,31 @@ mod tests {
             "Add callers",
         ])
         .unwrap();
+    }
+
+    #[test]
+    fn a_late_commented_hit_cannot_spend_the_next_callers_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        std::fs::write(
+            git.dir.join("a.ts"),
+            format!(
+                "// job\nbook('list');\n// {}\n// book('list');\n",
+                "x".repeat(129 * 1024)
+            ),
+        )
+        .unwrap();
+        std::fs::write(git.dir.join("b.ts"), "// job\nbook('list');\n").unwrap();
+        commit_files(&git);
+        let output = find(&git, "-book list\n+book list --long", &[]).unwrap();
+        assert_eq!(
+            output.lines().skip(1).collect::<Vec<_>>(),
+            ["a.ts:2:book('list');", "b.ts:2:book('list');"]
+        );
     }
 
     #[test]
