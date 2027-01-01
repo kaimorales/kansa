@@ -141,8 +141,8 @@ async function usage(file) {
       startTurn(readTurnId(payload), false);
     } else if (payload?.type === "task_complete") {
       const id = readTurnId(payload);
-      // Ignore delayed completions from an earlier, already-closed turn while a newer turn is active.
-      if (turnOpen && typeof id === "string" && closedTurns.has(id) && id !== turnId) {
+      // Ignore delayed completions from an already-closed turn, even after the last valid completion.
+      if (typeof id === "string" && closedTurns.has(id) && id !== turnId) {
         continue;
       }
       const idMatches =
