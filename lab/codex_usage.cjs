@@ -4,11 +4,18 @@ const path = require("node:path");
 const readline = require("node:readline");
 
 async function usage(file) {
-  let model, totals;
+  let model, totals, prev;
   let complete = false;
+  let corrupt = false;
+  let root = null;
   const lines = readline.createInterface({ input: fs.createReadStream(file) });
   for await (const line of lines) {
     const { type, payload } = JSON.parse(line);
+    if (type === "session_meta") {
+      const isRoot = payload?.source === "exec" && !payload?.forked_from_id;
+      if (root !== null && root !== isRoot) return null;
+      root = isRoot;
+    }
     if (type === "turn_context") model = payload.model;
     if (type !== "event_msg") continue;
     if (payload.type === "task_started") {
@@ -18,15 +25,26 @@ async function usage(file) {
       complete = true;
     } else if (payload.type === "token_count" && Object.hasOwn(payload.info ?? {}, "total_token_usage")) {
       complete = false;
-      // Every update is cumulative within this session; an explicit malformed
-      // update invalidates any earlier snapshot instead of reusing stale totals.
-      totals = payload.info.total_token_usage;
+      // Every update is cumulative within this session; reject malformed or
+      // decreasing snapshots instead of reusing stale totals.
+      const raw = payload.info.total_token_usage;
+      const counts = raw ? [raw.input_tokens, raw.cached_input_tokens, raw.output_tokens] : null;
+      if (
+        !counts ||
+        !counts.every(n => Number.isSafeInteger(n) && n >= 0) ||
+        counts[1] > counts[0] ||
+        (prev && counts.some((n, i) => n < prev[i]))
+      ) {
+        corrupt = true;
+        totals = undefined;
+      } else {
+        prev = counts;
+        totals = counts;
+      }
     }
   }
-  if (typeof model !== "string" || !model.trim() || !totals) return null;
-  const counts = [totals.input_tokens, totals.cached_input_tokens, totals.output_tokens];
-  if (!counts.every(n => Number.isSafeInteger(n) && n >= 0) || counts[1] > counts[0]) return null;
-  return [model, ...counts, complete];
+  if (corrupt || typeof model !== "string" || !model.trim() || !totals) return null;
+  return [model, ...totals, complete, root === true];
 }
 
 async function readSessions(dir) {

@@ -46,21 +46,24 @@ result = os.environ["RESULT"]
 if result == "log_error" and attempt == 1:
     (root_home / "sessions" / "2026").mkdir(parents=True, exist_ok=True)
     root_home.chmod(0o500)
-if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final") or (
+if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "decreasing_counter", "child_only") or (
     result in ("repeat_partial", "repeat_double_first", "readonly_meter", "readonly_fail") and attempt == 1
 ) or (
     result == "partial" and model == "gpt-6.2-astra"
 ):
     sessions = home / "sessions" / "2026"
     sessions.mkdir(parents=True, exist_ok=True)
-    files = [sessions / f"rollout-{model}-{attempt}.jsonl"]
+    files = [(sessions / f"rollout-{model}-{attempt}.jsonl", not (result == "child_only" and model == "gpt-6.2-sol"))]
     if result == "repeat_double_first" and attempt == 1:
-        files.append(sessions / f"rollout-{model}-{attempt}-child.jsonl")
-    for path in files:
+        files.append((sessions / f"rollout-{model}-{attempt}-child.jsonl", False))
+    for path, is_root in files:
         with path.open("w") as log:
+            source = "exec" if is_root else dict(subagent="collab")
+            print(json.dumps(dict(type="session_meta", payload=dict(source=source))), file=log)
             reported_model = dict(id=model) if result == "bad_model" and model == "gpt-6.2-sol" else model
             print(json.dumps(dict(type="turn_context", payload=dict(model=reported_model))), file=log)
-            for n in (5, 100):
+            counts = (100, 5) if result == "decreasing_counter" and model == "gpt-6.2-sol" else (5, 100)
+            for n in counts:
                 usage = dict(input_tokens=n, cached_input_tokens=2, output_tokens=4)
                 print(json.dumps(dict(type="event_msg", payload=dict(type="token_count",
                                  info=dict(total_token_usage=usage)))), file=log)
@@ -197,6 +200,20 @@ class ReviewerTests(unittest.TestCase):
         self.review_task("bug")
         self.assertEqual(json.loads(self.review.read_text())["head_sha"], self.task["head_sha"])
 
+        # A replacement commit that alters file contents must be rejected before Codex runs.
+        self.review.unlink()
+        shutil.rmtree(self.root / "tmp/kansa-review")
+        self.git("checkout", "-q", "--detach", "greptile-base")
+        (repo / "order.py").write_text("total = subtotal + tax + fee\n")
+        self.git("commit", "-qam", "Tampered replacement")
+        tampered = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "--detach", self.task["head_sha"])
+        self.git("replace", "-f", self.task["head_sha"], tampered)
+        with self.assertRaisesRegex(ReviewInfraError, "replacement"):
+            self.review_task("bug")
+        self.assertFalse((self.root / "tmp/kansa-review/codex/calls").exists())
+        self.assertFalse(self.review.exists())
+
     def test_completed_empty_review_includes_second_pass(self):
         self.review_task("clean")
         self.assertEqual(json.loads(self.review.read_text())["comments"], [])
@@ -271,6 +288,22 @@ class ReviewerTests(unittest.TestCase):
         self.review_task("malformed_final")
         self.assertEqual(list(self.context.model_usage), ["gpt-6.2-astra"])
         self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
+        self.assertIsNone(self.context.n_input_tokens)
+        self.assertIsNone(self.context.n_output_tokens)
+        self.assertIsNone(self.context.n_cache_tokens)
+
+    def test_decreasing_cumulative_token_count_is_rejected(self):
+        self.review_task("decreasing_counter")
+        self.assertEqual(list(self.context.model_usage), ["gpt-6.2-astra"])
+        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
+        self.assertIsNone(self.context.n_input_tokens)
+        self.assertIsNone(self.context.n_output_tokens)
+        self.assertIsNone(self.context.n_cache_tokens)
+
+    def test_child_only_rollout_does_not_satisfy_launch_completeness(self):
+        self.review_task("child_only")
+        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
+        self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, 100)
         self.assertIsNone(self.context.n_input_tokens)
         self.assertIsNone(self.context.n_output_tokens)
         self.assertIsNone(self.context.n_cache_tokens)

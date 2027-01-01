@@ -125,7 +125,7 @@ timeout_secs = 900
             for session in (*loose, *(row for launch in launches for row in launch["sessions"])):
                 if session is None:
                     continue
-                model, inputs, cached, outputs, _ = session
+                model, inputs, cached, outputs, _, _ = session
                 counts = usage.setdefault(model, ModelUsage())
                 counts.n_input_tokens += inputs
                 counts.n_cache_tokens += cached
@@ -133,7 +133,7 @@ timeout_secs = 900
             if usage:
                 context.model_usage = usage
             # Every launch recorded by Kansa must have its own isolated directory
-            # containing only complete rollouts, including at least one for that model.
+            # containing only complete rollouts, including exactly one root rollout for that model.
             complete = (
                 not report["incomplete"]
                 and not loose
@@ -142,7 +142,7 @@ timeout_secs = 900
                     isinstance(launch["model"], str)
                     and launch["sessions"]
                     and all(row is not None and row[4] for row in launch["sessions"])
-                    and any(row[0] == launch["model"] for row in launch["sessions"])
+                    and sum(1 for row in launch["sessions"] if row[5] and row[0] == launch["model"]) == 1
                     for launch in launches
                 )
             )
@@ -167,10 +167,35 @@ timeout_secs = 900
             # Kansa checks the common ancestor, which can still match when the tag moves.
             tag = f"refs/tags/{BASE_TAG}"
             base = await self.exec_as_agent(
-                environment, f"git rev-parse --verify {tag}^{{commit}}", cwd=REPO_DIR,
+                environment, f"git --no-replace-objects rev-parse --verify {tag}^{{commit}}", cwd=REPO_DIR,
             )
             if base.stdout.strip() != pr["merge_base_sha"]:
                 raise ValueError("Task base tag does not match the pinned merge base")
+            # Permit parent-only shallow grafts, but reject replacements that alter trees or blobs.
+            replaces = await self.exec_as_agent(
+                environment,
+                "git for-each-ref --format='%(refname) %(objectname)' refs/replace",
+                cwd=REPO_DIR,
+            )
+            for line in replaces.stdout.splitlines():
+                parts = line.split(" ")
+                if len(parts) != 2 or not parts[0].startswith("refs/replace/"):
+                    raise ValueError("Unsupported Git replacement ref")
+                orig = parts[0].removeprefix("refs/replace/")
+                repl = parts[1]
+                if not re.fullmatch(r"[0-9a-f]{40}", orig) or not re.fullmatch(r"[0-9a-f]{40}", repl):
+                    raise ValueError("Unsupported Git replacement ref")
+                trees = await self.exec_as_agent(
+                    environment,
+                    f"git --no-replace-objects cat-file -t {orig} "
+                    f"&& git --no-replace-objects cat-file -t {repl} "
+                    f"&& git --no-replace-objects rev-parse --verify {orig}^{{tree}} "
+                    f"&& git --no-replace-objects rev-parse --verify {repl}^{{tree}}",
+                    cwd=REPO_DIR,
+                )
+                lines = trees.stdout.splitlines()
+                if len(lines) != 4 or lines[0] != "commit" or lines[1] != "commit" or lines[2] != lines[3]:
+                    raise ValueError("Git replacement ref alters snapshot contents")
             await self.exec_as_agent(environment, f"mkdir -m 700 {WORK} && mkdir {WORK}/codex")
             for name, content in (("pr.json", json.dumps(pr)), ("kansa.toml", self.config())):
                 path = self.logs_dir / name
