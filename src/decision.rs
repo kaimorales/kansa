@@ -8,7 +8,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 pub const COMMENT_BYTES: usize = 65_535;
-pub const DELIVERY_MARKER_BYTES: usize = 64;
+const MARKER_START: &str = "\n<!-- kansa-delivery ";
+const MARKER_END: &str = " -->";
+pub const DELIVERY_MARKER_BYTES: usize =
+    MARKER_START.len() + 2 * crate::state::DELIVERY_TOKEN_BYTES + MARKER_END.len();
+
+pub fn delivery_marker(token: &str) -> String {
+    format!("{MARKER_START}{token}{MARKER_END}")
+}
+
 const OUTSIDE_HEADING: &str = "\n\n#### Outside the diff";
 const SIZE_LIMIT: &str = "GitHub comment size limit";
 
@@ -262,10 +270,11 @@ impl Decision {
         self.select(previous, limit, false)
     }
 
-    pub fn exceeds_delivery_limit(&self) -> bool {
+    pub fn size_exclusions(&self) -> usize {
         self.items
             .iter()
-            .any(|i| i.withheld.as_deref() == Some(SIZE_LIMIT))
+            .filter(|i| i.withheld.as_deref() == Some(SIZE_LIMIT))
+            .count()
     }
 
     pub fn filter_for_github(
@@ -394,7 +403,7 @@ impl Decision {
             body.push_str(&folded);
         }
         body.push_str(&self.footer());
-        let summary = if self.exceeds_delivery_limit() {
+        let summary = if self.size_exclusions() > 0 {
             "Some findings exceeded the GitHub comment size limit."
         } else if !self.inconclusive() && self.pruned.is_empty() && self.items.len() == count {
             self.summary.trim()
@@ -418,8 +427,16 @@ impl Decision {
         let status = match count {
             0 if self.is_clean() => "No findings".to_owned(),
             0 => "Review incomplete".to_owned(),
-            1 => "1 finding to review".to_owned(),
-            n => format!("{n} findings to review"),
+            n => {
+                // Same byte length, so an exact fit still signals partial delivery.
+                let label = if self.size_exclusions() > 0 {
+                    "(partial)"
+                } else {
+                    "to review"
+                };
+                let noun = if n == 1 { "finding" } else { "findings" };
+                format!("{n} {noun} {label}")
+            }
         };
         let mut body = format!("## Kansa Review\n\n**{status}**");
         let breakdown = ["Critical", "High", "Medium", "Low", "Other"]
@@ -681,17 +698,32 @@ mod tests {
         d.summary.clear();
         d.items[0].inline = false;
         d.items[0].finding.body = "a".into();
-        let remaining = COMMENT_BYTES - DELIVERY_MARKER_BYTES - d.render().0.len();
+        let db = crate::state::StateDb::open_in_memory().unwrap();
+        let token = db.begin_delivery(&d, &HashSet::new()).unwrap();
+        let marker = delivery_marker(&token);
+        assert_eq!(marker, format!("\n<!-- kansa-delivery {token} -->"));
+        let remaining = COMMENT_BYTES - marker.len() - d.render().0.len();
         d.items[0].finding.body.push_str(&"x".repeat(remaining));
         let mut over = d.clone();
         over.items[0].finding.body.push('x');
         d.filter_for_github(&HashSet::new(), None);
-        assert_eq!(d.render().0.len() + DELIVERY_MARKER_BYTES, COMMENT_BYTES);
+        let mut body = d.render().0;
+        body.insert_str(body.rfind("\n<!-- kansa-review ").unwrap(), &marker);
+        assert_eq!(body.len(), COMMENT_BYTES);
         assert_eq!(d.count(), 1);
         over.filter_for_github(&HashSet::new(), None);
         assert_eq!(over.count(), 0);
-        assert!(over.exceeds_delivery_limit());
+        assert_eq!(over.size_exclusions(), 1);
         assert!(!over.is_clean());
+
+        let mut extra = d.items[0].clone();
+        extra.finding.title = "Another issue".into();
+        d.items.push(extra);
+        d.filter_for_github(&HashSet::new(), None);
+        let (body, _, count) = d.render();
+        assert_eq!(count, 1);
+        assert!(body.contains("1 finding (partial)"));
+        assert!(body.len() + marker.len() <= COMMENT_BYTES);
     }
 
     #[test]

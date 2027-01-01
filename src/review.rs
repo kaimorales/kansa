@@ -576,7 +576,7 @@ impl ReviewEngine {
                 !current.is_cross_repository || self.cfg.github.allow_fork_prs,
                 "Fork PR is no longer allowed"
             );
-            if d.exceeds_delivery_limit() {
+            if d.size_exclusions() > 0 {
                 return Err(
                     anyhow::anyhow!("No finding fits the GitHub comment size limit")
                         .context(ModelFailure),
@@ -625,7 +625,7 @@ impl ReviewEngine {
             .rfind("\n<!-- kansa-review ")
             .context("Missing delivery marker")?;
         let token = self.db.begin_delivery(d, &keys)?;
-        body.insert_str(idx, &format!("\n<!-- kansa-delivery {token} -->"));
+        body.insert_str(idx, &crate::decision::delivery_marker(&token));
         let id = self
             .gh
             .post_review(repo, d.pr, &d.head, &body, &comments)
@@ -636,6 +636,7 @@ impl ReviewEngine {
             pr = d.pr,
             inline = comments.len(),
             summary = count - comments.len(),
+            withheld_for_size = d.size_exclusions(),
             "Posted review"
         );
         Ok(true)
