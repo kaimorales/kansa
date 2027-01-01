@@ -1,6 +1,7 @@
 //! Choose a few independent questions from operations in changed hunks.
 //! These are leads for a reviewer, never findings or confidence scores.
 use crate::diff::{clean_diff_path, Hunk};
+use crate::index::DirectCalls;
 
 #[derive(Debug, serde::Serialize)]
 pub struct Investigation {
@@ -8,7 +9,7 @@ pub struct Investigation {
     pub brief: String,
 }
 
-pub fn plan(diff: &str) -> Vec<Investigation> {
+pub fn plan(diff: &str, calls: &DirectCalls) -> Vec<Investigation> {
     let mut leads = Leads::default();
     let mut lines = diff.lines();
     let (mut old, mut new) = (None, None);
@@ -57,7 +58,7 @@ pub fn plan(diff: &str) -> Vec<Investigation> {
                 }
             }
             if hunk.done() {
-                leads.inspect(&rows);
+                leads.inspect(&rows, calls);
             }
         }
     }
@@ -219,7 +220,7 @@ impl Leads {
         }
     }
 
-    fn inspect(&mut self, rows: &[Row]) {
+    fn inspect(&mut self, rows: &[Row], calls: &DirectCalls) {
         let changed = |removed| {
             rows.iter()
                 .filter(move |r| r.changed && r.removed == removed)
@@ -274,13 +275,15 @@ impl Leads {
             let write = has("write save persist commit flush publish enqueue send");
             let mut ask = |name, score, question| self.ask(row, name, score, question);
 
-            if matches!(
-                row.path.rsplit_once('.'),
-                Some((_, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py"))
-            ) && row.command_target().is_some_and(|name| {
+            // The patch alone cannot distinguish calls from examples inside a
+            // multiline comment or string that began outside the hunk.
+            if row.command_target().is_some_and(|name| {
                 rows.get(i + 1).is_some_and(|next| {
                     row.number.checked_add(1) == Some(next.number)
                         && next.command_target() == Some(name)
+                        && calls.get(row.path).is_some_and(|lines| {
+                            lines.contains(&row.number) && lines.contains(&next.number)
+                        })
                 })
             }) {
                 ask("callable", 9, "Trace the callee of these adjacent calls back to its production constructor or registration. Compare its real argument contract and side effects with the way existing callers use it. A permissive mock may accept arbitrary arguments. Check wrappers and overloads before reporting a concrete failure.");
@@ -401,15 +404,42 @@ impl Leads {
 mod tests {
     use super::*;
 
+    fn plan(diff: &str) -> Vec<Investigation> {
+        super::plan(diff, &DirectCalls::new())
+    }
+
+    fn indexed_plan(path: &str, prefix: &str, body: &str, suffix: &str) -> Vec<Investigation> {
+        let source = format!("{prefix}{}{suffix}", body.replace("\n+", "\n"));
+        let facts = crate::syntax::parse(path, source.as_bytes()).unwrap();
+        let calls = DirectCalls::from([(path.to_owned(), facts.direct_call_lines())]);
+        let line = prefix.lines().count() + 1;
+        super::plan(
+            &format!("+++ b/{path}\n@@ -0,0 +{line},2 @@\n+{body}"),
+            &calls,
+        )
+    }
+
+    #[test]
+    fn command_examples_outside_executable_code_stay_quiet() {
+        for (path, before, after) in [
+            ("app.py", "\"\"\"\n", "\n\"\"\""),
+            ("app.js", "/*\n", "\n*/"),
+            ("app.ts", "const example = `\n", "\n`;"),
+        ] {
+            let tasks = indexed_plan(path, before, "worker('pause')\n+worker('resume')", after);
+            assert!(!tasks.iter().any(|task| task.name == "callable"), "{path}");
+        }
+    }
+
     fn names(diff: &str) -> Vec<&'static str> {
         plan(diff).into_iter().map(|t| t.name).collect()
     }
 
     #[test]
     fn repeated_commands_check_the_real_callable_contract() {
-        let plan_for = |body| plan(&format!("+++ b/src/worker.ts\n@@ -0,0 +7,2 @@\n+{body}"));
-        let py = "+++ b/src/job.py\n@@ -0,0 +1,2 @@\n+job('start')\n+job('stop')";
-        assert!(names(py).contains(&"callable"));
+        let plan_for = |body: &str| indexed_plan("src/worker.ts", &"\n".repeat(6), body, "");
+        let py = indexed_plan("src/job.py", "", "job('start')\n+job('stop')", "");
+        assert!(py.iter().any(|task| task.name == "callable"));
         let tasks = plan_for("worker('pause'); // release lock\n+worker('resume');");
         let task = tasks.iter().find(|t| t.name == "callable").unwrap();
         assert!(task.brief.contains("src/worker.ts:7"));

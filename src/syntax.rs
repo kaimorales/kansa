@@ -289,6 +289,14 @@ fn call_end(mut node: Node<'_>) -> u32 {
 }
 
 impl Facts {
+    pub fn direct_call_lines(&self) -> std::collections::BTreeSet<u32> {
+        self.references
+            .iter()
+            .filter(|r| r.direct)
+            .map(|r| r.line)
+            .collect()
+    }
+
     fn visit(
         &mut self,
         cursor: &mut TreeCursor<'_>,
