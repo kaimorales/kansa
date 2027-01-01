@@ -237,26 +237,22 @@ fn syntax_hash(root: Node<'_>, source: &str, is_rust: bool) -> u64 {
             let child = cursor.node();
             let skip = match child.kind() {
                 "comment" | "line_comment" | "block_comment" | "html_comment" => true,
-                "inner_attribute_item"
-                    if is_rust
-                        && matches!(kind, "declaration_list" | "block")
-                        && rust_test_attribute(child, source) =>
-                {
-                    cursor.goto_parent();
-                    return state;
-                }
                 "attribute_item" if is_rust => {
                     // A test guard can follow other attributes on the same item.
-                    let before = *attributes.get_or_insert(hash);
-                    pending_test |= rust_test_attribute(child, source);
-                    if pending_test {
-                        hash = before;
-                    }
+                    attributes.get_or_insert(hash);
+                    pending_test |= matches!(rust_attribute(child, source), RustAttribute::Test);
                     pending_test
                 }
                 _ => {
-                    attributes = None;
-                    std::mem::take(&mut pending_test)
+                    let before = attributes.take().unwrap_or(hash);
+                    if std::mem::take(&mut pending_test)
+                        || (is_rust && rust_inner_test(child, source))
+                    {
+                        hash = before;
+                        true
+                    } else {
+                        false
+                    }
                 }
             };
             if !skip {
@@ -370,7 +366,7 @@ struct Scope<'a> {
     owner_hash: u64,
     caller: Option<&'a str>,
     in_callable: bool,
-    test_only: bool,
+    guards: RustGuards,
 }
 
 // Fold only owner names into the path. Hashing a whole class would make
@@ -394,9 +390,12 @@ fn owner_scope(parent: u64, node: Node<'_>, source: &str) -> u64 {
             let scope = field("trait").map_or(parent, |t| extend(parent, t));
             return field("type").map_or(scope, |ty| extend(scope, ty));
         }
-        "method_declaration" => field("receiver")
-            .and_then(|params| params.named_child(0))
-            .and_then(|param| param.child_by_field_name("type")),
+        "method_declaration" => field("receiver").and_then(|params| {
+            params
+                .named_children(&mut params.walk())
+                .find(|child| child.kind() == "parameter_declaration")
+                .and_then(|param| param.child_by_field_name("type"))
+        }),
         "variable_declarator" | "pair" | "field_definition" | "public_field_definition"
             if field("value").is_some_and(|v| matches!(v.kind(), "object" | "class")) =>
         {
@@ -434,28 +433,91 @@ fn cfg_requires_test(op: &str, args: Node<'_>, source: &str, depth: usize) -> bo
         _ => false,
     };
     match op {
+        "cfg_attr" => predicates.next().is_some_and(requires_test),
         "all" => predicates.any(requires_test),
         "any" => predicates.next().is_some_and(requires_test) && predicates.all(requires_test),
         _ => predicates.next().is_some_and(requires_test) && predicates.next().is_none(),
     }
 }
 
-fn rust_test_attribute(item: Node<'_>, source: &str) -> bool {
-    let Some(attr) = item.named_child(0) else {
-        return false;
+enum RustAttribute {
+    Test,
+    RuntimeConfig,
+    Other,
+}
+
+fn first_non_extra(node: Node<'_>) -> Option<Node<'_>> {
+    node.named_children(&mut node.walk())
+        .find(|n| !n.is_extra())
+}
+
+fn rust_attribute(item: Node<'_>, source: &str) -> RustAttribute {
+    let Some(attr) = first_non_extra(item) else {
+        return RustAttribute::Other;
     };
-    let Some(path) = attr.named_child(0) else {
-        return false;
+    let Some(path) = first_non_extra(attr) else {
+        return RustAttribute::Other;
     };
     let name = &source[path.byte_range()];
     match name {
-        "cfg" => attr
-            .child_by_field_name("arguments")
-            .is_some_and(|args| cfg_requires_test("cfg", args, source, 0)),
-        _ => name
+        "cfg" | "cfg_attr" => {
+            let only_tests = attr
+                .child_by_field_name("arguments")
+                .is_some_and(|args| cfg_requires_test(name, args, source, 0));
+            match (name, only_tests) {
+                ("cfg", true) => RustAttribute::Test,
+                // cfg_attr(test, ...) affects test builds but leaves the item available.
+                (_, true) => RustAttribute::Other,
+                _ => RustAttribute::RuntimeConfig,
+            }
+        }
+        _ if name
             .rsplit("::")
             .next()
-            .is_some_and(|last| last.trim() == "test"),
+            .is_some_and(|last| last.trim() == "test") =>
+        {
+            RustAttribute::Test
+        }
+        _ => RustAttribute::Other,
+    }
+}
+
+// Check the body before hashing its declaration or statement wrapper.
+fn rust_inner_test(node: Node<'_>, source: &str) -> bool {
+    let body = match node.kind() {
+        "mod_item" | "foreign_mod_item" | "impl_item" | "trait_item" | "function_item" => {
+            node.child_by_field_name("body")
+        }
+        "expression_statement" => first_non_extra(node).filter(|n| n.kind() == "block"),
+        "block" => Some(node),
+        _ => None,
+    };
+    let Some(body) = body else { return false };
+    body.named_children(&mut body.walk())
+        .filter(|n| !n.is_extra())
+        .take_while(|n| n.kind() == "inner_attribute_item")
+        .any(|attr| matches!(rust_attribute(attr, source), RustAttribute::Test))
+}
+
+#[derive(Clone, Copy, Default)]
+struct RustGuards {
+    test_only: bool,
+    config: Option<u64>,
+}
+
+impl RustGuards {
+    fn apply(&mut self, item: Node<'_>, source: &str) {
+        match rust_attribute(item, source) {
+            RustAttribute::Test => self.test_only = true,
+            RustAttribute::RuntimeConfig => {
+                let attr = syntax_hash(item, source, false);
+                self.config = Some(hash_bytes(
+                    self.config.unwrap_or_default(),
+                    &attr.to_le_bytes(),
+                ));
+            }
+            RustAttribute::Other => {}
+        }
     }
 }
 
@@ -480,7 +542,7 @@ impl Facts {
             owner_hash,
             caller,
             in_callable,
-            test_only,
+            guards,
         } = scope;
         let node = cursor.node();
         let kind = node.kind();
@@ -606,7 +668,8 @@ impl Facts {
                         end: end.row as u32 + u32::from(end.column != 0),
                         callable,
                         nested: in_callable,
-                        test_only,
+                        test_only: guards.test_only
+                            || (kind == "function_item" && rust_inner_test(node, source)),
                         owner_hash,
                         body_hash: if callable && !in_callable {
                             let hash_node = if kind == "function_definition" {
@@ -616,7 +679,10 @@ impl Facts {
                             } else {
                                 node
                             };
-                            syntax_hash(hash_node, source, kind == "function_item")
+                            let hash = syntax_hash(hash_node, source, kind == "function_item");
+                            guards
+                                .config
+                                .map_or(hash, |cfg| hash_bytes(hash, &cfg.to_le_bytes()))
                         } else {
                             0
                         },
@@ -628,22 +694,25 @@ impl Facts {
             // Rust outer attributes are siblings of the declaration they govern.
             // Keep stacked attributes across comments, then consume them once.
             // Inner attributes precede the contents of their enclosing scope.
-            let mut scope_test = test_only;
-            let mut pending_test = false;
+            let mut enclosing = guards;
+            let mut pending = guards;
             loop {
                 let child = cursor.node();
                 match child.kind() {
-                    "inner_attribute_item" => scope_test |= rust_test_attribute(child, source),
-                    "attribute_item" => pending_test |= rust_test_attribute(child, source),
+                    "inner_attribute_item" => {
+                        enclosing.apply(child, source);
+                        pending = enclosing;
+                    }
+                    "attribute_item" => pending.apply(child, source),
                     "line_comment" | "block_comment" => {}
                     _ => {
                         let child_scope = Scope {
                             owner_hash,
                             caller: next_caller,
                             in_callable: next_in_callable,
-                            test_only: scope_test || pending_test,
+                            guards: pending,
                         };
-                        pending_test = false;
+                        pending = enclosing;
                         if Some(child) != declared_node {
                             let field = cursor.field_name().unwrap_or_default();
                             self.visit(
@@ -692,6 +761,76 @@ mod tests {
             assert_eq!(owners.len(), 2, "{path}");
             assert_ne!(owners[0], owners[1], "{path}");
         }
+    }
+
+    #[test]
+    fn go_receiver_comments_preserve_method_identity() {
+        let hashes = |receiver: &str| {
+            let src = format!("package api\nfunc ({receiver}) Query() {{}}");
+            let facts = parse("api.go", src.as_bytes()).unwrap();
+            let method = &facts.definitions[0];
+            (method.owner_hash, method.body_hash)
+        };
+        for receiver in ["c Client", "c *Client", "*Client"] {
+            let plain = hashes(receiver);
+            assert_ne!(plain.0, 0);
+            assert_eq!(plain, hashes(&format!("/* receiver */ {receiver}")));
+        }
+    }
+
+    #[test]
+    fn rust_runtime_configuration_follows_the_guarded_declaration() {
+        let hashes = |attrs, owner| {
+            let src = format!(
+                "{owner} impl Client {{ {attrs} fn connect() {{}} fn query() {{}} }} fn outside() {{}}"
+            );
+            parse("client.rs", src.as_bytes())
+                .unwrap()
+                .definitions
+                .into_iter()
+                .filter(|d| d.callable && !d.test_only)
+                .map(|d| d.body_hash)
+                .collect::<Vec<_>>()
+        };
+        let plain = hashes("", "");
+        let native = r#"#[cfg(feature = "native")]"#;
+        let guarded = hashes(native, "");
+        assert_ne!(guarded[0], plain[0]);
+        assert_eq!(guarded[1..], plain[1..]);
+        assert_eq!(
+            guarded,
+            hashes(
+                r#"#[/* note */ cfg(feature="native")] /* note */ #[allow(unused)]"#,
+                ""
+            )
+        );
+        assert_ne!(guarded, hashes(r#"#[cfg(feature = "remote")]"#, ""));
+        assert_ne!(plain, hashes("#[cfg_attr(unix, inline)]", ""));
+        assert_eq!(plain, hashes("#[cfg_attr(test, inline)]", ""));
+        assert_eq!(plain[1..], hashes("#[cfg(test)]", ""));
+        let scoped = hashes("", native);
+        assert_ne!(scoped[0], plain[0]);
+        assert_ne!(scoped[1], plain[1]);
+        assert_eq!(scoped[2], plain[2]);
+    }
+
+    #[test]
+    fn rust_inner_test_guards_exclude_entire_nested_items_from_hashes() {
+        let hash = |item| {
+            let src = format!("fn connect() {{ {item} live(); }}");
+            parse("client.rs", src.as_bytes()).unwrap().definitions[0].body_hash
+        };
+        for item in [
+            "mod nested { #![cfg(test)] fn local() {} }",
+            "#[allow(unused)] mod nested { /* note */ #![allow(unused)] #![cfg(all(test, unix))] }",
+            "fn local() { #![cfg(test)] exercise(); }",
+            "{ #![cfg(test)] exercise(); }",
+        ] {
+            assert_eq!(hash(""), hash(item), "{item}");
+        }
+        assert_ne!(hash(""), hash("mod nested { #![cfg(unix)] fn local() {} }"));
+        let facts = parse("client.rs", b"fn connect() { #![cfg(test)] live(); }").unwrap();
+        assert!(facts.definitions[0].test_only);
     }
 
     #[test]
