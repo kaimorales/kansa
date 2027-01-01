@@ -301,7 +301,12 @@ pub(super) fn find(
         for &(_, number, text) in group {
             let prefix = format!("{path}:{number}:");
             let (snippet, end) = excerpt(text, 170usize.saturating_sub(prefix.chars().count()));
-            if !names.iter().any(|name| snippet.contains(name)) {
+            // Tokenize before clipping so a truncated identifier cannot
+            // masquerade as the whole name and use a HEAD read.
+            if !words(text)
+                .take_while(|(_, tail)| text.len() - tail.len() <= end)
+                .any(|(word, _)| names.contains(word))
+            {
                 continue;
             }
             if number > 1 && mask.has_block_comments() {
@@ -638,6 +643,38 @@ mod tests {
         let rows = find(&git, &["index.ts"], &names).unwrap();
         assert_eq!(rows.len(), 11, "{rows:?}");
         assert_eq!(rows.last().unwrap(), "b.ts:2:Runner();");
+    }
+
+    #[test]
+    fn clipped_only_names_cannot_spend_caller_read_slots() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        for i in 0..32 {
+            let path = format!("{i:02}.ts");
+            // The second excerpt ends exactly at Checkout inside CheckoutHelper.
+            let padding = 170 - format!("{path}:3:log(\"\"); Checkout").len();
+            let filler = "界".repeat(padding);
+            let gap = " ".repeat(180);
+            std::fs::write(
+                git.dir.join(path),
+                format!(
+                    "// setup\nCheckoutHelper();{gap}Checkout();\n\
+                     log(\"{filler}\"); CheckoutHelper(); Checkout();\n"
+                ),
+            )
+            .unwrap();
+        }
+        std::fs::write(git.dir.join("view.ts"), "// setup\nCheckout();\n").unwrap();
+        commit_files(&git);
+        let names = BTreeSet::from(["Checkout".to_owned()]);
+        assert_eq!(
+            find(&git, &["index.ts"], &names).unwrap(),
+            ["view.ts:2:Checkout();"]
+        );
     }
 
     #[test]

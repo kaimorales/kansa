@@ -120,6 +120,10 @@ pub(super) fn scan_head<T: Default + Send + 'static>(
     (stopped || status.success()).then_some(matched)
 }
 
+fn wrapper_prefix(prefix: &str) -> bool {
+    prefix.is_empty() || prefix.ends_with([' ', '=', '.'])
+}
+
 fn shell(path: &str) -> bool {
     matches!(
         Path::new(path).extension().and_then(|ext| ext.to_str()),
@@ -187,10 +191,14 @@ pub(super) fn find(git: &Repo<'_>, diff: &str, paths: &[String]) -> Option<Strin
                 && if shell(path) {
                     *text == bare
                 } else {
-                    wrappers
-                        .iter()
-                        .chain(&argv)
-                        .any(|pattern| text.contains(pattern))
+                    argv.iter().any(|pattern| text.contains(pattern))
+                        || wrappers.iter().any(|pattern| {
+                            text.match_indices(pattern).any(|(start, _)| {
+                                // A preceding block comment disappears during masking.
+                                let prefix = &text[..start];
+                                wrapper_prefix(prefix) || prefix.trim_end().ends_with("*/")
+                            })
+                        })
                 }
         })
         .collect();
@@ -204,8 +212,7 @@ pub(super) fn find(git: &Repo<'_>, diff: &str, paths: &[String]) -> Option<Strin
         // contains a different executable call inside an interpolation.
         wrappers.iter().any(|w| {
             wrapper.strip_suffix(w).is_some_and(|prefix| {
-                (prefix.is_empty() || prefix.ends_with([' ', '=', '.']))
-                    && masked.starts_literal(prefix.len() + tool_len + 1)
+                wrapper_prefix(prefix) && masked.starts_literal(prefix.len() + tool_len + 1)
             })
         }) || argv.iter().any(|a| {
             statement
@@ -281,6 +288,40 @@ mod tests {
             "Add callers",
         ])
         .unwrap();
+    }
+
+    #[test]
+    fn unrelated_wrapper_names_cannot_spend_the_command_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        std::fs::write(
+            git.dir.join("a.ts"),
+            format!("// {}\npnpm('test');\n", "x".repeat(129 * 1024)),
+        )
+        .unwrap();
+        for (path, line) in [
+            ("b.ts", "npm('test');"),
+            ("c.ts", "pnpm('test'); run(['npm', 'test']);"),
+            ("d.ts", "pnpm('test'); runner.npm('test');"),
+            ("e.ts", "/* docs */npm('test');"),
+        ] {
+            std::fs::write(git.dir.join(path), format!("// job\n{line}\n")).unwrap();
+        }
+        commit_files(&git);
+        let output = find(&git, "-npm test\n+npm test --silent", &[]).unwrap();
+        assert_eq!(
+            output.lines().skip(1).collect::<Vec<_>>(),
+            [
+                "b.ts:2:npm('test');",
+                "c.ts:2:pnpm('test'); run(['npm', 'test']);",
+                "d.ts:2:pnpm('test'); runner.npm('test');",
+                "e.ts:2:/* docs */npm('test');",
+            ]
+        );
     }
 
     #[test]
