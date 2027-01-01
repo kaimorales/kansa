@@ -41,21 +41,34 @@ fn change<'a>(old: &str, new: &'a str) -> Option<Invocation<'a>> {
     (old.strip_prefix(before) == Some(tail)).then_some(Invocation { tool, verb, option })
 }
 
-// Before reading the prefix, a leading // might still be inside a block
-// comment or multiline string. Keep hits that can return to executable code.
-pub(super) fn comment_only(path: &str, text: &str) -> bool {
-    text.trim_start().starts_with("//")
-        && !text.contains("*/")
-        && !text.contains("${")
-        && !text.contains('`')
-        && !text.contains("\"\"\"")
-        && !text.contains("'''")
-        && !(path.ends_with(".rs") && text.contains('"'))
-        && !(path.ends_with(".swift")
-            && text
-                .split('\\')
-                .skip(1)
-                .any(|rest| rest.trim_start_matches('#').starts_with('(')))
+// A hit inside an apparent comment can still be executable if a literal
+// or block comment from an earlier line ends before it, or an expression
+// starts inside that literal. Only consider markers preceding the hit.
+fn may_resume(path: &str, prefix: &str) -> bool {
+    if prefix.contains("*/")
+        || prefix.contains("${")
+        || prefix.contains('`')
+        || prefix.contains("\"\"\"")
+        || prefix.contains("'''")
+    {
+        return true;
+    }
+    match path.rsplit('.').next() {
+        Some("rs") => prefix.contains('"'),
+        Some("swift") => prefix
+            .split('\\')
+            .skip(1)
+            .any(|rest| rest.trim_start_matches('#').starts_with('(')),
+        Some("js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts" | "vue" | "svelte") => {
+            prefix.contains(['\'', '"', '{'])
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn comment_only(path: &str, prefix: &str) -> bool {
+    prefix.trim_start().starts_with("//")
+        && !may_resume(path, prefix)
         && CodeMask::new(path).has_block_comments()
 }
 
@@ -146,7 +159,9 @@ fn without_semicolon(statement: &str) -> &str {
 fn wrapper_candidate(text: &str, path: &str, pattern: &str) -> bool {
     text.match_indices(pattern).any(|(start, _)| {
         let prefix = &text[..start];
-        if !wrapper_prefix(prefix) && !prefix.trim_end().ends_with("*/") {
+        if comment_only(path, prefix)
+            || (!wrapper_prefix(prefix) && !prefix.trim_end().ends_with("*/"))
+        {
             return false;
         }
         // Starting at the wrapper preserves trailing quotes and block closers,
@@ -154,6 +169,23 @@ fn wrapper_candidate(text: &str, path: &str, pattern: &str) -> bool {
         let suffix = code_only_for(&text[start..], path);
         without_semicolon(&suffix.clean) == pattern
     })
+}
+
+fn matches_array(masked: &MaskedLine, pattern: &str) -> bool {
+    masked
+        .clean
+        .match_indices(pattern)
+        .any(|(start, _)| masked.starts_literal(start + 1))
+}
+
+fn array_candidate(text: &str, path: &str, pattern: &str) -> bool {
+    // A fresh mask can mistake division for a regex at the start of a line.
+    // Only discard comments here. Verify the quotes against HEAD later.
+    text.contains(pattern)
+        && (code_only_for(text, path).clean.contains(pattern)
+            || text
+                .match_indices(pattern)
+                .any(|(start, _)| may_resume(path, &text[..start])))
 }
 
 fn shell(path: &str) -> bool {
@@ -219,11 +251,11 @@ pub(super) fn find(git: &Repo<'_>, diff: &str, paths: &[String]) -> Option<Strin
             path.len() + text.len() <= 200
                 && !text.chars().any(char::is_control)
                 && !paths.iter().any(|p| p == path)
-                && !comment_only(path, text)
                 && if shell(path) {
                     *text == bare
                 } else {
-                    argv.iter().any(|pattern| text.contains(pattern))
+                    argv.iter()
+                        .any(|pattern| array_candidate(text, path, pattern))
                         || wrappers
                             .iter()
                             .any(|pattern| wrapper_candidate(text, path, pattern))
@@ -242,11 +274,7 @@ pub(super) fn find(git: &Repo<'_>, diff: &str, paths: &[String]) -> Option<Strin
             wrapper.strip_suffix(w).is_some_and(|prefix| {
                 wrapper_prefix(prefix) && masked.starts_literal(prefix.len() + tool_len + 1)
             })
-        }) || argv.iter().any(|a| {
-            statement
-                .match_indices(a)
-                .any(|(start, _)| masked.starts_literal(start + 1))
-        })
+        }) || argv.iter().any(|a| matches_array(&masked, a))
     };
     for group in candidates.chunk_by(|a, b| a.0 == b.0) {
         if rows.len() == 6 {
@@ -490,6 +518,53 @@ mod tests {
                 "b.ts:2:book('list');",
                 "c.ts:2:book('list');",
                 "e.ts:1:book('list');",
+            ]
+        );
+    }
+
+    #[test]
+    fn inert_arrays_leave_budget_for_real_commands_and_interpolations() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        std::fs::write(
+            git.dir.join("a.ts"),
+            format!("// {}\n/* ['parcel', 'pack'] */\n", "x".repeat(129 * 1024)),
+        )
+        .unwrap();
+        for (path, source) in [
+            ("b.ts", "// job\nparcel('pack');"),
+            ("c.ts", "/* docs\n// */ run(['parcel', 'pack']);"),
+            (
+                "d.ts",
+                "const note = `\n/* ${run(['parcel', 'pack'])} */\n`;",
+            ),
+            ("e.ts", "/* ['parcel', 'pack'] */ run(['parcel', 'pack']);"),
+            (
+                "f.ts",
+                "const note = \"example\\\n// note\"; run(['parcel', 'pack']);",
+            ),
+            (
+                "g.ts",
+                "const ratio = total\n/ run(['parcel', 'pack']) / 2;",
+            ),
+        ] {
+            std::fs::write(git.dir.join(path), source).unwrap();
+        }
+        commit_files(&git);
+        let output = find(&git, "-parcel pack\n+parcel pack --receipt", &[]).unwrap();
+        assert_eq!(
+            output.lines().skip(1).collect::<Vec<_>>(),
+            [
+                "b.ts:2:parcel('pack');",
+                "c.ts:2:// */ run(['parcel', 'pack']);",
+                "d.ts:2:/* ${run(['parcel', 'pack'])} */",
+                "e.ts:1:/* ['parcel', 'pack'] */ run(['parcel', 'pack']);",
+                "f.ts:2:// note\"; run(['parcel', 'pack']);",
+                "g.ts:2:/ run(['parcel', 'pack']) / 2;",
             ]
         );
     }

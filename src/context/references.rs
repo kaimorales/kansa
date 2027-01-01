@@ -322,14 +322,17 @@ pub(super) fn find(
             // masquerade as the whole name and use a HEAD read.
             if !words(text)
                 .take_while(|(_, tail)| text.len() - tail.len() <= end)
-                .any(|(word, _)| names.contains(word))
+                .any(|(word, tail)| {
+                    names.contains(word)
+                        && !super::commands::comment_only(
+                            path,
+                            &text[..text.len() - tail.len() - word.len()],
+                        )
+                })
             {
                 continue;
             }
             if number > 1 && mask.has_block_comments() {
-                if super::commands::comment_only(path, text) {
-                    continue;
-                }
                 pending.push((path, number, text));
                 snippets.push((snippet, end));
                 continue;
@@ -682,6 +685,27 @@ mod tests {
         assert_eq!(
             find(&git, &["model.ts"], &names).unwrap(),
             ["a.ts:2:Checkout();"]
+        );
+    }
+
+    #[test]
+    fn continued_javascript_strings_can_end_after_leading_slashes() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        std::fs::write(
+            git.dir.join("view.ts"),
+            "const note = \"example\\\n// text\"; Checkout();\n",
+        )
+        .unwrap();
+        commit_files(&git);
+        let names = BTreeSet::from(["Checkout".to_owned()]);
+        assert_eq!(
+            find(&git, &["model.ts"], &names).unwrap(),
+            ["view.ts:2:// text\"; Checkout();"]
         );
     }
 
