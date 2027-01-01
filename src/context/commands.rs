@@ -102,7 +102,8 @@ pub(super) fn find(git: &Repo<'_>, diff: &str, paths: &[String]) -> Option<Strin
         let matched = if shell {
             text == bare
         } else {
-            let (statement, code) = code_only_for(text, path);
+            let masked = code_only_for(text, path);
+            let statement = masked.clean.as_str();
             let call = wrappers.iter().any(|w| {
                 statement
                     .strip_suffix(';')
@@ -110,8 +111,8 @@ pub(super) fn find(git: &Repo<'_>, diff: &str, paths: &[String]) -> Option<Strin
                     .strip_suffix(w)
                     .is_some_and(|s| s.is_empty() || s.ends_with([' ', '=', '.']))
             });
-            (call && code.contains(&masked_call))
-                || (argv.iter().any(|a| statement.contains(a)) && code.contains("[_, _]"))
+            (call && masked.code.contains(&masked_call))
+                || (argv.iter().any(|a| statement.contains(a)) && masked.code.contains("[_, _]"))
         };
         if matched {
             rows.push(format!("{path}:{number}:{text}"));

@@ -217,41 +217,59 @@ fn hash_bytes(mut state: u64, bytes: &[u8]) -> u64 {
 }
 
 // Comment- and whitespace-free AST fingerprint for a callable or owner name.
-fn syntax_hash(root: Node<'_>, source: &str) -> u64 {
-    let mut hash = 0xcbf29ce484222325u64;
-    let mut cursor = root.walk();
-    let mut depth = 0usize;
-    loop {
+fn syntax_hash(root: Node<'_>, source: &str, is_rust: bool) -> u64 {
+    fn visit(
+        cursor: &mut TreeCursor<'_>,
+        source: &str,
+        is_rust: bool,
+        depth: usize,
+        state: u64,
+    ) -> u64 {
         let node = cursor.node();
         let kind = node.kind();
-        let skip = matches!(
-            kind,
-            "comment" | "line_comment" | "block_comment" | "html_comment"
-        );
-        if !skip {
-            hash = hash_bytes(hash, kind.as_bytes());
-            if node.child_count() == 0 || depth >= 128 {
-                if let Some(text) = source.get(node.byte_range()) {
-                    hash = hash_bytes(hash, text.as_bytes());
-                }
-            } else if cursor.goto_first_child() {
-                depth += 1;
-                continue;
-            }
+        let mut hash = hash_bytes(state, kind.as_bytes());
+        if depth >= 128 || !cursor.goto_first_child() {
+            return hash_bytes(hash, &source.as_bytes()[node.byte_range()]);
         }
-        while depth > 0 {
-            if cursor.goto_next_sibling() {
+        let mut attributes = None;
+        let mut pending_test = false;
+        loop {
+            let child = cursor.node();
+            let skip = match child.kind() {
+                "comment" | "line_comment" | "block_comment" | "html_comment" => true,
+                "inner_attribute_item"
+                    if is_rust
+                        && matches!(kind, "declaration_list" | "block")
+                        && rust_test_attribute(child, source) =>
+                {
+                    cursor.goto_parent();
+                    return state;
+                }
+                "attribute_item" if is_rust => {
+                    // A test guard can follow other attributes on the same item.
+                    let before = *attributes.get_or_insert(hash);
+                    pending_test |= rust_test_attribute(child, source);
+                    if pending_test {
+                        hash = before;
+                    }
+                    pending_test
+                }
+                _ => {
+                    attributes = None;
+                    std::mem::take(&mut pending_test)
+                }
+            };
+            if !skip {
+                hash = visit(cursor, source, is_rust, depth + 1, hash);
+            }
+            if !cursor.goto_next_sibling() {
                 break;
             }
-            cursor.goto_parent();
-            hash = hash_bytes(hash, b")");
-            depth -= 1;
         }
-        if depth == 0 {
-            break;
-        }
+        cursor.goto_parent();
+        hash_bytes(hash, b")")
     }
-    hash
+    visit(&mut root.walk(), source, is_rust, 0, 0xcbf29ce484222325)
 }
 
 fn declared_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
@@ -358,7 +376,7 @@ struct Scope<'a> {
 // Fold only owner names into the path. Hashing a whole class would make
 // one changed method appear to change every other method in the class.
 fn owner_scope(parent: u64, node: Node<'_>, source: &str) -> u64 {
-    let extend = |scope, name| hash_bytes(scope, &syntax_hash(name, source).to_le_bytes());
+    let extend = |scope, name| hash_bytes(scope, &syntax_hash(name, source, false).to_le_bytes());
     let field = |key| node.child_by_field_name(key);
     let name = match node.kind() {
         "class"
@@ -598,7 +616,7 @@ impl Facts {
                             } else {
                                 node
                             };
-                            syntax_hash(hash_node, source)
+                            syntax_hash(hash_node, source, kind == "function_item")
                         } else {
                             0
                         },

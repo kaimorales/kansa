@@ -1,9 +1,11 @@
 //! Lightweight leads for languages and files outside the syntax index.
 use super::{clipped, Repo};
-use crate::investigations::code_only_for;
+use crate::diff::{clean_diff_path, Hunk};
+use crate::investigations::{code_only_for, CodeMask};
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 fn separator(c: char) -> bool {
     !c.is_ascii_alphanumeric() && c != '_'
@@ -77,36 +79,65 @@ pub(super) fn symbols(text: &str, path: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let mut old = None;
     let mut new = None;
-    for line in text.lines().filter(|l| l.len() <= 2048) {
-        let path = if path.is_empty() {
+    let mut mask = CodeMask::new(path);
+    let mut lines = text.lines();
+    let mut record = |line: &str, code: String, header: bool| {
+        let bucket = if header { &mut headers } else { &mut names };
+        if line.len() <= 2048 && bucket.len() < 10 {
+            if let Some(name) = declaration(&code).filter(|n| (4..=64).contains(&n.len())) {
+                bucket.insert(name.to_string());
+            }
+        }
+    };
+    while let Some(line) = lines.next() {
+        if path.is_empty() {
+            if line.starts_with("diff --git ") {
+                (old, new) = (None, None);
+                mask = CodeMask::new("");
+                continue;
+            }
             if let Some(raw) = line.strip_prefix("--- ") {
-                old = crate::diff::clean_diff_path(raw, "a/");
+                old = clean_diff_path(raw, "a/");
                 new = None;
+                mask = CodeMask::new(old.as_deref().unwrap_or_default());
                 continue;
             }
             if let Some(raw) = line.strip_prefix("+++ ") {
-                new = crate::diff::clean_diff_path(raw, "b/");
+                new = clean_diff_path(raw, "b/");
+                mask = CodeMask::new(new.as_deref().or(old.as_deref()).unwrap_or_default());
                 continue;
             }
-            if line.starts_with('-') {
-                old.as_deref()
-            } else {
-                new.as_deref().or(old.as_deref())
+            if let Some(mut hunk) = Hunk::parse(line) {
+                let path = new.as_deref().or(old.as_deref()).unwrap_or_default();
+                record(line, CodeMask::new(path).line(line).code, true);
+                let mut before = CodeMask::new(old.as_deref().unwrap_or(path));
+                let mut after = CodeMask::new(path);
+                while !hunk.done() {
+                    let Some(raw) = lines.next() else { break };
+                    if raw.starts_with(r"\ No newline") {
+                        continue;
+                    }
+                    hunk.consume(raw);
+                    let Some(source) = raw.get(1..) else { continue };
+                    let masked = if raw.starts_with('-') {
+                        before.line(source)
+                    } else {
+                        if !raw.starts_with('+') {
+                            before.line(source);
+                        }
+                        after.line(source)
+                    };
+                    record(raw, masked.code, false);
+                }
+                continue;
             }
-            .unwrap_or_default()
+        }
+        let source = if path.is_empty() {
+            line.trim_start_matches(['+', '-', ' '])
         } else {
-            path
+            line
         };
-        let header = line.starts_with("@@ ");
-        let bucket = if header { &mut headers } else { &mut names };
-        if bucket.len() >= 10 {
-            continue;
-        }
-        let line = line.trim_start_matches(['+', '-', ' ']);
-        let (_, code) = code_only_for(line, path);
-        if let Some(name) = declaration(&code).filter(|n| (4..=64).contains(&n.len())) {
-            bucket.insert(name.to_string());
-        }
+        record(line, mask.line(source).code, false);
     }
     headers.extend(names.into_iter().take(10 - headers.len()));
     headers
@@ -170,34 +201,71 @@ pub(super) fn find(
         ":(exclude,glob)**/node_modules/**",
         ":(exclude,glob)**/*.min.*",
     ]);
+    let start = Instant::now();
     let hits = git.read(&args)?;
+    // Git groups hits by file and line. Keep only the current file's bounded
+    // prefix, advancing over intervening lines once to recover comment depth.
+    let rows: Vec<_> = super::grep_rows(&hits)
+        .filter(|(path, _, _)| !targets.contains(path))
+        .collect();
     let mut candidates = Vec::new();
-    for (path, number, text) in super::grep_rows(&hits) {
-        if targets.contains(&path) {
-            continue;
-        }
-        let prefix = format!("{path}:{number}:");
-        let snippet = clipped(text.trim(), 170usize.saturating_sub(prefix.chars().count()));
-        let (_, code) = code_only_for(&snippet, path);
-        let declared = declaration(&code);
-        let is_override = words(&code).any(|(w, _)| w == "override");
-        // Prefer an invocation or subclass override, then the more specific name.
-        // Stable sort preserves Git's file and line order for equally ranked matches.
-        let Some(score) = words(&code)
-            .filter(|(word, _)| names.contains(*word) && (declared != Some(*word) || is_override))
-            .map(|(word, tail)| (tail.trim_start().starts_with('('), word.len()))
-            .max()
-        else {
-            continue;
+    for group in rows.chunk_by(|a, b| a.0 == b.0) {
+        let path = group[0].0;
+        let mut mask = CodeMask::new(path);
+        let source = if mask.has_block_comments() {
+            let remaining = Duration::from_secs(20).saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            let Ok((source, _)) =
+                git.read_with_timeout(&["cat-file", "blob", &format!("HEAD:{path}")], remaining)
+            else {
+                continue;
+            };
+            Some(source)
+        } else {
+            None
         };
-        let nearby = targets
-            .iter()
-            .any(|t| Path::new(t).parent() == Path::new(path).parent());
-        candidates.push((
-            std::cmp::Reverse((nearby, score)),
-            path,
-            format!("{prefix}{snippet}"),
-        ));
+        let mut masked = source
+            .as_deref()
+            .map(|file| file.lines().map(|line| mask.line(line).code).enumerate());
+        for &(_, number, text) in group {
+            let prefix = format!("{path}:{number}:");
+            let snippet = clipped(text.trim(), 170usize.saturating_sub(prefix.chars().count()));
+            let code = if let Some(lines) = &mut masked {
+                // find visits every intervening line. A hit beyond the bounded
+                // prefix has unknown comment state, so leave it out.
+                let Some((_, code)) = lines.find(|(i, _)| *i + 1 == number as usize) else {
+                    break;
+                };
+                code
+            } else {
+                code_only_for(&snippet, path).code
+            };
+            let declared = declaration(&code);
+            let is_override = words(&code).any(|(w, _)| w == "override");
+            // Prefer an invocation or subclass override, then the more specific name.
+            // Stable sort preserves Git's file and line order for equally ranked matches.
+            let Some(score) = words(&code)
+                .filter(|(word, _)| {
+                    names.contains(*word)
+                        && snippet.contains(*word)
+                        && (declared != Some(*word) || is_override)
+                })
+                .map(|(word, tail)| (tail.trim_start().starts_with('('), word.len()))
+                .max()
+            else {
+                continue;
+            };
+            let nearby = targets
+                .iter()
+                .any(|t| Path::new(t).parent() == Path::new(path).parent());
+            candidates.push((
+                std::cmp::Reverse((nearby, score)),
+                path,
+                format!("{prefix}{snippet}"),
+            ));
+        }
     }
     candidates.sort_by_key(|c| c.0);
     let mut counts = BTreeMap::new();
@@ -215,6 +283,21 @@ pub(super) fn find(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hunk_content_cannot_change_the_file_language() {
+        let patch = "diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n--- usage notes\n\\ No newline at end of file\n+# def comment_only():";
+        assert!(symbols(patch, "").is_empty());
+    }
+
+    #[test]
+    fn symbols_track_comments_per_revision_and_across_long_lines() {
+        let patch = "+++ b/lib.rs\n@@ -0,0 +1,3 @@\n+/* outer\n+/* inner */ fn hidden() {}\n+*/";
+        assert!(symbols(patch, "").is_empty());
+        assert!(symbols("/* outer\n/* inner */ fn hidden() {}\n*/", "lib.rs").is_empty());
+        let patch = format!("--- a/lib.rs\n+++ b/lib.rs\n@@ -1,2 +1,2 @@\n /* {}\n-*/ fn visible() {{}}\n+/* inner */ fn hidden() {{}}", "x".repeat(2048));
+        assert_eq!(symbols(&patch, ""), BTreeSet::from(["visible".to_owned()]));
+    }
 
     #[test]
     fn patch_symbols_use_the_language_of_each_file() {

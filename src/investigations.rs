@@ -40,10 +40,10 @@ pub fn plan(diff: &str, calls: &DirectCalls, siblings: &[SiblingLead]) -> Vec<In
                 let Some(source) = raw.get(1..) else {
                     continue;
                 };
-                let input = source.trim();
+                let input = source.trim_start();
                 let added = raw.starts_with('+');
                 // Context advances both revisions, even across a language rename.
-                let (path, (text, code)) = if removed {
+                let (path, masked) = if removed {
                     (old_path, old_mask.line(input))
                 } else {
                     if !added {
@@ -51,17 +51,16 @@ pub fn plan(diff: &str, calls: &DirectCalls, siblings: &[SiblingLead]) -> Vec<In
                     }
                     (path, new_mask.line(input))
                 };
-                if !code.is_empty() && input.len() <= 1000 {
+                if !masked.code.is_empty() && input.trim_end().len() <= 1000 {
                     rows.push(Row {
-                        // The returned slice can start after indentation and a block comment.
-                        column: text.as_ptr().addr() - source.as_ptr().addr(),
+                        column: source.len() - input.len() + masked.column,
                         path,
                         number,
                         removed,
                         changed: removed || added,
-                        text,
-                        words: words(&code),
-                        code,
+                        text: masked.clean,
+                        words: words(&masked.code),
+                        code: masked.code,
                     });
                 }
             }
@@ -129,51 +128,60 @@ enum BlockComments {
     Nested,
 }
 
-fn comment_style(path: &str) -> (HashComments, bool, BlockComments) {
-    let base = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    let ext = base.rsplit_once('.').map_or("", |(_, e)| e);
-    if matches!(
-        ext,
-        "py" | "pyi"
-            | "pyw"
-            | "rb"
-            | "ex"
-            | "exs"
-            | "sh"
-            | "bash"
-            | "zsh"
-            | "yaml"
-            | "yml"
-            | "mk"
-            | "dockerfile"
-    ) || matches!(base.split('.').next(), Some("makefile" | "dockerfile"))
-    {
-        return (HashComments::Always, false, BlockComments::None);
-    }
-    let hash = match ext {
-        "php" => HashComments::Always,
-        "sql" => HashComments::Sql,
-        _ if path.is_empty() => HashComments::Always, // Mixed-language patch without a path.
-        _ => HashComments::Never,
-    };
-    let line_slash = !matches!(ext, "sql" | "html");
-    let blocks = match ext {
-        "html" => BlockComments::None,
-        "rs" | "kt" | "swift" | "scala" | "dart" => BlockComments::Nested,
-        _ => BlockComments::Flat,
-    };
-    (hash, line_slash, blocks)
+struct CommentStyle {
+    hash: HashComments,
+    line_slash: bool,
+    blocks: BlockComments,
+    js_regex: bool,
 }
 
-pub(crate) fn code_only_for<'a>(text: &'a str, path: &str) -> (&'a str, String) {
+fn comment_style(path: &str) -> CommentStyle {
+    use BlockComments::{Flat, Nested, None};
+    use HashComments::{Always, Never, Sql};
+    let base = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let ext = base.rsplit_once('.').map_or("", |(_, e)| e);
+    let js_regex = matches!(
+        ext,
+        "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx"
+    );
+    let (hash, line_slash, blocks) = match ext {
+        "sql" => (Sql, false, Flat),
+        "html" | "htm" | "xml" | "svg" => (Never, false, None),
+        "php" => (Always, true, Flat),
+        "rs" | "kt" | "kts" | "swift" | "scala" | "dart" => (Never, true, Nested),
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "m" | "mm" | "java" | "go" | "cs"
+        | "zig" | "v" | "groovy" | "gradle" | "css" | "scss" | "less" | "proto" => {
+            (Never, true, Flat)
+        }
+        _ if js_regex => (Never, true, Flat),
+        "py" | "pyi" | "pyw" | "rb" | "ex" | "exs" | "sh" | "bash" | "zsh" | "yaml" | "yml"
+        | "mk" | "dockerfile" => (Always, false, None),
+        _ if matches!(base.split('.').next(), Some("makefile" | "dockerfile")) => {
+            (Always, false, None)
+        }
+        _ if path.is_empty() => (Always, true, Flat), // Mixed-language patch without a path.
+        _ => (Never, true, Flat),
+    };
+    CommentStyle {
+        hash,
+        line_slash,
+        blocks,
+        js_regex,
+    }
+}
+
+pub(crate) fn code_only_for(text: &str, path: &str) -> MaskedLine {
     CodeMask::new(path).line(text)
 }
 
 // MySQL comments may start with a word. Only preserve SQL Server temp
 // tables in identifier positions, and PostgreSQL JSON operators.
 fn sql_hash_comment(prefix: &str, suffix: &str) -> bool {
+    let prefix = prefix.trim_end();
     if suffix.starts_with(['>', '-']) {
-        return false;
+        return !prefix.ends_with(|c: char| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | ')' | ']' | '\'' | '"' | '$')
+        });
     }
     let name = suffix.strip_prefix('#').unwrap_or(suffix);
     if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -183,7 +191,6 @@ fn sql_hash_comment(prefix: &str, suffix: &str) -> bool {
     {
         return true;
     }
-    let prefix = prefix.trim_end();
     let keyword = prefix
         .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .next()
@@ -208,8 +215,69 @@ fn sql_hash_comment(prefix: &str, suffix: &str) -> bool {
         )
 }
 
+fn js_expression_start(prefix: &str) -> bool {
+    let prefix = prefix.trim_end();
+    prefix.is_empty()
+        || prefix.ends_with(|c: char| "([{,;:?!=+-*%&|^~<>".contains(c))
+        || matches!(
+            prefix
+                .rsplit(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$'))
+                .next(),
+            Some(
+                "return"
+                    | "case"
+                    | "throw"
+                    | "in"
+                    | "of"
+                    | "typeof"
+                    | "void"
+                    | "delete"
+                    | "await"
+                    | "yield"
+                    | "new"
+            )
+        )
+}
+
+// Commit the lookahead only for a closed literal. A slash in JSX markup
+// or a division at a hunk boundary can also follow an expression delimiter.
+fn js_regex(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>) -> bool {
+    let mut scan = chars.clone();
+    let mut class = false;
+    while let Some((_, c)) = scan.next() {
+        match c {
+            '\\' => {
+                scan.next();
+            }
+            '[' => class = true,
+            ']' => class = false,
+            '/' if !class => {
+                while scan
+                    .next_if(|(_, flag)| flag.is_ascii_alphabetic())
+                    .is_some()
+                {}
+                *chars = scan;
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn escaped(prefix: &str) -> bool {
+    prefix.bytes().rev().take_while(|&c| c == b'\\').count() % 2 == 1
+}
+
+pub(crate) struct MaskedLine {
+    // Byte offset in the original line, independent of both rewritten strings.
+    pub column: usize,
+    pub clean: String,
+    pub code: String,
+}
+
 pub(crate) struct CodeMask {
-    style: (HashComments, bool, BlockComments),
+    style: CommentStyle,
     depth: usize,
 }
 
@@ -221,41 +289,44 @@ impl CodeMask {
         }
     }
 
-    // Keep the source slice for byte-accurate call columns. Only real block
-    // openers persist across lines, not a guessed continuation at a hunk edge.
-    pub(crate) fn line<'a>(&mut self, text: &'a str) -> (&'a str, String) {
-        let (hash, line_slash, blocks) = &self.style;
-        let block_slash = !matches!(blocks, BlockComments::None);
-        let text = text.trim_start();
+    pub(crate) fn has_block_comments(&self) -> bool {
+        !matches!(self.style.blocks, BlockComments::None)
+    }
+
+    pub(crate) fn line(&mut self, text: &str) -> MaskedLine {
+        let block_slash = self.has_block_comments();
+        let trimmed = text.trim_start();
+        // Only real openers persist across lines, not a guessed continuation at a hunk edge.
         let mut continuation = block_slash
             && self.depth == 0
-            && (text == "*" || text.starts_with("* ") || text.starts_with("*/"));
+            && (trimmed == "*" || trimmed.starts_with("* ") || trimmed.starts_with("*/"));
         if continuation {
             self.depth = 1;
         }
         let mut code = String::new();
+        let mut clean = String::new();
         let mut chars = text.char_indices().peekable();
         let mut start = None;
-        let mut end = 0;
+        let mut gap = false;
+        let mut regex_possible = self.style.js_regex;
         while let Some((i, c)) = chars.next() {
             let rest = &text[i..];
+            let opener = block_slash && rest.starts_with("/*") && !escaped(&text[..i]);
             if self.depth > 0 {
                 if rest.starts_with("*/") {
                     self.depth -= 1;
                     continuation &= self.depth > 0;
                     chars.next();
-                } else if matches!(blocks, BlockComments::Nested) && rest.starts_with("/*") {
+                } else if opener && matches!(self.style.blocks, BlockComments::Nested) {
                     self.depth += 1;
                     chars.next();
                 }
                 continue;
             }
-            if block_slash && rest.starts_with("/*") {
+            if opener {
                 self.depth = 1;
                 chars.next();
-                if !code.is_empty() {
-                    code.push(' ');
-                }
+                gap = start.is_some();
                 continue;
             }
             if start.is_none() {
@@ -266,13 +337,29 @@ impl CodeMask {
                     break;
                 }
             }
-            if *line_slash && rest.starts_with("//") {
+            if self.style.line_slash && rest.starts_with("//") {
                 break;
             }
+            if gap {
+                if c.is_whitespace() && clean.ends_with(char::is_whitespace) {
+                    continue;
+                }
+                // Keep adjacent words or operators separate without introducing
+                // whitespace around argument lists and member accesses.
+                let word =
+                    |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '$' | '\'' | '"' | '`');
+                let operator = |ch: char| "+-*/%<>=!&|^?:".contains(ch);
+                if (word(c) && clean.ends_with(word)) || (operator(c) && clean.ends_with(operator))
+                {
+                    clean.push(' ');
+                    code.push(' ');
+                }
+                gap = false;
+            }
             if c == '#' {
-                match hash {
+                match self.style.hash {
                     HashComments::Always => break,
-                    HashComments::Sql if sql_hash_comment(&text[..i], &rest[1..]) => break,
+                    HashComments::Sql if sql_hash_comment(&clean, &rest[1..]) => break,
                     HashComments::Sql if rest.starts_with("##") => {
                         chars.next();
                         code.push('#');
@@ -281,26 +368,37 @@ impl CodeMask {
                 }
             }
             start.get_or_insert(i);
-            match c {
-                '"' | '\'' | '`' => {
-                    code.push('_');
-                    while let Some((_, next)) = chars.next() {
-                        if next == c {
-                            break;
-                        }
-                        if next == '\\' {
-                            chars.next();
-                        }
+            if c == '/' && regex_possible && js_expression_start(&clean) {
+                // A failed scan has already reached the end of this line.
+                // Avoid repeatedly scanning an unterminated character class.
+                regex_possible = js_regex(&mut chars);
+                code.push(if regex_possible { '_' } else { '/' });
+            } else if matches!(c, '"' | '\'' | '`') {
+                code.push('_');
+                while let Some((_, next)) = chars.next() {
+                    if next == c {
+                        break;
+                    }
+                    if next == '\\' {
+                        chars.next();
                     }
                 }
-                _ => code.push(c),
+            } else {
+                code.push(c);
             }
-            end = chars.peek().map_or(text.len(), |&(pos, _)| pos);
+            let end = chars.peek().map_or(text.len(), |&(pos, _)| pos);
+            clean.push_str(&text[i..end]);
         }
         if continuation {
             self.depth = 0;
         }
-        (text[start.unwrap_or(end)..end].trim_end(), code)
+        clean.truncate(clean.trim_end().len());
+        code.truncate(code.trim_end().len());
+        MaskedLine {
+            column: start.unwrap_or_default(),
+            clean,
+            code,
+        }
     }
 }
 
@@ -328,7 +426,7 @@ struct Row<'a> {
     number: u32,
     removed: bool,
     changed: bool,
-    text: &'a str,
+    text: String,
     code: String,
     words: String,
 }
@@ -405,7 +503,7 @@ impl Leads {
         let changed = |removed| {
             rows.iter()
                 .filter(move |r| r.changed && r.removed == removed)
-                .map(|r| r.text)
+                .map(|r| r.text.as_str())
         };
         if changed(true).eq(changed(false)) {
             return;
@@ -635,6 +733,70 @@ mod tests {
     }
 
     #[test]
+    fn js_regexes_do_not_hide_subsequent_calls() {
+        for ext in ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"] {
+            let path = format!("app.{ext}");
+            let source = "const pattern = /[/*]/;\nworker('pause');\nworker('resume');";
+            let calls = crate::syntax::parse(&path, source.as_bytes())
+                .unwrap()
+                .direct_calls();
+            let patch = format!(
+                "+++ b/{path}\n@@ -0,0 +1,3 @@\n+{}",
+                source.replace('\n', "\n+")
+            );
+            let tasks = super::plan(&patch, &DirectCalls::from([(path.clone(), calls)]), &[]);
+            assert!(tasks.iter().any(|task| task.name == "callable"), "{path}");
+
+            let patch = format!("+++ b/{path}\n@@ -1 +1,2 @@\n const clean = raw.replace(/\\/*$/, '');\n+retry(parse(clean));");
+            let checks = names(&patch);
+            assert!(
+                checks.contains(&"recovery") && checks.contains(&"boundaries"),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn js_regexes_preserve_literal_text_and_distinguish_division() {
+        let mut mask = CodeMask::new("main.ts");
+        let line = r"return /[/*]retry\\\/\*\[/gi.test(input);";
+        let masked = mask.line(line);
+        assert_eq!(masked.clean, line);
+        assert_eq!(masked.code, "return _.test(input);");
+        assert_eq!(
+            mask.line("count / size / scale").code,
+            "count / size / scale"
+        );
+        mask.line(r"unrecognized \/*");
+        assert_eq!(mask.line("run()").code, "run()");
+        mask.line(r"unrecognized \\/*");
+        assert!(mask.line("hidden()").code.is_empty());
+    }
+
+    #[test]
+    fn comment_only_edits_leave_statements_unchanged() {
+        for (old, new) in [
+            ("retry(/* old */ value)", "retry(/* new */ value)"),
+            (
+                "retry(parse(value));",
+                "retry(parse(value)); /* ok */ // note",
+            ),
+            ("retry(parse(value));", "retry(/* note */parse(value));"),
+            ("retry(value+1);", "retry(value/* note */+1);"),
+        ] {
+            let patch = format!("--- a/main.ts\n+++ b/main.ts\n@@ -1 +1 @@\n-{old}\n+{new}");
+            assert!(plan(&patch).is_empty(), "{patch}");
+        }
+        let masked = code_only_for(
+            "  /* café */ return/* why */'/* text */'; /* legacy */ // note",
+            "main.ts",
+        );
+        assert_eq!(masked.column, "  /* café */ ".len());
+        assert_eq!(masked.clean, "return '/* text */';");
+        assert_eq!(masked.code, "return _;");
+    }
+
+    #[test]
     fn code_after_leading_block_comments_keeps_its_call_site() {
         for prefix in [
             "  */ ",
@@ -643,10 +805,10 @@ mod tests {
             "/**/ /* more */ ",
         ] {
             let line = format!("{prefix}await parcel('pack');");
-            assert_eq!(
-                code_only_for(&line, "main.ts"),
-                ("await parcel('pack');", "await parcel(_);".into())
-            );
+            let masked = code_only_for(&line, "main.ts");
+            assert_eq!(masked.clean, "await parcel('pack');");
+            assert_eq!(masked.code, "await parcel(_);");
+            assert_eq!(masked.column, prefix.len());
             let diff = format!("+++ b/main.ts\n@@ -0,0 +1 @@\n+{prefix}retry(parse(data));");
             let checks = names(&diff);
             assert!(checks.contains(&"recovery") && checks.contains(&"boundaries"));
@@ -657,7 +819,7 @@ mod tests {
             "/* retry(parse(data))",
             "* retry()",
         ] {
-            assert!(code_only_for(comment, "main.ts").1.is_empty());
+            assert!(code_only_for(comment, "main.ts").code.is_empty());
         }
         let tasks = indexed_plan(
             "app.ts",
@@ -678,13 +840,14 @@ mod tests {
         let mut mask = CodeMask::new("main.rs");
         mask.line("/* outer");
         let line = "  café */ retry(parse(value))";
-        let (text, code) = mask.line(line);
+        let MaskedLine {
+            clean: text,
+            code,
+            column,
+        } = mask.line(line);
         assert_eq!(text, "retry(parse(value))");
         assert_eq!(code, text);
-        assert_eq!(
-            text.as_ptr().addr() - line.as_ptr().addr(),
-            "  café */ ".len()
-        );
+        assert_eq!(column, "  café */ ".len());
 
         for (patch, side) in [
             ("-/* outer\n+retry(parse(value))", "head"),
@@ -737,13 +900,17 @@ mod tests {
             }
             let prefix = "  /* café /* inner */ */ ";
             let line = format!("{prefix}retry(parse(value))");
-            let (text, code) = code_only_for(&line, path);
+            let MaskedLine {
+                clean: text,
+                code,
+                column,
+            } = code_only_for(&line, path);
             assert_eq!(text, "retry(parse(value))");
             assert_eq!(code, text);
-            assert_eq!(text.as_ptr().addr() - line.as_ptr().addr(), prefix.len());
+            assert_eq!(column, prefix.len());
         }
         assert_eq!(
-            code_only_for("/* outer /* inner */ run()", "main.js").0,
+            code_only_for("/* outer /* inner */ run()", "main.js").clean,
             "run()"
         );
     }
@@ -774,12 +941,31 @@ mod tests {
             "ci.yml",
             "ci.yaml",
             "ci/Dockerfile",
+            "Dockerfile.prod",
+            "Makefile.am",
+            "Makefile.in",
             "Makefile",
             "main.py",
             "main.rb",
         ] {
-            assert_eq!(code_only_for("run #retry()", path).0, "run", "{path}");
+            assert_eq!(code_only_for("run #retry()", path).clean, "run", "{path}");
         }
+    }
+
+    #[test]
+    fn language_extensions_override_build_file_names() {
+        for path in [
+            "src/dockerfile.ts",
+            "src/dockerfile.go",
+            "src/dockerfile.rs",
+            "src/makefile.rs",
+        ] {
+            for comment in ["// retry(parse(data))", "/* retry(parse(data)) */"] {
+                assert!(code_only_for(comment, path).clean.is_empty(), "{path}");
+            }
+        }
+        let line = "this.#client.retry()";
+        assert_eq!(code_only_for(line, "src/dockerfile.ts").code, line);
     }
 
     #[test]
@@ -790,9 +976,12 @@ mod tests {
             );
             assert!(plan(&diff).is_empty(), "{suffix}");
         }
-        assert_eq!(code_only_for("FROM #TODO: retry()", "query.sql").0, "FROM");
-        assert_eq!(code_only_for("SELECT #temp", "query.sql").0, "SELECT");
-        for suffix in ["# ", "#", "  #", "#!"] {
+        assert_eq!(
+            code_only_for("FROM #TODO: retry()", "query.sql").clean,
+            "FROM"
+        );
+        assert_eq!(code_only_for("SELECT #temp", "query.sql").clean, "SELECT");
+        for suffix in ["# ", "#", "  #", "#!", " #- ", " #> ", " #>> "] {
             let diff = format!("--- a/query.sql\n+++ b/query.sql\n@@ -1 +1 @@\n-SELECT 1;\n+SELECT 1;{suffix}retry(parse(value))");
             assert!(plan(&diff).is_empty(), "{suffix}");
         }
@@ -802,18 +991,18 @@ mod tests {
             "SELECT 1#!hint",
             "SELECT 1#",
         ] {
-            assert_eq!(code_only_for(sql, "query.sql").0, "SELECT 1");
+            assert_eq!(code_only_for(sql, "query.sql").clean, "SELECT 1");
         }
         for sql in [
             "CREATE TABLE #retry",
             "INSERT INTO #temp",
             "select * from #_cache, ##global_temp",
-            "SELECT data #- '{retry}'",
+            "SELECT data #- '{retry}' FROM t",
             "SELECT * FROM ##parse_cache",
-            "SELECT data #> '{retry}'",
+            "SELECT data #> '{retry}' FROM t",
             "SELECT data #>> '{retry}'",
         ] {
-            assert_eq!(code_only_for(sql, "query.sql").0, sql);
+            assert_eq!(code_only_for(sql, "query.sql").clean, sql);
         }
     }
 
@@ -823,7 +1012,9 @@ mod tests {
             let diff = format!("+++ b/query.sql\n@@ -0,0 +1 @@\n+{prefix}retry(parse(value))");
             assert!(plan(&diff).is_empty(), "{prefix}");
         }
-        let (text, code) = code_only_for(
+        let MaskedLine {
+            clean: text, code, ..
+        } = code_only_for(
             "SELECT ' # value' FROM #temp JOIN ##table # comment",
             "query.sql",
         );
@@ -1057,18 +1248,18 @@ mod tests {
 
         // JS private fields are retained while block comment closers and SQL block comments are ignored.
         assert_eq!(
-            super::code_only_for("return this.#transport.connect(cb, opts)", "lib/client.js").0,
+            super::code_only_for("return this.#transport.connect(cb, opts)", "lib/client.js").clean,
             "return this.#transport.connect(cb, opts)"
         );
-        assert!(super::code_only_for("*/", "lib/client.js").0.is_empty());
-        assert!(super::code_only_for("*", "lib/client.js").0.is_empty());
+        assert!(super::code_only_for("*/", "lib/client.js").clean.is_empty());
+        assert!(super::code_only_for("*", "lib/client.js").clean.is_empty());
         assert!(
             super::code_only_for("/* retry(parse(value)) */", "queries.sql")
-                .0
+                .clean
                 .is_empty()
         );
         assert!(super::code_only_for("# parcel('pack')", "job.sh")
-            .0
+            .clean
             .is_empty());
     }
 }

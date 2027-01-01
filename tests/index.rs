@@ -921,7 +921,7 @@ fn nested_rust_comments_do_not_report_references() {
     fs::write(root.join("lib.rs"), "fn helper() {}\n").unwrap();
     fs::write(
         root.join("client.rs"),
-        "/* outer /* inner */ helper(); */\nfn run() { helper(); }\n",
+        "/* outer /* inner */ helper(); */\n/* outer\n/* inner */ helper();\n/* inner */ helper();\n*/\nfn run() { helper(); }\n",
     )
     .unwrap();
     git(root, &["add", "."]);
@@ -934,8 +934,7 @@ fn nested_rust_comments_do_not_report_references() {
         .split_once("Possible callers and tests at the reviewed commit\n")
         .unwrap()
         .1;
-    assert!(refs.contains("client.rs:2:"), "{refs}");
-    assert!(!refs.contains("client.rs:1:"), "{refs}");
+    assert_eq!(refs.trim(), "client.rs:6:fn run() { helper(); }");
 }
 
 #[test]
@@ -981,6 +980,28 @@ fn references_cross_js_extensions_and_keep_the_committed_call_over_imports() {
 }
 
 #[test]
+fn trailing_block_and_line_comments_keep_a_bare_command_visible() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let store = tempfile::tempdir().unwrap();
+    git(root, &["init", "-b", "main"]);
+    let guide = root.join("guide.md");
+    fs::write(&guide, "book list\n").unwrap();
+    fs::write(
+        root.join("client.ts"),
+        "book('list') /* legacy */ // TODO\n",
+    )
+    .unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "Document the default"]);
+    git(root, &["switch", "-c", "topic"]);
+    fs::write(guide, "book list --long\n").unwrap();
+    git(root, &["commit", "-am", "Document the long option"]);
+    let evidence = explain(root, store.path(), "");
+    assert!(evidence.contains("client.ts:1:book('list')"), "{evidence}");
+}
+
+#[test]
 fn a_new_command_option_surfaces_committed_consumers_across_languages() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
@@ -991,6 +1012,8 @@ fn a_new_command_option_surfaces_committed_consumers_across_languages() {
     for (path, text) in [
         ("nightly.sh", "set -e\nparcel pack\n"),
         ("preview.ts", "await parcel('pack');\n"),
+        ("comment.ts", "run(/* ['parcel', 'pack'] */ ['a', 'b']);\n"),
+        ("leading.ts", "/* ['parcel', 'pack'] */ run(a, b)\n"),
         ("weekly.py", "run(['parcel', 'pack'])\n"),
         ("manual.py", "parcel('pack', '--receipt')\n"),
         (
@@ -1016,7 +1039,14 @@ fn a_new_command_option_surfaces_committed_consumers_across_languages() {
     ] {
         assert!(evidence.contains(present), "{evidence}");
     }
-    for absent in ["manual.py:", "other.sh:", "notes.ts:", "guide.md:1:"] {
+    for absent in [
+        "manual.py:",
+        "other.sh:",
+        "notes.ts:",
+        "guide.md:1:",
+        "comment.ts:",
+        "leading.ts:",
+    ] {
         assert!(!evidence.contains(absent), "{evidence}");
     }
     assert!(!explain(root, store.path(), "history_context=false").contains("nightly.sh:"));

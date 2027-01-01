@@ -99,10 +99,7 @@ fn precedent(lines: &[String], edits: &[u32], name: &str) -> Option<Vec<(usize, 
 
 fn code_lines(source: &str, path: &str) -> Vec<String> {
     let mut mask = CodeMask::new(path);
-    source
-        .lines()
-        .map(|line| mask.line(line.trim()).1)
-        .collect()
+    source.lines().map(|line| mask.line(line).code).collect()
 }
 
 pub(super) fn inspect(git: &Repo<'_>, patch: &DiffMap) -> Option<String> {
@@ -185,6 +182,16 @@ mod tests {
     fn check(text: &str, edits: &[u32]) -> Option<Vec<(usize, usize)>> {
         let lines = code_lines(text, "main.dart");
         precedent(&lines, edits, "Channel")
+    }
+
+    #[test]
+    fn js_regex_before_cleanup_sites_does_not_start_a_comment() {
+        let source = "const clean = raw.replace(/\\/*$/, '');\na = Channel();\na.close();\nb = Channel();\nb.close();\nc = Channel();\nc.close();";
+        let lines = code_lines(source, "main.ts");
+        assert_eq!(
+            precedent(&lines, &[], "Channel"),
+            Some(vec![(2, 3), (4, 5), (6, 7)])
+        );
     }
 
     #[test]

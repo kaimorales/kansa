@@ -78,6 +78,29 @@ impl Git<'_> {
             .context("Tree listing too large")
     }
 
+    fn base_files(&self, revision: &str, paths: &[&str]) -> Result<Vec<File>> {
+        const LIMIT: usize = 64;
+        let mut selected = Vec::new();
+        // Bound command length even for long paths. ls-tree returns tree order,
+        // so restore patch priority after filtering modes, sizes and grammars.
+        for chunk in paths.chunks(64) {
+            let mut eligible: HashMap<_, _> = self
+                .files(revision, chunk)?
+                .into_iter()
+                .map(|f| (f.path.clone(), f))
+                .collect();
+            for &path in chunk {
+                if let Some(file) = eligible.remove(path) {
+                    selected.push(file);
+                    if selected.len() == LIMIT {
+                        return Ok(selected);
+                    }
+                }
+            }
+        }
+        Ok(selected)
+    }
+
     // Never index a truncated prefix. The relevant package might sort last.
     // All attempts share the original deadline and each listing stays bounded.
     fn head_files(&self, paths: &[String], limit: u64) -> Result<(Vec<File>, bool)> {
@@ -185,7 +208,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v13:{}:{}", self.grammar, self.oid)
+        format!("v14:{}:{}", self.grammar, self.oid)
     }
 }
 pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, usize)>>;
@@ -884,7 +907,7 @@ fn base_paths<'a>(
         .filter(|&prev| {
             seen.insert(prev) && indexable_path(prev) && syntax::language(prev).is_some()
         })
-        .take(64)
+        .take(512) // Bound lookup work separately from the eligible blob limit.
         .collect()
 }
 
@@ -926,7 +949,7 @@ pub fn inspect(
             let old = (|| -> Result<Vec<File>> {
                 let oid = git.read(&["merge-base", base, "HEAD"], None, 100)?;
                 let revision = std::str::from_utf8(&oid)?.trim();
-                let old = git.files(revision, &selected)?;
+                let old = git.base_files(revision, &selected)?;
                 if compare_base {
                     ancestor = Some((revision.to_owned(), diff));
                 }
@@ -973,7 +996,7 @@ pub fn inspect(
     limit_files(
         &mut rest,
         &mut bytes,
-        MAX_TREE.saturating_sub(base_end),
+        MAX_TREE.saturating_sub(heads),
         &mut stats,
     );
     if facts.len() == files.len() {
@@ -1558,6 +1581,111 @@ mod tests {
         .unwrap()
     }
 
+    // Share a single blob across the fixture without materializing a large checkout.
+    fn stage_copies(dir: &Path, count: usize, source: &str) {
+        let repo = Git {
+            bin: "git",
+            dir,
+            start: Instant::now(),
+        };
+        let oid = repo
+            .read(
+                &["hash-object", "-w", "--stdin"],
+                Some(source.as_bytes()),
+                100,
+            )
+            .unwrap();
+        let oid = std::str::from_utf8(&oid).unwrap().trim();
+        let entries: String = (0..count)
+            .map(|i| format!("100644 {oid}\tz{i}.py\n"))
+            .collect();
+        repo.read(
+            &["update-index", "--index-info"],
+            Some(entries.as_bytes()),
+            1024,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn base_blobs_do_not_displace_head_files() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        git(dir, &["init", "-b", "main"]);
+        stage_copies(dir, MAX_TREE - 1, "");
+        fs::write(dir.join("client.py"), "def connect(): pass\n").unwrap();
+        git(dir, &["add", "client.py"]);
+        git(dir, &["commit", "-m", "Fill HEAD budget"]);
+        fs::write(dir.join("client.py"), "def connect(): trace()\n").unwrap();
+        git(dir, &["add", "client.py"]);
+        git(dir, &["commit", "-m", "Edit one callable"]);
+        let diff = DiffMap::parse(&git(dir, &["diff", "HEAD^", "HEAD"]));
+        let evidence = inspect_last_commit(dir, &diff);
+        assert_eq!(evidence.parsed + evidence.reused, MAX_TREE + 1);
+        assert_eq!(evidence.skipped, 0);
+    }
+
+    #[test]
+    fn base_lookup_keeps_priority_across_chunks_and_skips_non_regular_entries() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        git(dir, &["init", "-b", "main"]);
+        stage_copies(dir, 66, "target");
+        let oid = git(dir, &["rev-parse", ":z65.py"]);
+        git(
+            dir,
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("120000,{},z65.py", oid.trim()),
+            ],
+        );
+        git(dir, &["commit", "-m", "Include a symlink"]);
+        let paths: Vec<_> = (0..66).rev().map(|i| format!("z{i}.py")).collect();
+        let paths: Vec<_> = paths.iter().map(String::as_str).collect();
+        let repo = Git {
+            bin: "git",
+            dir,
+            start: Instant::now(),
+        };
+        let files = repo.base_files("HEAD", &paths).unwrap();
+        let selected: Vec<_> = files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(selected, paths[1..65]);
+    }
+
+    #[test]
+    fn oversized_base_files_leave_room_for_deleted_definitions() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        git(dir, &["init", "-b", "main"]);
+        fs::create_dir(dir.join("billing")).unwrap();
+        fs::write(
+            dir.join("billing/types.py"),
+            "def as_cents(n): return n * 100\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("billing/cart.py"),
+            "def total(n): return as_cents(n)\n",
+        )
+        .unwrap();
+        git(dir, &["add", "billing"]);
+        let padding = "#".repeat(MAX_FILE);
+        stage_copies(dir, 64, &format!("old()\n{padding}\n"));
+        git(dir, &["commit", "-m", "Initial billing"]);
+        git(dir, &["rm", "billing/types.py"]);
+        stage_copies(dir, 64, &format!("new()\n{padding}\n"));
+        git(
+            dir,
+            &["commit", "-m", "Remove conversion and modify large files"],
+        );
+        let diff = DiffMap::parse(&git(dir, &["diff", "--no-renames", "-U0", "HEAD^", "HEAD"]));
+        assert_eq!(diff.removed.len(), 65);
+        let text = inspect_last_commit(dir, &diff).text;
+        assert!(text.contains("base billing/types.py:1 as_cents"), "{text}");
+        assert!(text.contains("total → as_cents"), "{text}");
+    }
+
     #[test]
     fn production_removals_survive_a_full_budget_of_runtime_insertions() {
         let repo = tempfile::tempdir().unwrap();
@@ -1913,6 +2041,42 @@ mod tests {
         let edited = both.replacen("{}", "{ trace(); }", 2);
         let leads = sibling_leads("js", Some(both), &edited, sibling, &diff);
         assert_eq!(leads[0].shared, ["fetchUser", "getUser"]);
+    }
+
+    #[test]
+    fn rust_test_subtrees_do_not_change_runtime_callable_hashes() {
+        let runtime = "fn connect() { live(); } fn query() { live(); }";
+        let hashes = |src: &str| {
+            syntax::parse("client.rs", src.as_bytes())
+                .unwrap()
+                .definitions
+                .into_iter()
+                .filter(|d| !d.nested && d.callable)
+                .map(|d| d.body_hash)
+                .collect::<Vec<_>>()
+        };
+        let diff = DiffMap::default();
+        for guarded in [
+            "#[cfg(test)] { exercise(); }",
+            "#[allow(dead_code)] /* reason */ #[cfg(all(test, unix))] fn local() { exercise(); }",
+            "#[cfg(test)] /* reason */ #[allow(unused)] let local = exercise();",
+            "{ #![cfg(test)] exercise(); }",
+            "mod nested { #![cfg(test)] fn local() { exercise(); } }",
+        ] {
+            let old = runtime.replace("live();", &format!("{guarded} live();"));
+            let edited = old.replace("exercise()", "changed()");
+            assert_eq!(hashes(&old), hashes(&edited), "{guarded}");
+            assert!(
+                sibling_leads("rs", Some(&old), &edited, runtime, &diff).is_empty(),
+                "{guarded}"
+            );
+            let production = edited.replace("live()", "trace()");
+            assert_eq!(
+                sibling_leads("rs", Some(&old), &production, runtime, &diff).len(),
+                1,
+                "{guarded}"
+            );
+        }
     }
 
     #[test]
