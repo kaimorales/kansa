@@ -171,6 +171,19 @@ class ReviewerTests(unittest.TestCase):
         self.assertTrue(policy.should_retry)
         self.assertFalse(policy.should_grade or policy.has_valid_reward)
 
+    def test_advanced_base_tag_never_reaches_codex(self):
+        # The merge base still matches the task even when the tag has moved.
+        head = self.task["head_sha"]
+        self.git("checkout", "--detach", "-q", "greptile-base")
+        self.git("commit", "--allow-empty", "-qm", "New base tip")
+        self.git("tag", "-f", "greptile-base")
+        self.git("checkout", "--detach", "-q", head)
+        self.assertEqual(self.git("merge-base", "HEAD", "greptile-base"), self.task["merge_base_sha"])
+        with self.assertRaisesRegex(ReviewInfraError, "base tag"):
+            self.review_task("bug")
+        self.assertFalse((self.root / "tmp/kansa-review/codex/calls").exists())
+        self.assertFalse(self.review.exists())
+
     def test_wrong_revision_never_reaches_codex(self):
         self.task["head_sha"] = "b"*40
         with self.assertRaisesRegex(ReviewInfraError, "PR context does not match"):

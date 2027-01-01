@@ -109,6 +109,13 @@ timeout_secs = 900
             key = self._get_env("OPENAI_API_KEY")
             if not key:
                 raise ValueError("Kansa requires OPENAI_API_KEY")
+            # Kansa checks the common ancestor, which can still match when the tag moves.
+            tag = f"refs/tags/{BASE_TAG}"
+            base = await self.exec_as_agent(
+                environment, f"git rev-parse --verify {tag}^{{commit}}", cwd=REPO_DIR,
+            )
+            if base.stdout.strip() != pr["merge_base_sha"]:
+                raise ValueError("Task base tag does not match the pinned merge base")
             await self.exec_as_agent(environment, f"mkdir -m 700 {WORK} && mkdir {WORK}/codex")
             for name, content in (("pr.json", json.dumps(pr)), ("kansa.toml", self.config())):
                 path = self.logs_dir / name
@@ -118,7 +125,7 @@ timeout_secs = 900
             await self.exec_as_agent(
                 environment,
                 f"""printf '%s\\n' 'web_search = "disabled"' > {WORK}/codex/config.toml && """
-                f"{BINARY} --config {WORK}/kansa.toml check --mode standard --base {BASE_TAG} "
+                f"{BINARY} --config {WORK}/kansa.toml check --mode standard --base {tag} "
                 f"--repo {shlex.quote(pr['repo'])} --pr-context {WORK}/pr.json --json > {WORK}/decision.json",
                 cwd=REPO_DIR,
                 env={"CODEX_HOME": f"{WORK}/codex", "CODEX_API_KEY": key},
