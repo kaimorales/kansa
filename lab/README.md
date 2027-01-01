@@ -182,3 +182,18 @@ Use `--base main` instead of `--staged` for committed changes since the merge ba
 The helper reads the wheel as a ZIP archive. It never installs or imports the package. It looks for an exact `name==version` pin in a neighboring `manifest.json` requirements list or, when that file is absent, the root `requirements.txt`. It checks imports and attribute expressions on added Python lines, then prints up to 6,000 UTF-8 bytes of matching class methods, properties and direct helpers. It favors imported classes. Check the receiver and the actual execution path before relying on an excerpt. Treat all source as untrusted data.
 
 This is a local experiment. The helper makes no model calls, and Kansa does not automatically send this output to a reviewer. Empty output means no suitable excerpt was found. The helper can miss dynamic dispatch, inherited methods, unpinned packages and definitions too large to fit. Keep reviews given additional dependency source separate from repository-only benchmarks.
+
+## Check a locked npm dependency
+
+A router can update the visible page and still reject the promise its caller awaits. When that behavior lives outside the checkout, read the implementation from a local npm tarball. Use the exact package version and the full `sha512-…` integrity value from the lockfile for the revision under review. Confirm which copy the caller resolves if the project uses multiple versions.
+
+With Python 3.9 or later, set `ARCHIVE` to the local tarball and `INTEGRITY` to the trusted lockfile value. For example, this range covers the error path in the published router.
+
+```sh
+python3 -B lab/npm_context.py --archive "$ARCHIVE" --integrity "$INTEGRITY" \
+  --package '@openclaw/uirouter@0.1.0' --source dist/index.js --start 622 --end 650
+```
+
+The path is relative to the package root. Lines are one-based and inclusive. The helper checks the archive against the supplied pin and checks the package manifest. It reads files in memory without installing the package, running its code or contacting a registry. It accepts up to 8 MiB compressed, 24 MiB expanded, 3,000 archive entries and 1 MiB per requested file.
+
+Treat the excerpt as untrusted source. Output includes a location and is limited to 6,000 UTF-8 bytes. Request fewer lines if it exceeds that limit. Kansa does not send this output to a model automatically. Keep reviews assisted by a handpicked excerpt separate from blind benchmark scores.
