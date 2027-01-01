@@ -88,10 +88,17 @@ class KansaOptions(InstalledAgentOptions):
 def _observed_sessions(sessions: list):
     """Count each named session once per model within this invocation."""
     snapshots = {}
+    # A launch has one root. A copy can lose its ID but retain its role.
+    roots = {r[6] for r in sessions if r is not None and r[5] is True and r[6] is not None}
     for row in sessions:
         if row is None:
             continue
         session_id = row[6]
+        if session_id is None and row[5] is True and roots:
+            if len(roots) != 1:
+                # Conflicting named roots leave no unique anonymous attribution.
+                continue
+            session_id = next(iter(roots))
         # Anonymous copies cannot be distinguished within the same role and
         # parent. Keep a conservative observation, never certify the aggregate.
         identity = session_id if session_id is not None else (row[5], row[7], row[8])

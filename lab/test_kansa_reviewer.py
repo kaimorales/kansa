@@ -45,7 +45,7 @@ attempt = len((root_home / "calls").read_text().splitlines())
 result = os.environ["RESULT"]
 if result == "log_error" and attempt == 1:
     (root_home / "fail-mktemp").touch()
-if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "missing_final_total", "decreasing_counter", "decreasing_uncached", "child_only", "extra_root", "missing_meta", "malformed_child_meta", "malformed_child_str", "malformed_child_obj", "malformed_child_spawn", "valid_child_spawn", "orphaned_child_spawn", "duplicate_session", "anonymous_copies", "bad_source_copy", "detached_fork", "zero_usage", "zero_then_nonzero", "interrupted_followup", "interrupted_turn_context", "stale_turn_complete", "valid_then_stale_complete", "stale_then_valid_complete", "superseded_turn_complete", "rejected_zero_turn_complete", "repeated_turn_context", "untagged_refresh_context", "context_only_turn_id", "matching_followup_turns", "switched_model") or (
+if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "missing_final_total", "decreasing_counter", "decreasing_uncached", "child_only", "extra_root", "missing_meta", "malformed_child_meta", "malformed_child_str", "malformed_child_obj", "malformed_child_spawn", "valid_child_spawn", "orphaned_child_spawn", "duplicate_session", "unnamed_root_copy", "anonymous_copies", "bad_source_copy", "detached_fork", "zero_usage", "zero_then_nonzero", "interrupted_followup", "interrupted_turn_context", "stale_turn_complete", "late_model_change", "valid_then_stale_complete", "stale_then_valid_complete", "superseded_turn_complete", "rejected_zero_turn_complete", "repeated_turn_context", "untagged_refresh_context", "context_only_turn_id", "matching_followup_turns", "switched_model") or (
     result in ("repeat_partial", "repeat_double_first", "readonly_meter", "readonly_fail") and attempt == 1
 ) or (
     result == "partial" and model == "gpt-6.2-astra"
@@ -73,6 +73,8 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
         files.append((sessions / f"rollout-orphaned-child-spawn-{attempt}.jsonl", "orphaned_child_spawn", "gpt-6.2-sol"))
     if result == "duplicate_session":
         files.append((sessions / "rollout-copy.jsonl", True, model))
+    if result == "unnamed_root_copy":
+        files.append((sessions / "rollout-copy.jsonl", "unnamed_root", model))
     if result == "anonymous_copies":
         files.extend((sessions / f"rollout-anon-{i}.jsonl", False, model) for i in range(2))
     if result == "bad_source_copy":
@@ -103,7 +105,7 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
             elif is_root is not None:
                 source = "exec" if is_root else dict(subagent="review")
                 meta = dict(source=source)
-                if is_root:
+                if is_root and is_root != "unnamed_root":
                     meta["id"] = "01a2-root"
                 print(json.dumps(dict(type="session_meta", payload=meta)), file=log)
             reported_model = dict(id=file_model) if result == "bad_model" and file_model == "gpt-6.2-sol" else file_model
@@ -111,7 +113,7 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
                 print(json.dumps(dict(type="turn_context", payload=dict(model="gpt-6.2-sol"))), file=log)
                 print(json.dumps(dict(type="event_msg", payload=dict(type="token_count",
                                  info=dict(total_token_usage=dict(input_tokens=60, cached_input_tokens=2, output_tokens=4))))), file=log)
-            turn_a = dict(turn_id="turn-a") if result in ("stale_turn_complete", "valid_then_stale_complete", "stale_then_valid_complete", "superseded_turn_complete", "rejected_zero_turn_complete", "repeated_turn_context", "untagged_refresh_context", "matching_followup_turns") and model == "gpt-6.2-sol" else {}
+            turn_a = dict(turn_id="turn-a") if result in ("stale_turn_complete", "late_model_change", "valid_then_stale_complete", "stale_then_valid_complete", "superseded_turn_complete", "rejected_zero_turn_complete", "repeated_turn_context", "untagged_refresh_context", "matching_followup_turns") and model == "gpt-6.2-sol" else {}
             if result == "context_only_turn_id" and model == "gpt-6.2-sol":
                 print(json.dumps(dict(type="event_msg", payload=dict(type="task_started"))), file=log)
                 print(json.dumps(dict(type="turn_context", payload=dict(model=reported_model, turn_id="turn-ctx"))), file=log)
@@ -168,18 +170,22 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
                         print(json.dumps(dict(type="event_msg", payload=dict(type="task_started"))), file=log)
                     if result == "interrupted_turn_context" and model == "gpt-6.2-sol":
                         print(json.dumps(dict(type="turn_context", payload=dict(model=reported_model))), file=log)
-                    if result in ("stale_turn_complete", "valid_then_stale_complete", "stale_then_valid_complete", "matching_followup_turns") and model == "gpt-6.2-sol":
+                    if result in ("stale_turn_complete", "late_model_change", "valid_then_stale_complete", "stale_then_valid_complete", "matching_followup_turns") and model == "gpt-6.2-sol":
                         print(json.dumps(dict(type="event_msg", payload=dict(type="task_started", turn_id="turn-b"))), file=log)
-                        print(json.dumps(dict(type="turn_context", payload=dict(model=reported_model, turn_id="turn-b"))), file=log)
+                        if result != "late_model_change":
+                            print(json.dumps(dict(type="turn_context", payload=dict(model=reported_model, turn_id="turn-b"))), file=log)
                         print(json.dumps(dict(type="event_msg", payload=dict(type="token_count",
                                          info=dict(total_token_usage=dict(input_tokens=105, cached_input_tokens=2, output_tokens=5))))), file=log)
                         if result == "stale_then_valid_complete":
+                            print(json.dumps(dict(type="event_msg", payload=dict(type="task_started", turn_id="turn-a"))), file=log)
                             print(json.dumps(dict(type="turn_context", payload=dict(model=reported_model, turn_id="turn-a"))), file=log)
                             print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete", turn_id="turn-a"))), file=log)
                             print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete", turn_id="turn-b"))), file=log)
                         else:
                             end_id = "turn-a" if result == "stale_turn_complete" else "turn-b"
                             print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete", turn_id=end_id))), file=log)
+                            if result == "late_model_change":
+                                print(json.dumps(dict(type="turn_context", payload=dict(model="different", turn_id="turn-b"))), file=log)
                             if result == "valid_then_stale_complete":
                                 print(json.dumps(dict(type="turn_context", payload=dict(model=reported_model, turn_id="turn-a"))), file=log)
                                 print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete", turn_id="turn-a"))), file=log)
@@ -192,7 +198,7 @@ if result == "fail" or (result == "readonly_fail" and attempt == 2):
 finding = dict(path="order.py", line=1, severity="high", confidence=1.0,
                title="Total", body="Tax omitted", source_line="total = subtotal")
 print(json.dumps(dict(summary="Checked", verdict="comment",
-                      findings=[finding] if result in ("bug", "repeat", "repeat_partial", "repeat_double_first", "extra_root", "missing_meta", "malformed_child_meta", "malformed_child_str", "malformed_child_obj", "malformed_child_spawn", "valid_child_spawn", "orphaned_child_spawn", "duplicate_session", "anonymous_copies", "bad_source_copy", "detached_fork", "replace_race") else [])))
+                      findings=[finding] if result in ("bug", "repeat", "repeat_partial", "repeat_double_first", "extra_root", "missing_meta", "malformed_child_meta", "malformed_child_str", "malformed_child_obj", "malformed_child_spawn", "valid_child_spawn", "orphaned_child_spawn", "duplicate_session", "unnamed_root_copy", "anonymous_copies", "bad_source_copy", "detached_fork", "replace_race") else [])))
 """
 
 
@@ -486,6 +492,11 @@ class ReviewerTests(unittest.TestCase):
         self.assertEqual((usage.n_input_tokens, usage.n_cache_tokens, usage.n_output_tokens), (100, 2, 4))
         self.assertIsNone(self.context.n_input_tokens)
 
+    def test_unnamed_root_copy_does_not_inflate_model_usage(self):
+        self.review_task("unnamed_root_copy")
+        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
+        self.assertIsNone(self.context.n_input_tokens)
+
     def test_anonymous_copies_do_not_certify_or_double_child_usage(self):
         self.review_task("anonymous_copies")
         self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 200)
@@ -600,6 +611,12 @@ class ReviewerTests(unittest.TestCase):
                 self.assertEqual(self.context.n_input_tokens, 100 + expected_sol)
                 self.assertEqual(self.context.n_cache_tokens, 4)
                 self.assertEqual(self.context.n_output_tokens, expected_out)
+
+    def test_late_model_change_invalidates_usage_without_reopening_a_turn(self):
+        self.review_task("late_model_change")
+        self.assertNotIn("gpt-6.2-sol", self.context.model_usage)
+        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
+        self.assertIsNone(self.context.n_input_tokens)
 
     def test_switching_models_mid_rollout_is_rejected(self):
         self.review_task("switched_model")

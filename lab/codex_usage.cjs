@@ -131,9 +131,10 @@ async function usage(file) {
     }
     if (type === "turn_context") {
       const id = readTurnId(payload);
-      if (closedTurns.has(id)) continue;
+      // Closed turns cannot displace the active turn, but a delayed model
+      // declaration still determines whether its cumulative counts are usable.
       const next = payload?.model;
-      startTurn(id, true);
+      if (!closedTurns.has(id)) startTurn(id, true);
       if (typeof next !== "string" || !next.trim() || (model !== undefined && model !== next)) {
         corrupt = true;
         totals = undefined;
@@ -143,7 +144,8 @@ async function usage(file) {
     }
     if (type !== "event_msg") continue;
     if (payload?.type === "task_started") {
-      startTurn(readTurnId(payload), false);
+      const id = readTurnId(payload);
+      if (!closedTurns.has(id)) startTurn(id, false);
     } else if (payload?.type === "task_complete") {
       const id = readTurnId(payload);
       // Ignore delayed completions from an already-closed turn, even after the last valid completion.
