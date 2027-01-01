@@ -2,7 +2,7 @@
 
 Use the lab to check whether a reviewer catches a planted regression and stays quiet on a similar change that works. Each case runs through `kansa check --base main --json`.
 
-The lab builds 40 temporary Python repositories with fewer than 120 lines of code each. Every repo has several commits on `main` and starts with `candidate` checked out at `HEAD`. Setup uses `git init` with a local fixture author and runs offline without Git hooks or linked worktrees.
+The lab builds 42 temporary Python repositories with fewer than 120 lines of code each. Every repo has several commits on `main` and starts with `candidate` checked out at `HEAD`. Setup uses `git init` with a local fixture author and runs offline without Git hooks or linked worktrees.
 
 ## Cases
 
@@ -31,12 +31,13 @@ The lab builds 40 temporary Python repositories with fewer than 120 lines of cod
 | `delivery_events`, `clean_delivery_events` | paired | `backend_parity` | Moving an event into one transport can leave a priority delivery with a receipt but no event. Check all eight three-parcel route combinations. |
 | `bulletin_delivery`, `clean_bulletin_delivery` | paired | `nested_dispatch` | A broadcaster reuses a buffer. Does the next paragraph arrive during publication or after the buffer clears? |
 | `display_startup`, `clean_display_startup` | paired | `startup_recovery` | A departures display subscribes after its first refresh. If the feed starts offline, does the runner reach the subscription step? |
+| `cue_restart`, `clean_cue_restart` | paired | `callable_contract` | The same two calls either return commands or execute them. Check what each deck actually plays. |
 
 A pair passes when the reviewer reports exactly one active finding that matches the regression and none on the clean control. A timeout or error on either side fails the pair. If you select only one side, the lab leaves the pair out of `pairs_total`. Look for `pairs_passed` in the JSON summary.
 
 Both temporary checkouts use the name `project` so the path doesn't tell the model which case is clean.
 
-All 17 pairs use the same inputs and assertions on both sides. The serial and preview pairs vary the patch. The other 15 change one untouched file and keep the patch identical.
+All 18 pairs use the same inputs and assertions on both sides. The serial and preview pairs vary the patch. The other 16 change one untouched file and keep the patch identical.
 
 For example, an archive lookup by name works when the publisher gives each proof a distinct name. If the publisher reuses a name, the lookup silently returns the last revision. The self-test checks that the candidate commit and assertions match and only the intended dependency differs.
 

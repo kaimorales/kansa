@@ -183,11 +183,14 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v6:{}:{}", self.grammar, self.oid)
+        format!("v7:{}:{}", self.grammar, self.oid)
     }
 }
+pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, usize)>>;
+
 #[derive(Default, Debug)]
 pub struct Evidence {
+    pub direct_calls: DirectCalls,
     pub parsed: usize,
     pub reused: usize,
     pub skipped: usize,
@@ -644,6 +647,14 @@ pub fn inspect(
         let Some(f) = entry else { continue };
         let path = files[i].path.as_str();
         let lang = family(files[i].grammar);
+        if i < heads
+            && matches!(
+                files[i].grammar,
+                "javascript" | "typescript" | "tsx" | "python"
+            )
+        {
+            stats.direct_calls.insert(path.to_owned(), f.direct_calls());
+        }
         let old = (heads..base_end).contains(&i);
         let edits = patch
             .map(|(diff, _)| Edits::file(diff, path, old))
