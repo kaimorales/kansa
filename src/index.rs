@@ -208,7 +208,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v19:{}:{}", self.grammar, self.oid)
+        format!("v20:{}:{}", self.grammar, self.oid)
     }
 }
 pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, usize)>>;
@@ -2089,6 +2089,20 @@ mod tests {
                 Instant::now(),
             );
             assert_eq!(leads.len(), expected, "{header}, has_head={has_head}");
+        }
+    }
+
+    #[test]
+    fn removing_two_exports_prompts_a_sibling_check() {
+        let exported = "export function connect() {} export function query() {}";
+        let local = exported.replace("export ", "");
+        let one = exported.replacen("export ", "", 1);
+        let diff = DiffMap::default();
+        for ext in ["js", "ts"] {
+            assert!(sibling_leads(ext, Some(exported), &one, exported, &diff).is_empty());
+            let leads = sibling_leads(ext, Some(exported), &local, exported, &diff);
+            assert_eq!(leads.len(), 1, "{ext}");
+            assert_eq!(leads[0].shared, ["connect", "query"]);
         }
     }
 

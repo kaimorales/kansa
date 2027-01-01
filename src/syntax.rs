@@ -409,7 +409,7 @@ struct Scope<'a> {
     owner_hash: u64,
     caller: Option<&'a str>,
     in_callable: bool,
-    guards: RustGuards,
+    modifiers: Modifiers,
 }
 
 fn introduces_owner(value: Node<'_>) -> bool {
@@ -543,22 +543,23 @@ fn rust_inner_test(node: Node<'_>, source: &str) -> bool {
         .any(|attr| matches!(rust_attribute(attr, source), RustAttribute::Test))
 }
 
+// Relevant syntax outside a callable's own node, inherited by enclosed methods.
 #[derive(Clone, Copy, Default)]
-struct RustGuards {
+struct Modifiers {
     test_only: bool,
-    config: Option<u64>,
+    hash: Option<u64>,
 }
 
-impl RustGuards {
-    fn apply(&mut self, item: Node<'_>, source: &str) {
+impl Modifiers {
+    fn include(&mut self, bytes: &[u8]) {
+        self.hash = Some(hash_bytes(self.hash.unwrap_or_default(), bytes));
+    }
+
+    fn apply_rust_attribute(&mut self, item: Node<'_>, source: &str) {
         match rust_attribute(item, source) {
             RustAttribute::Test => self.test_only = true,
             RustAttribute::RuntimeConfig => {
-                let attr = syntax_hash(item, source, false);
-                self.config = Some(hash_bytes(
-                    self.config.unwrap_or_default(),
-                    &attr.to_le_bytes(),
-                ));
+                self.include(&syntax_hash(item, source, false).to_le_bytes());
             }
             RustAttribute::TestConfig | RustAttribute::Other => {}
         }
@@ -586,7 +587,7 @@ impl Facts {
             owner_hash,
             caller,
             in_callable,
-            guards,
+            modifiers,
         } = scope;
         let node = cursor.node();
         let kind = node.kind();
@@ -712,7 +713,7 @@ impl Facts {
                         end: end.row as u32 + u32::from(end.column != 0),
                         callable,
                         nested: in_callable,
-                        test_only: guards.test_only
+                        test_only: modifiers.test_only
                             || (kind == "function_item" && rust_inner_test(node, source)),
                         owner_hash,
                         body_hash: if callable && !in_callable {
@@ -724,9 +725,9 @@ impl Facts {
                                 node
                             };
                             let hash = syntax_hash(hash_node, source, kind == "function_item");
-                            guards
-                                .config
-                                .map_or(hash, |cfg| hash_bytes(hash, &cfg.to_le_bytes()))
+                            modifiers
+                                .hash
+                                .map_or(hash, |extra| hash_bytes(hash, &extra.to_le_bytes()))
                         } else {
                             0
                         },
@@ -738,23 +739,29 @@ impl Facts {
             // Rust outer attributes are siblings of the declaration they govern.
             // Keep stacked attributes across comments, then consume them once.
             // Inner attributes precede the contents of their enclosing scope.
-            let mut enclosing = guards;
-            let mut pending = guards;
+            let mut enclosing = modifiers;
+            let mut pending = modifiers;
             loop {
                 let child = cursor.node();
                 match child.kind() {
-                    "inner_attribute_item" => {
-                        enclosing.apply(child, source);
+                    // Hash only the export modifiers. A single declaration may
+                    // contain independent functions or a class with many methods.
+                    "export" | "default" if kind == "export_statement" => {
+                        enclosing.include(child.kind().as_bytes());
                         pending = enclosing;
                     }
-                    "attribute_item" => pending.apply(child, source),
+                    "inner_attribute_item" => {
+                        enclosing.apply_rust_attribute(child, source);
+                        pending = enclosing;
+                    }
+                    "attribute_item" => pending.apply_rust_attribute(child, source),
                     "line_comment" | "block_comment" => {}
                     _ => {
                         let child_scope = Scope {
                             owner_hash,
                             caller: next_caller,
                             in_callable: next_in_callable,
-                            guards: pending,
+                            modifiers: pending,
                         };
                         pending = enclosing;
                         if Some(child) == declared_node {
@@ -858,6 +865,47 @@ mod tests {
             plain,
             owners("api.ts", "const other = (class { connect() {} });")
         );
+    }
+
+    #[test]
+    fn js_export_modifiers_only_affect_enclosed_callables() {
+        for path in ["api.js", "api.ts", "api.tsx"] {
+            let hashes = |src: &str| {
+                parse(path, src.as_bytes())
+                    .unwrap()
+                    .definitions
+                    .into_iter()
+                    .filter(|d| d.callable && !d.nested)
+                    .map(|d| d.body_hash)
+                    .collect::<Vec<_>>()
+            };
+            let plain = hashes("function connect() {} function query() {}");
+            let named = hashes("export function connect() {} function query() {}");
+            let default = hashes("export default function connect() {} function query() {}");
+            assert_eq!(plain.len(), 2);
+            assert_ne!(plain[0], named[0], "{path}");
+            assert_ne!(named[0], default[0], "{path}");
+            assert_eq!(plain[1], named[1], "{path}");
+            assert_eq!(plain[1], default[1], "{path}");
+            assert_eq!(
+                named,
+                hashes("export /* default */ function connect() {} function query() {}")
+            );
+
+            for binding in [
+                "const connect = () => 1, query = () => 2;",
+                "class Api { connect() { return 1; } query() { return 2; } }",
+            ] {
+                let plain = hashes(binding);
+                let exported = hashes(&format!("export {binding}"));
+                let edited = hashes(&format!("export {}", binding.replace('1', "3")));
+                assert_eq!(plain.len(), 2);
+                assert_ne!(plain[0], exported[0], "{path} {binding}");
+                assert_ne!(plain[1], exported[1], "{path} {binding}");
+                assert_ne!(exported[0], edited[0], "{path} {binding}");
+                assert_eq!(exported[1], edited[1], "{path} {binding}");
+            }
+        }
     }
 
     #[test]
