@@ -268,6 +268,23 @@ class SessionTests(unittest.TestCase):
             self.assertEqual([r[1] for r in _observed_sessions(rows)], [100])
         self.assertCountEqual(list(_observed_sessions([root, copy, child, other])), [root, child, other])
 
+    def test_incompatible_anonymous_counters_preserve_named_usage(self):
+        from lab.kansa_reviewer import _launch_complete, _observed_sessions
+
+        root = ["model", 100, 2, 4, True, True, "root", None, 0]
+        missing = ["model", 20, 10, 1, True, None, None, None, None]
+        anonymous = [*missing[:5], True, None, None, 0]
+        for extra in (missing, anonymous):
+            for rows in ([root, extra], [extra, root]):
+                with self.subTest(rows=rows):
+                    self.assertEqual(list(_observed_sessions(rows)), [root])
+                    self.assertFalse(_launch_complete(dict(model="model", sessions=rows)))
+        unnamed_root = [*root[:6], None, None, 0]
+        self.assertEqual(list(_observed_sessions([missing, unnamed_root])), [unnamed_root])
+        # A genuinely later snapshot still advances every counter.
+        later = ["model", 120, 10, 6, *missing[4:]]
+        self.assertEqual(list(_observed_sessions([missing, root, later])), [later])
+
     def test_thread_depth_counts_intervening_forks(self):
         from lab.kansa_reviewer import _launch_complete
 
@@ -316,6 +333,13 @@ class SessionTests(unittest.TestCase):
         for rows in ([root, damaged, child], [child, damaged, root], [damaged, child], [sibling, damaged, root]):
             with self.subTest(rows=rows):
                 self.assertEqual(sorted(r[1] for r in _observed_sessions(rows)), [20, 100])
+
+        named = [*child[:6], "child", "root", 1]
+        grandchild = [*child[:7], "child", 2]
+        for middle in (named, ["other", *named[1:]]):
+            for rows in ([damaged, middle, grandchild], [grandchild, middle, damaged]):
+                with self.subTest(rows=rows):
+                    self.assertCountEqual(list(_observed_sessions(rows)), [damaged, middle, grandchild])
 
     def test_turn_completion_replays_and_followups(self):
         def event(kind, **fields):

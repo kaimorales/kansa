@@ -92,10 +92,13 @@ def _observed_sessions(sessions: list):
     # Resolve missing IDs in a separate pass so file order cannot affect
     # attribution. Role, parent and depth distinguish unrelated child groups.
     named = {}
+    parents = {}
     known_roles = {}
     unknown_roles = {}
     for row in sessions:
         if row is not None and row[6] is not None:
+            if row[7] is not None:
+                parents.setdefault(row[6], set()).add(row[7])
             if row[5] is None:
                 unknown_roles.setdefault(row[0], set()).add(row[6])
             else:
@@ -114,10 +117,17 @@ def _observed_sessions(sessions: list):
             continue
         if identity is None:
             group = (row[0], row[5], row[7], row[8])
-            # A child cannot be a copy of its own parent, even when the
-            # parent is known only by ID.
+            # A child cannot be a copy of an ancestor. IDs connect
+            # sessions across models, even when role metadata is missing.
             matches = named.get(group, set()) | unknown_roles.get(row[0], set())
-            matches.discard(row[7])
+            pending = [row[7]] if row[7] is not None else []
+            seen = set()
+            while matches and pending:
+                ancestor = pending.pop()
+                if ancestor not in seen:
+                    seen.add(ancestor)
+                    matches.discard(ancestor)
+                    pending.extend(parents.get(ancestor, ()))
             if len(matches) > 1:
                 # A possible copy of several siblings cannot safely add usage.
                 continue
@@ -136,13 +146,25 @@ def _observed_sessions(sessions: list):
         elif len(keys) == 1:
             snapshots[keys[0]].extend(rows)
 
-    # Rollout files are unordered. Only use an actual snapshot that covers
-    # every observed counter, including uncached inputs. Never add copies.
     for copies in snapshots.values():
-        counters = {(r[1] - r[2], r[2], r[3]): r for r in copies}
-        maxima = tuple(map(max, zip(*counters)))
-        if maxima in counters:
-            yield counters[maxima]
+        # Speculative copies must not erase known usage. If no single
+        # snapshot covers all counters, prefer the strongest available
+        # identity evidence. Never resolve a conflict between named copies
+        # by picking one file according to traversal order.
+        measured = _cumulative_snapshot(copies)
+        if measured is None:
+            identified = [r for r in copies if r[6] is not None]
+            measured = _cumulative_snapshot(identified or [r for r in copies if r[5] is not None])
+        if measured is not None:
+            yield measured
+
+
+def _cumulative_snapshot(copies: list):
+    """Only report a real snapshot covering cached, uncached and output tokens."""
+    if not copies:
+        return None
+    counters = {(r[1] - r[2], r[2], r[3]): r for r in copies}
+    return counters.get(tuple(map(max, zip(*counters))))
 
 
 def _launch_complete(launch: dict) -> bool:
