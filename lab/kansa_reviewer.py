@@ -90,9 +90,10 @@ def _observed_sessions(sessions: list):
     snapshots = {}
     unidentified = {}
     # Resolve missing IDs in a separate pass so file order cannot affect
-    # attribution. Role, parent and depth distinguish unrelated child groups.
+    # attribution. Role, parent, depth and subagent kind distinguish child groups.
     named = {}
     parents = {}
+    anonymous = {}
     known_roles = {}
     unknown_roles = {}
     for row in sessions:
@@ -102,7 +103,7 @@ def _observed_sessions(sessions: list):
             if row[5] is None:
                 unknown_roles.setdefault(row[0], set()).add(row[6])
             else:
-                group = (row[0], row[5], row[7], row[8])
+                group = (row[0], row[5], *row[7:])
                 named.setdefault(group, set()).add(row[6])
                 known_roles.setdefault(row[0], set()).add(row[6])
     # A damaged copy cannot erase provenance supplied by another file.
@@ -116,23 +117,47 @@ def _observed_sessions(sessions: list):
             unidentified.setdefault(row[0], []).append(row)
             continue
         if identity is None:
-            group = (row[0], row[5], row[7], row[8])
-            # A child cannot be a copy of an ancestor. IDs connect
-            # sessions across models, even when role metadata is missing.
-            matches = named.get(group, set()) | unknown_roles.get(row[0], set())
-            pending = [row[7]] if row[7] is not None else []
-            seen = set()
-            while matches and pending:
-                ancestor = pending.pop()
-                if ancestor not in seen:
-                    seen.add(ancestor)
-                    matches.discard(ancestor)
-                    pending.extend(parents.get(ancestor, ()))
-            if len(matches) > 1:
-                # A possible copy of several siblings cannot safely add usage.
-                continue
-            identity = next(iter(matches), group)
+            group = (row[0], row[5], *row[7:])
+            anonymous.setdefault(group, []).append(row)
+            continue
         snapshots.setdefault((identity, row[0]), []).append(row)
+
+    # Resolve anonymous groups together. An ID with damaged provenance
+    # can account for at most one distinct role, even across several logs.
+    candidates = {}
+    for group, rows in anonymous.items():
+        model, _, parent, *_ = group
+        matches = named.get(group, set()) | unknown_roles.get(model, set())
+        pending = [parent] if parent is not None else []
+        seen = set()
+        while matches and pending:
+            ancestor = pending.pop()
+            if ancestor not in seen:
+                seen.add(ancestor)
+                matches.discard(ancestor)
+                pending.extend(parents.get(ancestor, ()))
+        if not matches:
+            snapshots[group, model] = rows
+        elif len(matches) == 1:
+            key = (next(iter(matches)), model)
+            candidates.setdefault(key, []).append(group)
+        # An ambiguous copy of multiple named sessions cannot safely add usage.
+
+    for key, groups in candidates.items():
+        counters = {tuple(r[1:4]) for r in snapshots[key]}
+
+        def evidence(group):
+            rows = anonymous[group]
+            exact = any(tuple(r[1:4]) in counters for r in rows)
+            # Prefer identical measurements. Otherwise overlap the largest
+            # observation to avoid inflating estimates for incomplete trials.
+            return exact, max((r[1] + r[3], r[1], r[2], r[3]) for r in rows)
+
+        selected = max(groups, key=evidence)
+        snapshots[key].extend(anonymous[selected])
+        for group in groups:
+            if group != selected:
+                snapshots[group, key[1]] = anonymous[group]
 
     # Without metadata a rollout could be a copy of any session of this
     # model. Only add it to a unique group, never as a second measurement.

@@ -12,7 +12,7 @@ const readTurnId = payload => {
 const STANDALONE_SUBAGENTS = new Set(["review", "compact", "memory_consolidation"]);
 const parseSubagent = v => {
   if (typeof v === "string") {
-    return STANDALONE_SUBAGENTS.has(v) ? { parentId: null, depth: null } : null;
+    return STANDALONE_SUBAGENTS.has(v) ? { kind: v, parentId: null, depth: null } : null;
   }
   if (!isObject(v)) return null;
   const keys = Object.keys(v);
@@ -26,11 +26,11 @@ const parseSubagent = v => {
       Number.isSafeInteger(value.depth) &&
       value.depth >= 1
     ) {
-      return { parentId: value.parent_thread_id, depth: value.depth };
+      return { kind, parentId: value.parent_thread_id, depth: value.depth };
     }
     return null;
   }
-  if (kind === "other" && validId(value)) return { parentId: null, depth: null };
+  if (kind === "other" && validId(value)) return { kind, parentId: null, depth: null };
   return null;
 };
 
@@ -104,9 +104,9 @@ async function usage(file) {
         if (idOk) {
           if (payload.source === "exec") {
             if (forked === undefined || forked === null) {
-              nextMeta = { root: true, sessionId, parentId: null, depth: 0 };
+              nextMeta = { kind: "exec", root: true, sessionId, parentId: null, depth: 0 };
             } else if (validId(forked)) {
-              nextMeta = { root: false, sessionId, parentId: forked, depth: null };
+              nextMeta = { kind: "exec", root: false, sessionId, parentId: forked, depth: null };
             }
           } else if (
             isObject(payload.source) &&
@@ -116,7 +116,7 @@ async function usage(file) {
             const sub = parseSubagent(payload.source.subagent);
             if (sub && (sub.parentId === null || forked === undefined || forked === null || forked === sub.parentId)) {
               const parentId = sub.parentId ?? (validId(forked) ? forked : null);
-              nextMeta = { root: false, sessionId, parentId, depth: sub.depth };
+              nextMeta = { kind: sub.kind, root: false, sessionId, parentId, depth: sub.depth };
             }
           }
         }
@@ -127,6 +127,7 @@ async function usage(file) {
       const sameMeta =
         meta !== null &&
         nextMeta !== null &&
+        meta.kind === nextMeta.kind &&
         meta.root === nextMeta.root &&
         meta.sessionId === nextMeta.sessionId &&
         meta.parentId === nextMeta.parentId &&
@@ -201,9 +202,9 @@ async function usage(file) {
   if (corrupt || typeof model !== "string" || !model.trim() || !totals) return null;
   if (metaCorrupt || meta === null) {
     const id = sessionIds.size === 1 ? sessionIds.values().next().value : null;
-    return [model, ...totals, complete, null, id, null, null];
+    return [model, ...totals, complete, null, id, null, null, null];
   }
-  return [model, ...totals, complete, meta.root, meta.sessionId, meta.parentId, meta.depth];
+  return [model, ...totals, complete, meta.root, meta.sessionId, meta.parentId, meta.depth, meta.kind];
 }
 
 async function readSessions(dir) {

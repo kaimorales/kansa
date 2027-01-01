@@ -377,6 +377,42 @@ class SessionTests(unittest.TestCase):
                     report = subprocess.check_output(["node", ROOT / "lab/codex_usage.cjs"], cwd=directory)
                     self.assertEqual(json.loads(report)["loose"][0][4], expected)
 
+    def test_roleless_id_cannot_collapse_distinct_anonymous_groups(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        root = ["model", 100, 2, 4, True, True, None, None, 0]
+        child = ["model", 20, 1, 1, True, False, None, None, None]
+        for copied in (root, child):
+            unknown = [*copied[:5], None, "one", None, None]
+            for rows in permutations([root, child, unknown]):
+                self.assertEqual(sorted(r[1] for r in _observed_sessions(rows)), [20, 100])
+
+    def test_standalone_kinds_distinguish_sessions_and_conflicting_metadata(self):
+        from lab.kansa_reviewer import _observed_sessions
+
+        def measure(kinds, tokens, identity=None):
+            with tempfile.TemporaryDirectory() as directory:
+                sessions = Path(directory) / "sessions"
+                sessions.mkdir()
+                usage = dict(input_tokens=tokens, cached_input_tokens=0, output_tokens=1)
+                events = [dict(type="session_meta", payload=dict(id=identity, source=dict(subagent=kind)))
+                          for kind in kinds]
+                events.extend([
+                    dict(type="turn_context", payload=dict(model="model")),
+                    dict(type="event_msg", payload=dict(type="token_count", info=dict(total_token_usage=usage))),
+                    dict(type="event_msg", payload=dict(type="task_complete")),
+                ])
+                (sessions / "rollout-subagent.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+                report = subprocess.check_output(["node", ROOT / "lab/codex_usage.cjs"], cwd=directory)
+                return json.loads(report)["loose"][0]
+
+        review = measure(["review"], 100, "one")
+        compact = measure(["compact"], 20)
+        duplicate = measure(["review"], 90)
+        self.assertCountEqual(list(_observed_sessions([review, compact, duplicate])), [review, compact])
+        self.assertIsNone(measure(["review", "compact"], 100, "one")[5])
+
     def test_partial_metadata_copies_do_not_inflate_model_usage(self):
         from lab.kansa_reviewer import _observed_sessions
 
