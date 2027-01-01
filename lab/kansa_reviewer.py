@@ -85,6 +85,56 @@ class KansaOptions(InstalledAgentOptions):
         return value
 
 
+def _launch_complete(launch: dict) -> bool:
+    sessions = launch["sessions"]
+    if not isinstance(launch["model"], str) or not sessions:
+        return False
+    if not all(row is not None and row[4] and row[5] is not None for row in sessions):
+        return False
+    roots = [row for row in sessions if row[5] is True]
+    if len(roots) != 1 or roots[0][0] != launch["model"]:
+        return False
+    by_id: dict[str, list] = {}
+    for row in sessions:
+        session_id = row[6]
+        if session_id is not None:
+            if session_id in by_id:
+                return False
+            by_id[session_id] = row
+    for row in sessions:
+        if row[5] is True:
+            continue
+        parent_id, depth = row[7], row[8]
+        if parent_id is None:
+            if depth is not None:
+                return False
+            continue
+        seen: set[str] = set()
+        if row[6] is not None:
+            seen.add(row[6])
+        cur_parent = parent_id
+        expected_depth = depth - 1 if isinstance(depth, int) else None
+        while cur_parent is not None:
+            if cur_parent in seen or cur_parent not in by_id:
+                return False
+            seen.add(cur_parent)
+            parent = by_id[cur_parent]
+            if expected_depth is not None:
+                if parent[8] != expected_depth:
+                    return False
+                expected_depth -= 1
+            if parent[5] is True:
+                if expected_depth is not None and expected_depth != -1:
+                    return False
+                break
+            cur_parent = parent[7]
+            if cur_parent is None:
+                if expected_depth is not None:
+                    return False
+                break
+    return True
+
+
 class KansaReviewer(BaseInstalledAgent):
     options_model = KansaOptions
     options: KansaOptions
@@ -156,7 +206,7 @@ timeout_secs = 900
             for session in (*loose, *(row for launch in launches for row in launch["sessions"])):
                 if session is None:
                     continue
-                model, inputs, cached, outputs, _, _ = session
+                model, inputs, cached, outputs = session[:4]
                 counts = usage.setdefault(model, ModelUsage())
                 counts.n_input_tokens += inputs
                 counts.n_cache_tokens += cached
@@ -164,18 +214,13 @@ timeout_secs = 900
             if usage:
                 context.model_usage = usage
             # Every launch recorded by Kansa must have its own isolated directory
-            # containing only complete rollouts, including exactly one root rollout for that model.
+            # containing only complete rollouts, including exactly one root rollout for that model
+            # and a connected parent chain for every thread-spawned or forked child rollout.
             complete = (
                 not report["incomplete"]
                 and not loose
                 and bool(launches)
-                and all(
-                    isinstance(launch["model"], str)
-                    and launch["sessions"]
-                    and all(row is not None and row[4] and row[5] is not None for row in launch["sessions"])
-                    and [row[0] for row in launch["sessions"] if row[5] is True] == [launch["model"]]
-                    for launch in launches
-                )
+                and all(_launch_complete(launch) for launch in launches)
             )
             if launched and complete and Counter(launch["model"] for launch in launches) == launched:
                 context.n_input_tokens = sum(row.n_input_tokens for row in usage.values())

@@ -10,55 +10,48 @@ const readTurnId = payload => {
   return validId(payload.turn_id) ? payload.turn_id : null;
 };
 const STANDALONE_SUBAGENTS = new Set(["review", "compact", "memory_consolidation"]);
-const validSubagent = v => {
-  if (typeof v === "string") return STANDALONE_SUBAGENTS.has(v);
-  if (!isObject(v)) return false;
+const parseSubagent = v => {
+  if (typeof v === "string") {
+    return STANDALONE_SUBAGENTS.has(v) ? { parentId: null, depth: null } : null;
+  }
+  if (!isObject(v)) return null;
   const keys = Object.keys(v);
-  if (keys.length !== 1) return false;
+  if (keys.length !== 1) return null;
   const [kind] = keys;
   const value = v[kind];
   if (kind === "thread_spawn") {
-    return (
+    if (
       isObject(value) &&
       validId(value.parent_thread_id) &&
       Number.isSafeInteger(value.depth) &&
       value.depth >= 1
-    );
+    ) {
+      return { parentId: value.parent_thread_id, depth: value.depth };
+    }
+    return null;
   }
-  if (kind === "other") return validId(value);
-  return false;
+  if (kind === "other" && validId(value)) return { parentId: null, depth: null };
+  return null;
 };
 
 async function usage(file) {
   let model, totals, prev, turnId;
   let turnBase = [0, 0, 0];
   let turnOpen = false;
+  let taskHasTurnId = false;
   let taskCounted = false;
   let complete = false;
   let corrupt = false;
-  let root = null;
+  let meta = null;
   let metaCorrupt = false;
   const closedTurns = new Set();
-  const startTurn = (id, isContext) => {
-    if (isContext && turnOpen && typeof id === "string" && turnId === id) {
-      return;
-    }
-    if (isContext && turnOpen && !taskCounted && (id === undefined || turnId === undefined)) {
-      turnBase = prev || [0, 0, 0];
-      complete = false;
-      taskCounted = false;
-      if (id === null) {
-        turnId = null;
-      } else if (typeof id === "string") {
-        turnId = closedTurns.has(id) ? null : id;
-      }
-      return;
-    }
+  const openNewTurn = (id, fromTaskStart) => {
     if (turnOpen && typeof turnId === "string") closedTurns.add(turnId);
     turnBase = prev || [0, 0, 0];
     complete = false;
     taskCounted = false;
     turnOpen = true;
+    taskHasTurnId = fromTaskStart && typeof id === "string";
     if (id === null) {
       turnId = null;
     } else if (id === undefined) {
@@ -69,35 +62,68 @@ async function usage(file) {
       turnId = id;
     }
   };
+  const startTurn = (id, isContext) => {
+    if (!isContext || !turnOpen) {
+      openNewTurn(id, !isContext);
+      return;
+    }
+    if (id === undefined) {
+      return;
+    }
+    if (typeof id === "string" && turnId === id) {
+      return;
+    }
+    if (typeof id === "string" && turnId === undefined && !taskCounted) {
+      turnId = closedTurns.has(id) ? null : id;
+      return;
+    }
+    openNewTurn(id, false);
+  };
   const lines = readline.createInterface({ input: fs.createReadStream(file) });
   for await (const line of lines) {
     const { type, payload } = JSON.parse(line);
     if (type === "session_meta") {
-      let isRoot = null;
-      if (payload && typeof payload === "object") {
+      let nextMeta = null;
+      if (isObject(payload)) {
+        const rawId = payload.id;
+        const idOk = rawId === undefined || rawId === null || validId(rawId);
+        const sessionId = validId(rawId) ? rawId : null;
         const forked = payload.forked_from_id;
-        if (payload.source === "exec") {
-          if (forked === undefined || forked === null) {
-            isRoot = true;
-          } else if (validId(forked)) {
-            isRoot = false;
+        if (idOk) {
+          if (payload.source === "exec") {
+            if (forked === undefined || forked === null) {
+              nextMeta = { root: true, sessionId, parentId: null, depth: 0 };
+            } else if (validId(forked)) {
+              nextMeta = { root: false, sessionId, parentId: forked, depth: null };
+            }
+          } else if (
+            isObject(payload.source) &&
+            Object.keys(payload.source).length === 1 &&
+            (forked === undefined || forked === null || validId(forked))
+          ) {
+            const sub = parseSubagent(payload.source.subagent);
+            if (sub && (sub.parentId === null || forked === undefined || forked === null || forked === sub.parentId)) {
+              const parentId = sub.parentId ?? (validId(forked) ? forked : null);
+              nextMeta = { root: false, sessionId, parentId, depth: sub.depth };
+            }
           }
-        } else if (
-          payload.source &&
-          typeof payload.source === "object" &&
-          !Array.isArray(payload.source) &&
-          Object.keys(payload.source).length === 1 &&
-          validSubagent(payload.source.subagent) &&
-          (forked === undefined || forked === null || validId(forked))
-        ) {
-          isRoot = false;
+        }
+        if (nextMeta && nextMeta.sessionId !== null && nextMeta.sessionId === nextMeta.parentId) {
+          nextMeta = null;
         }
       }
-      if (isRoot === null || (root !== null && root !== isRoot)) {
+      const sameMeta =
+        meta !== null &&
+        nextMeta !== null &&
+        meta.root === nextMeta.root &&
+        meta.sessionId === nextMeta.sessionId &&
+        meta.parentId === nextMeta.parentId &&
+        meta.depth === nextMeta.depth;
+      if (nextMeta === null || (meta !== null && !sameMeta)) {
         metaCorrupt = true;
-        root = null;
+        meta = null;
       } else if (!metaCorrupt) {
-        root = isRoot;
+        meta = nextMeta;
       }
     }
     if (type === "turn_context") {
@@ -115,17 +141,24 @@ async function usage(file) {
       startTurn(readTurnId(payload), false);
     } else if (payload?.type === "task_complete") {
       const id = readTurnId(payload);
+      // Ignore delayed completions from an earlier, already-closed turn while a newer turn is active.
+      if (turnOpen && typeof id === "string" && closedTurns.has(id) && id !== turnId) {
+        continue;
+      }
       const idMatches =
         id !== null &&
         turnId !== null &&
-        (id === undefined ? turnId === undefined : !closedTurns.has(id) && (turnId === undefined || turnId === id));
+        (id === undefined ? !taskHasTurnId : !closedTurns.has(id) && (turnId === undefined || turnId === id));
       if (turnOpen && taskCounted && idMatches) {
         complete = true;
         turnOpen = false;
-        if (id !== undefined) closedTurns.add(id);
+        taskHasTurnId = false;
+        if (typeof id === "string") closedTurns.add(id);
+        if (typeof turnId === "string") closedTurns.add(turnId);
         turnId = undefined;
       } else {
         complete = false;
+        taskHasTurnId = false;
         if (typeof turnId === "string") closedTurns.add(turnId);
         if (typeof id === "string") closedTurns.add(id);
         if (turnOpen) turnId = null;
@@ -153,7 +186,8 @@ async function usage(file) {
     }
   }
   if (corrupt || typeof model !== "string" || !model.trim() || !totals) return null;
-  return [model, ...totals, complete, metaCorrupt ? null : root];
+  if (metaCorrupt || meta === null) return [model, ...totals, complete, null, null, null, null];
+  return [model, ...totals, complete, meta.root, meta.sessionId, meta.parentId, meta.depth];
 }
 
 async function readSessions(dir) {
