@@ -748,7 +748,7 @@ impl ReviewEngine {
             .then(|| {
                 forwarded_effort(
                     cfg.backend,
-                    cfg.judge_effort.as_deref().or(cfg.effort.as_deref()),
+                    cfg.judge_effort.as_deref().or(primary_effort.as_deref()),
                 )
             })
             .flatten();
