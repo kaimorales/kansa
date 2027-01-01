@@ -565,10 +565,6 @@ impl ReviewEngine {
             return Ok(true);
         }
         let (mut body, comments, count) = d.render();
-        anyhow::ensure!(
-            count > 0 || !d.exceeds_delivery_limit(),
-            "No finding fits the GitHub comment size limit"
-        );
         if count == 0 && (!self.cfg.reviewer.post_when_clean || !d.is_clean()) {
             let current = self.gh.get_pr_detail(repo, detail.number)?;
             d.check_current(&current)?;
@@ -580,6 +576,12 @@ impl ReviewEngine {
                 !current.is_cross_repository || self.cfg.github.allow_fork_prs,
                 "Fork PR is no longer allowed"
             );
+            if d.size_exclusions() > 0 {
+                return Err(
+                    anyhow::anyhow!("No finding fits the GitHub comment size limit")
+                        .context(ModelFailure),
+                );
+            }
             info!(
                 repo,
                 pr = d.pr,
@@ -623,7 +625,7 @@ impl ReviewEngine {
             .rfind("\n<!-- kansa-review ")
             .context("Missing delivery marker")?;
         let token = self.db.begin_delivery(d, &keys)?;
-        body.insert_str(idx, &format!("\n<!-- kansa-delivery {token} -->"));
+        body.insert_str(idx, &crate::decision::delivery_marker(&token));
         let id = self
             .gh
             .post_review(repo, d.pr, &d.head, &body, &comments)
@@ -634,6 +636,7 @@ impl ReviewEngine {
             pr = d.pr,
             inline = comments.len(),
             summary = count - comments.len(),
+            withheld_for_size = d.size_exclusions(),
             "Posted review"
         );
         Ok(true)
@@ -742,8 +745,9 @@ impl ReviewEngine {
             && configured_effort
                 .as_deref()
                 .is_none_or(|e| e.eq_ignore_ascii_case("high"));
+        let deep = cfg.mode == Some(crate::config::ReviewMode::Deep);
         let primary_effort = if matches!(cfg.backend, BackendKind::Agy | BackendKind::Codex)
-            && (cfg.mode == Some(crate::config::ReviewMode::Deep) || boost_for_size)
+            && (deep || boost_for_size)
         {
             Some("xhigh".to_owned())
         } else {
@@ -751,9 +755,11 @@ impl ReviewEngine {
         };
         let judge_effort = verify
             .then(|| {
+                // Deep's historical discovery override is independent of the verifier.
+                let fallback = if deep { &cfg.effort } else { &primary_effort };
                 forwarded_effort(
                     cfg.backend,
-                    cfg.judge_effort.as_deref().or(primary_effort.as_deref()),
+                    cfg.judge_effort.as_deref().or(fallback.as_deref()),
                 )
             })
             .flatten();

@@ -5,6 +5,8 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
+pub const DELIVERY_TOKEN_BYTES: usize = 16;
+
 #[derive(Debug, Clone)]
 pub struct ReviewRecord {
     pub repo: String,
@@ -195,8 +197,8 @@ impl StateDb {
     ) -> Result<String> {
         let tx = self.conn.unchecked_transaction()?;
         let token: String = tx.query_row(
-            "INSERT INTO deliveries VALUES (?1,?2,?3,lower(hex(randomblob(16))),?4) RETURNING token",
-            params![d.repo,d.pr,d.head,serde_json::to_string(keys)?], |r| r.get(0))?;
+            "INSERT INTO deliveries VALUES (?1,?2,?3,lower(hex(randomblob(?5))),?4) RETURNING token",
+            params![d.repo,d.pr,d.head,serde_json::to_string(keys)?,DELIVERY_TOKEN_BYTES], |r| r.get(0))?;
         self.record_success(
             &d.repo,
             d.pr,

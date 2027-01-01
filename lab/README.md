@@ -2,7 +2,7 @@
 
 Use the lab to check whether a reviewer catches a planted regression and stays quiet on a similar change that works. Each case runs through `kansa check --base main --json`.
 
-The lab builds 36 temporary Python repositories with fewer than 120 lines of code each. Every repo has several commits on `main` and starts with `candidate` checked out at `HEAD`. Setup uses `git init` with a local fixture author and runs offline without Git hooks or linked worktrees.
+The lab builds 38 temporary Python repositories with fewer than 120 lines of code each. Every repo has several commits on `main` and starts with `candidate` checked out at `HEAD`. Setup uses `git init` with a local fixture author and runs offline without Git hooks or linked worktrees.
 
 ## Cases
 
@@ -29,16 +29,19 @@ The lab builds 36 temporary Python repositories with fewer than 120 lines of cod
 | `proof_history`, `clean_proof_history` | paired | `archive_identity` | A print proof index replaces archive entries with names. Do those names uniquely identify older revisions? |
 | `issue_schedule`, `clean_issue_schedule` | paired | `calendar_composition` | Does resuming a monthly series after February give the same dates as reading the full schedule? |
 | `bulletin_delivery`, `clean_bulletin_delivery` | paired | `nested_dispatch` | A broadcaster reuses a buffer. Does the next paragraph arrive during publication or after the buffer clears? |
+| `display_startup`, `clean_display_startup` | paired | `startup_recovery` | A departures display subscribes after its first refresh. If the feed starts offline, does the runner reach the subscription step? |
 
 A pair passes when the reviewer reports exactly one active finding that matches the regression and none on the clean control. A timeout or error on either side fails the pair. If you select only one side, the lab leaves the pair out of `pairs_total`. Look for `pairs_passed` in the JSON summary.
 
 Both temporary checkouts use the name `project` so the path doesn't tell the model which case is clean.
 
-All 15 pairs use the same inputs and assertions on both sides. The serial and preview pairs vary the patch. The other 13 change one untouched file and keep the patch identical.
+All 16 pairs use the same inputs and assertions on both sides. The serial and preview pairs vary the patch. The other 14 change one untouched file and keep the patch identical.
 
 For example, an archive lookup by name works when the publisher gives each proof a distinct name. If the publisher reuses a name, the lookup silently returns the last revision. The self-test checks that the candidate commit and assertions match and only the intended dependency differs.
 
 The slideshow oracle tries all 256 four-command sequences, checking playback after each command. It tracks the panels the public controls actually opened or closed. One provider allows Help and Details to overlap. The other rejects a second panel, so the same visibility callback works there. This bounded check covers those sequences only.
+
+The display pair runs the same patch against two startup runners. One stops on a connection error. The other catches it per step and continues. Both displays must show the next two departures after a connected or disconnected start. Run `python3 lab/bench.py --self-test --case display_startup,clean_display_startup` to check those transitions offline.
 
 The answer keys and verification assertions stay in `lab/cases.py`, outside the temporary repositories.
 

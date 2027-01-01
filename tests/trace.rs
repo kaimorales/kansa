@@ -1648,6 +1648,18 @@ printf '%s\n' '{"summary":"OK","verdict":"approve","findings":[]}'
         .unwrap();
     };
 
+    // The historical Deep lab preset forces only its discovery pass to xhigh.
+    write_cfg("codex", "effort='medium'\nadaptive_effort=false");
+    let deep = success(lab_check(dir, &["--mode", "deep", "--explain"]))["plan"].clone();
+    assert_eq!(deep["effort"], "xhigh");
+    assert_eq!(deep["judge_effort"], "medium");
+    success(lab_check(dir, &["--mode", "deep"]));
+    assert_eq!(
+        fs::read_to_string(dir.join("efforts")).unwrap(),
+        "model_reasoning_effort=\"xhigh\"\nmodel_reasoning_effort=\"medium\"\n"
+    );
+    fs::write(dir.join("efforts"), "").unwrap();
+
     // Small diff (1 file, small bytes): stays at configured effort and 10-comment cap.
     write_cfg("codex", "effort='high'");
     let small_plan = success(check(dir, &["--explain"]))["plan"].clone();
