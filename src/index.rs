@@ -413,6 +413,10 @@ fn is_generic_symbol(name: &str) -> bool {
             | "dispose"
             | "destroy"
             | "callback"
+            | "start"
+            | "stop"
+            | "open"
+            | "close"
     )
 }
 
@@ -424,10 +428,16 @@ fn file_basename(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, f)| f)
 }
 
-fn is_generated(path: &str) -> bool {
+fn is_non_runtime(path: &str) -> bool {
     let base = file_basename(path).to_ascii_lowercase();
     let stem = base.rsplit_once('.').map_or(base.as_str(), |(s, _)| s);
-    stem.ends_with("_gen")
+    base.ends_with(".d.ts")
+        || base.ends_with(".d.mts")
+        || base.ends_with(".d.cts")
+        || stem == "types"
+        || stem.ends_with(".types")
+        || stem.ends_with("_types")
+        || stem.ends_with("_gen")
         || stem.ends_with(".gen")
         || stem.ends_with("_generated")
         || stem.ends_with(".generated")
@@ -471,7 +481,7 @@ fn find_siblings(
             continue;
         };
         let src = files[i].path.as_str();
-        if contracts::is_test(src) || is_generated(src) {
+        if contracts::is_test(src) || is_non_runtime(src) {
             continue;
         }
         let edits = Edits::file(diff, src, false);
@@ -495,7 +505,7 @@ fn find_siblings(
             let sib = file.path.as_str();
             if changed.contains(sib)
                 || contracts::is_test(sib)
-                || is_generated(sib)
+                || is_non_runtime(sib)
                 || family(file.grammar) != lang
                 || !nearby_sibling(src, sib)
             {
@@ -1367,6 +1377,7 @@ mod tests {
             ("lib/client.js", client_v1),
             ("lib/native/client.js", native),
             ("lib/client_gen.js", native),
+            ("lib/client.types.ts", native),
             ("other/pkg/client.js", native),
             ("lib/client.test.js", native),
         ] {
