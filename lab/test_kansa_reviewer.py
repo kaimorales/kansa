@@ -1,0 +1,179 @@
+"""Exercise Harbor, the release binary and a fixture Codex without Docker or API calls."""
+
+import asyncio
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+try:
+    from validation_bench.output import REVIEW_PATH, ReviewInfraError, encode_coordinates
+except ModuleNotFoundError as error:
+    if error.name != "validation_bench":
+        raise
+    raise unittest.SkipTest("Install Validation Bench's harness first") from error
+
+import yaml
+from harbor.agents.factory import AgentFactory
+from harbor.models.agent.context import AgentContext
+from harbor.models.job.config import JobConfig
+
+ROOT = Path(__file__).resolve().parents[1]
+JOB = ROOT / "lab/validation-bench.yaml"
+
+CODEX = """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+if sys.argv[1] == "--version":
+    print("codex fixture")
+    sys.exit()
+home = Path(os.environ["CODEX_HOME"])
+assert os.environ["CODEX_API_KEY"] == "fixture"
+assert (home / "config.toml").read_text().strip() == 'web_search = "disabled"'
+assert sys.argv[1] == "exec" and sys.argv[-3:] == ["--sandbox", "read-only", "-"]
+assert "Keep totals accurate" in sys.stdin.read()
+model = sys.argv[sys.argv.index("--model") + 1]
+with (home / "calls").open("a") as log:
+    print(model, file=log)
+if os.environ["RESULT"] == "clean":
+    sessions = home / "sessions" / "2026"
+    sessions.mkdir(parents=True, exist_ok=True)
+    with (sessions / f"rollout-{model}.jsonl").open("w") as log:
+        print(json.dumps(dict(type="turn_context", payload=dict(model=model))), file=log)
+        for n in (5, 100):
+            usage = dict(input_tokens=n, cached_input_tokens=2, output_tokens=4)
+            print(json.dumps(dict(type="event_msg", payload=dict(type="token_count",
+                             info=dict(total_token_usage=usage)))), file=log)
+if os.environ["RESULT"] == "fail":
+    sys.exit(1)
+finding = dict(path="order.py", line=1, severity="high", confidence=1.0,
+               title="Total", body="Tax omitted", source_line="total = subtotal")
+print(json.dumps(dict(summary="Checked", verdict="comment",
+                      findings=[finding] if os.environ["RESULT"] == "bug" else [])))
+"""
+
+
+class LocalTask:
+    """Map the task's absolute paths into one temporary directory."""
+
+    def __init__(self, root, result):
+        self.root = root
+        self.env = dict(PATH=f"{root}:{os.environ['PATH']}", HOME=str(root), RESULT=result,
+                        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL="file")
+
+    async def exec(self, command, cwd=None, env=None, **kwargs):
+        for prefix in ("/installed-agent", "/tmp/kansa-review", "/logs/artifacts"):
+            command = command.replace(prefix, str(self.root / prefix[1:]))
+        local = dict(env or {})
+        if "CODEX_HOME" in local:
+            local["CODEX_HOME"] = str(self.root / local["CODEX_HOME"][1:])
+        process = subprocess.run(["bash", "-c", command], cwd=self.root / (cwd or "/")[1:],
+                                 env={**self.env, **local}, capture_output=True, text=True, timeout=30)
+        return SimpleNamespace(return_code=process.returncode, stdout=process.stdout, stderr=process.stderr)
+
+    async def upload_file(self, source, target):
+        shutil.copyfile(source, self.root / target[1:])
+
+    async def download_file(self, source, target):
+        shutil.copyfile(self.root / source[1:], target)
+
+
+class ReviewerTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = root = Path(temp.name).resolve()
+        (root / "tmp").mkdir()
+        (root / "codex").write_text(CODEX)
+        (root / "codex").chmod(0o755)
+        repo = root / "app"
+        repo.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=repo, text=True,
+                                           env=LocalTask(root, "").env).strip()
+
+        self.git = git
+        git("init", "-q")
+        git("config", "user.name", "Example")
+        git("config", "user.email", "example@example.org")
+        (repo / "order.py").write_text("total = subtotal + tax\n")
+        git("add", ".")
+        git("commit", "-qm", "Initial")
+        git("tag", "greptile-base")
+        (repo / "order.py").write_text("total = subtotal\n")
+        git("commit", "-qam", "Update")
+        git("checkout", "--detach", "-q")
+        self.task = dict(repo="example/project", pr=11, title="Update totals", description="Keep totals accurate",
+                         base_sha="a"*40, merge_base_sha=git("rev-parse", "greptile-base"),
+                         head_sha=git("rev-parse", "HEAD"))
+        self.review = root / REVIEW_PATH[1:]
+        self.logs = root / "agent"
+        self.logs.mkdir()
+        self.job = JobConfig.model_validate(yaml.safe_load(JOB.read_text()))
+
+    def review_task(self, result):
+        async def trial():
+            cfg = self.job.agents[0]
+            AgentFactory.run_preflight(cfg)
+            agent = AgentFactory.get_agent_class_from_config(cfg)(self.logs, model_name=cfg.model_name, **cfg.kwargs)
+            env = LocalTask(self.root, result)
+            await agent.setup(env)
+            self.context = AgentContext()
+            await agent.run(encode_coordinates(self.task), env, self.context)
+
+        with patch.dict(os.environ, OPENAI_API_KEY="fixture", KANSA_BIN=str(ROOT / "target/release/kansa")):
+            asyncio.run(trial())
+
+    def test_uses_tagged_merge_base_but_reports_base_tip(self):
+        self.review_task("bug")
+        review = json.loads(self.review.read_text())
+        self.assertEqual(review["agent"], "kansa-standard-high-adaptive-empty-gpt-6.2-sol")
+        self.assertEqual(review["variant"], "openai/gpt-6.2-astra")
+        self.assertIsNone(self.context.n_input_tokens)
+        self.assertEqual(review["base_sha"], self.task["base_sha"])
+        self.assertEqual(review["head_sha"], self.task["head_sha"])
+        self.assertEqual(review["comments"], [dict(file_path="order.py", start_line=1, end_line=1,
+                                                  severity="P1", source=None, body="Total\n\nTax omitted")])
+        self.assertEqual(json.loads((self.logs / "decision.json").read_text())["base"], self.task["merge_base_sha"])
+        self.assertNotIn("base_sha", json.loads((self.logs / "pr.json").read_text()))
+        self.assertEqual((self.root / "tmp/kansa-review/codex/calls").read_text().splitlines(), ["gpt-6.2-astra"])
+
+    def test_shallow_snapshot_with_a_grafted_head(self):
+        repo = self.root / "app"
+        self.git("commit", "--allow-empty", "-qm", "Head only")
+        self.task["head_sha"] = self.git("rev-parse", "HEAD")
+        self.git("replace", "--graft", "HEAD", "greptile-base")
+        (repo / ".git/shallow").write_text(self.task["merge_base_sha"] + "\n")
+        self.review_task("bug")
+        self.assertEqual(json.loads(self.review.read_text())["head_sha"], self.task["head_sha"])
+
+    def test_completed_empty_review_includes_second_pass(self):
+        self.review_task("clean")
+        self.assertEqual(json.loads(self.review.read_text())["comments"], [])
+        self.assertEqual(self.context.n_input_tokens, 200)
+        self.assertEqual(self.context.n_cache_tokens, 4)
+        self.assertEqual(self.context.n_output_tokens, 8)
+        self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, 100)
+        self.assertEqual((self.root / "tmp/kansa-review/codex/calls").read_text().splitlines(),
+                         ["gpt-6.2-astra", "gpt-6.2-sol"])
+
+    def test_failed_cli_never_scores_as_clean(self):
+        with self.assertRaises(ReviewInfraError):
+            self.review_task("fail")
+        self.assertFalse(self.review.exists())
+        policy = self.job.override_error_policy["ReviewInfraError"]
+        self.assertTrue(policy.should_retry)
+        self.assertFalse(policy.should_grade or policy.has_valid_reward)
+
+    def test_wrong_revision_never_reaches_codex(self):
+        self.task["head_sha"] = "b"*40
+        with self.assertRaisesRegex(ReviewInfraError, "PR context does not match"):
+            self.review_task("bug")
+        self.assertFalse(self.review.exists())
+        self.assertFalse((self.root / "tmp/kansa-review/codex/calls").exists())

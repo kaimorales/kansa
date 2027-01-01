@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Run from a Validation Bench checkout with its harness environment active.
+set -euo pipefail
+if [[ $# -eq 0 || ! -d "$1" ]]; then
+    echo "Usage: $0 tasks[/<task>] [harbor run options]" >&2
+    exit 2
+fi
+tasks=$1
+shift
+root=$(cd "$(dirname "$0")/.." && pwd)
+export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
+command -v harbor >/dev/null || { echo "Install ./harness and activate its environment first." >&2; exit 1; }
+
+job=(harbor run -c "$root/lab/validation-bench.yaml" -p "$tasks" "$@")
+for arg in "$@"; do
+    if [[ "$arg" == --print-config || "$arg" == --help ]]; then
+        exec "${job[@]}"
+    fi
+done
+
+if [[ -z ${KANSA_BIN:-} ]]; then
+    out=$(mktemp -d)
+    trap 'rm -rf "$out"' EXIT
+    # Only send build inputs to Docker. Never mount the host checkout in a trial.
+    tar -C "$root" -cf - Cargo.toml Cargo.lock src examples lab/validation-bench.Dockerfile |
+        docker build -f lab/validation-bench.Dockerfile --output "type=local,dest=$out" -
+    export KANSA_BIN="$out/kansa"
+fi
+[[ -f "$KANSA_BIN" ]] || { echo "Missing Linux executable: $KANSA_BIN" >&2; exit 1; }
+"${job[@]}"
