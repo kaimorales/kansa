@@ -745,8 +745,9 @@ impl ReviewEngine {
             && configured_effort
                 .as_deref()
                 .is_none_or(|e| e.eq_ignore_ascii_case("high"));
+        let deep = cfg.mode == Some(crate::config::ReviewMode::Deep);
         let primary_effort = if matches!(cfg.backend, BackendKind::Agy | BackendKind::Codex)
-            && (cfg.mode == Some(crate::config::ReviewMode::Deep) || boost_for_size)
+            && (deep || boost_for_size)
         {
             Some("xhigh".to_owned())
         } else {
@@ -754,9 +755,11 @@ impl ReviewEngine {
         };
         let judge_effort = verify
             .then(|| {
+                // Deep's historical discovery override is independent of the verifier.
+                let fallback = if deep { &cfg.effort } else { &primary_effort };
                 forwarded_effort(
                     cfg.backend,
-                    cfg.judge_effort.as_deref().or(primary_effort.as_deref()),
+                    cfg.judge_effort.as_deref().or(fallback.as_deref()),
                 )
             })
             .flatten();
