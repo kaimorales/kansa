@@ -352,6 +352,7 @@ def write_all(stream, data):
         if not written:
             raise OSError("Short write to stdout")
         view = view[written:]
+    stream.flush()
 
 
 if __name__ == "__main__":

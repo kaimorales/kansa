@@ -236,19 +236,29 @@ class NpmContextTests(unittest.TestCase):
         output = subprocess.check_output(cmd, env=dict(os.environ, PYTHONIOENCODING="ascii"))
         self.assertEqual(len(output), npm_context.MAX_EXCERPT)
         self.assertEqual(output, npm_context.excerpt(**args).encode())
-        # Short writes loop until complete and fail if the stream makes no progress.
+        # Short writes loop until complete, flush buffered output, and fail on errors.
         chunks = []
         class PartialStream:
-            def __init__(self, limit):
+            def __init__(self, limit, fail_flush=False):
                 self.limit = limit
+                self.fail_flush = fail_flush
+                self.flushed = False
             def write(self, data):
                 n = min(len(data), self.limit)
                 chunks.append(bytes(data[:n]))
                 return n
-        npm_context.write_all(PartialStream(7), b"hello world!")
+            def flush(self):
+                if self.fail_flush:
+                    raise OSError("Flush failed")
+                self.flushed = True
+        ok_stream = PartialStream(7)
+        npm_context.write_all(ok_stream, b"hello world!")
         self.assertEqual(b"".join(chunks), b"hello world!")
+        self.assertTrue(ok_stream.flushed)
         with self.assertRaises(OSError):
             npm_context.write_all(PartialStream(0), b"hello")
+        with self.assertRaises(OSError):
+            npm_context.write_all(PartialStream(100, fail_flush=True), b"hello")
 
     def test_rejects_non_json_constants_in_manifest(self):
         original = self.manifest
