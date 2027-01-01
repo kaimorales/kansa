@@ -142,7 +142,7 @@ timeout_secs = 900
                     isinstance(launch["model"], str)
                     and launch["sessions"]
                     and all(row is not None and row[4] for row in launch["sessions"])
-                    and sum(1 for row in launch["sessions"] if row[5] and row[0] == launch["model"]) == 1
+                    and [row[0] for row in launch["sessions"] if row[5]] == [launch["model"]]
                     for launch in launches
                 )
             )
@@ -166,37 +166,77 @@ timeout_secs = 900
                 raise ValueError("Kansa requires OPENAI_API_KEY")
             # Kansa checks the common ancestor, which can still match when the tag moves.
             tag = f"refs/tags/{BASE_TAG}"
-            base = await self.exec_as_agent(
-                environment, f"git --no-replace-objects rev-parse --verify {tag}^{{commit}}", cwd=REPO_DIR,
+            head_check = await self.exec_as_agent(
+                environment,
+                f"git --no-replace-objects rev-parse --verify HEAD^{{commit}} "
+                f"&& git --no-replace-objects rev-parse --verify {tag}^{{commit}} "
+                f"&& git rev-parse --show-object-format "
+                f"&& git rev-parse --is-shallow-repository "
+                f"&& git rev-parse --path-format=absolute --git-path objects "
+                f"&& git rev-parse --path-format=absolute --git-path shallow",
+                cwd=REPO_DIR,
             )
-            if base.stdout.strip() != pr["merge_base_sha"]:
+            meta = head_check.stdout.splitlines()
+            if len(meta) != 6:
+                raise ValueError("Unable to inspect repository snapshot")
+            head_oid, base_oid, obj_format, is_shallow, objects_dir, shallow_file = meta
+            if head_oid != pr["head_sha"]:
+                raise ValueError("PR context does not match repository, head or merge base")
+            if base_oid != pr["merge_base_sha"]:
                 raise ValueError("Task base tag does not match the pinned merge base")
-            # Permit parent-only shallow grafts, but reject replacements that alter trees or blobs.
+            if is_shallow not in ("true", "false") or obj_format not in ("sha1", "sha256") or any(c in objects_dir for c in ("\n", "\r")):
+                raise ValueError("Unsupported Git object store")
+            oid_pattern = r"[0-9a-f]{40}" if obj_format == "sha1" else r"[0-9a-f]{64}"
             replaces = await self.exec_as_agent(
                 environment,
                 "git for-each-ref --format='%(refname) %(objectname)' refs/replace",
                 cwd=REPO_DIR,
             )
+            verified_replaces = []
             for line in replaces.stdout.splitlines():
                 parts = line.split(" ")
                 if len(parts) != 2 or not parts[0].startswith("refs/replace/"):
                     raise ValueError("Unsupported Git replacement ref")
                 orig = parts[0].removeprefix("refs/replace/")
                 repl = parts[1]
-                if not re.fullmatch(r"[0-9a-f]{40}", orig) or not re.fullmatch(r"[0-9a-f]{40}", repl):
+                if not re.fullmatch(oid_pattern, orig) or not re.fullmatch(oid_pattern, repl):
                     raise ValueError("Unsupported Git replacement ref")
+                verified_replaces.append((orig, repl))
+            # Build a private snapshot with only the verified replacement mappings so
+            # later mutations in REPO_DIR cannot alter what Kansa reviews.
+            snapshot = f"{WORK}/repo"
+            setup_cmds = [
+                f"mkdir -m 700 {WORK}",
+                f"mkdir {WORK}/codex",
+                f"git init -q --template= --object-format={shlex.quote(obj_format)} {snapshot}",
+                f"mkdir -p {snapshot}/.git/objects/info",
+                f"printf '%s\\n' {shlex.quote(objects_dir)} > {snapshot}/.git/objects/info/alternates",
+            ]
+            if is_shallow == "true":
+                setup_cmds.append(f"cp {shlex.quote(shallow_file)} {snapshot}/.git/shallow")
+            for orig, repl in verified_replaces:
+                setup_cmds.append(
+                    f"git -C {snapshot} update-ref {shlex.quote(f'refs/replace/{orig}')} {shlex.quote(repl)}"
+                )
+            await self.exec_as_agent(environment, " && ".join(setup_cmds))
+            # Permit parent-only shallow grafts in the private snapshot, rejecting any tree/blob alteration.
+            for orig, repl in verified_replaces:
                 trees = await self.exec_as_agent(
                     environment,
                     f"git --no-replace-objects cat-file -t {orig} "
                     f"&& git --no-replace-objects cat-file -t {repl} "
                     f"&& git --no-replace-objects rev-parse --verify {orig}^{{tree}} "
                     f"&& git --no-replace-objects rev-parse --verify {repl}^{{tree}}",
-                    cwd=REPO_DIR,
+                    cwd=snapshot,
                 )
                 lines = trees.stdout.splitlines()
                 if len(lines) != 4 or lines[0] != "commit" or lines[1] != "commit" or lines[2] != lines[3]:
                     raise ValueError("Git replacement ref alters snapshot contents")
-            await self.exec_as_agent(environment, f"mkdir -m 700 {WORK} && mkdir {WORK}/codex")
+            await self.exec_as_agent(
+                environment,
+                f"git checkout -q --detach {shlex.quote(pr['head_sha'])}",
+                cwd=snapshot,
+            )
             for name, content in (("pr.json", json.dumps(pr)), ("kansa.toml", self.config())):
                 path = self.logs_dir / name
                 path.write_text(content)
@@ -208,7 +248,7 @@ timeout_secs = 900
                 f"""printf '%s\\n' 'web_search = "disabled"' > {WORK}/codex/config.toml && """
                 f'PATH=/installed-agent:"$PATH" {BINARY} --config {WORK}/kansa.toml check --mode standard --base {shlex.quote(pr["merge_base_sha"])} '
                 f"--repo {shlex.quote(pr['repo'])} --pr-context {WORK}/pr.json --json > {WORK}/decision.json",
-                cwd=REPO_DIR,
+                cwd=snapshot,
                 env={
                     "CODEX_HOME": f"{WORK}/codex",
                     "CODEX_API_KEY": key,

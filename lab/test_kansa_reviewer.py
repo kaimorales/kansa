@@ -46,21 +46,27 @@ result = os.environ["RESULT"]
 if result == "log_error" and attempt == 1:
     (root_home / "sessions" / "2026").mkdir(parents=True, exist_ok=True)
     root_home.chmod(0o500)
-if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "decreasing_counter", "child_only") or (
+if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "decreasing_counter", "child_only", "extra_root", "interrupted_followup", "switched_model") or (
     result in ("repeat_partial", "repeat_double_first", "readonly_meter", "readonly_fail") and attempt == 1
 ) or (
     result == "partial" and model == "gpt-6.2-astra"
 ):
     sessions = home / "sessions" / "2026"
     sessions.mkdir(parents=True, exist_ok=True)
-    files = [(sessions / f"rollout-{model}-{attempt}.jsonl", not (result == "child_only" and model == "gpt-6.2-sol"))]
+    files = [(sessions / f"rollout-{model}-{attempt}.jsonl", not (result == "child_only" and model == "gpt-6.2-sol"), model)]
     if result == "repeat_double_first" and attempt == 1:
-        files.append((sessions / f"rollout-{model}-{attempt}-child.jsonl", False))
-    for path, is_root in files:
+        files.append((sessions / f"rollout-{model}-{attempt}-child.jsonl", False, model))
+    if result == "extra_root" and attempt == 1:
+        files.append((sessions / f"rollout-extra-root-{attempt}.jsonl", True, "gpt-6.2-sol"))
+    for path, is_root, file_model in files:
         with path.open("w") as log:
             source = "exec" if is_root else dict(subagent="collab")
             print(json.dumps(dict(type="session_meta", payload=dict(source=source))), file=log)
-            reported_model = dict(id=model) if result == "bad_model" and model == "gpt-6.2-sol" else model
+            reported_model = dict(id=file_model) if result == "bad_model" and file_model == "gpt-6.2-sol" else file_model
+            if result == "switched_model" and model == "gpt-6.2-astra":
+                print(json.dumps(dict(type="turn_context", payload=dict(model="gpt-6.2-sol"))), file=log)
+                print(json.dumps(dict(type="event_msg", payload=dict(type="token_count",
+                                 info=dict(total_token_usage=dict(input_tokens=60, cached_input_tokens=2, output_tokens=4))))), file=log)
             print(json.dumps(dict(type="turn_context", payload=dict(model=reported_model))), file=log)
             counts = (100, 5) if result == "decreasing_counter" and model == "gpt-6.2-sol" else (5, 100)
             for n in counts:
@@ -79,6 +85,8 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
                     break
             else:
                 print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete"))), file=log)
+                if result == "interrupted_followup" and model == "gpt-6.2-sol":
+                    print(json.dumps(dict(type="event_msg", payload=dict(type="task_started"))), file=log)
             if result == "truncated" and model == "gpt-6.2-sol":
                 print("{", file=log)
     if result in ("readonly_meter", "readonly_fail") and attempt == 1:
@@ -90,7 +98,7 @@ if result == "fail" or (result == "readonly_fail" and attempt == 2):
 finding = dict(path="order.py", line=1, severity="high", confidence=1.0,
                title="Total", body="Tax omitted", source_line="total = subtotal")
 print(json.dumps(dict(summary="Checked", verdict="comment",
-                      findings=[finding] if result in ("bug", "repeat", "repeat_partial", "repeat_double_first") else [])))
+                      findings=[finding] if result in ("bug", "repeat", "repeat_partial", "repeat_double_first", "extra_root", "replace_race") else [])))
 """
 
 
@@ -119,6 +127,16 @@ class LocalTask:
                 subprocess.run(["git", "commit", "--allow-empty", "-qm", "Late base move"], cwd=app, env=self.env, check=True)
                 subprocess.run(["git", "tag", "-f", "greptile-base"], cwd=app, env=self.env, check=True)
                 subprocess.run(["git", "checkout", "--detach", "-q", head], cwd=app, env=self.env, check=True)
+            if self.env["RESULT"] == "replace_race":
+                # Swap HEAD's replacement ref in the live repo after private snapshot creation.
+                app = self.root / "app"
+                head = subprocess.check_output(["git", "--no-replace-objects", "rev-parse", "HEAD"], cwd=app, env=self.env, text=True).strip()
+                subprocess.run(["git", "checkout", "--detach", "-q", "greptile-base"], cwd=app, env=self.env, check=True)
+                (app / "order.py").write_text("total = subtotal + tax + fee\n")
+                subprocess.run(["git", "commit", "-qam", "Late tampered replacement"], cwd=app, env=self.env, check=True)
+                tampered = subprocess.check_output(["git", "--no-replace-objects", "rev-parse", "HEAD"], cwd=app, env=self.env, text=True).strip()
+                subprocess.run(["git", "checkout", "--detach", "-q", head], cwd=app, env=self.env, check=True)
+                subprocess.run(["git", "replace", "-f", head, tampered], cwd=app, env=self.env, check=True)
         process = subprocess.run(["bash", "-c", command], cwd=self.root / (cwd or "/")[1:],
                                  env={**self.env, **local}, capture_output=True, text=True, timeout=30)
         return SimpleNamespace(return_code=process.returncode, stdout=process.stdout, stderr=process.stderr)
@@ -376,3 +394,39 @@ class ReviewerTests(unittest.TestCase):
             self.review_task("bug")
         self.assertFalse(self.review.exists())
         self.assertFalse((self.root / "tmp/kansa-review/codex/calls").exists())
+
+    def test_mutating_replacement_ref_after_snapshot_verification_does_not_reach_kansa(self):
+        repo = self.root / "app"
+        self.git("commit", "--allow-empty", "-qm", "Head only")
+        self.task["head_sha"] = self.git("rev-parse", "HEAD")
+        self.git("replace", "--graft", "HEAD", "greptile-base")
+        (repo / ".git/shallow").write_text(self.task["merge_base_sha"] + "\n")
+        self.review_task("replace_race")
+        review = json.loads(self.review.read_text())
+        self.assertEqual(review["head_sha"], self.task["head_sha"])
+        self.assertEqual(review["comments"][0]["file_path"], "order.py")
+        self.assertEqual(review["comments"][0]["start_line"], 1)
+
+    def test_extra_root_rollout_prevents_trial_total(self):
+        self.review_task("extra_root")
+        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
+        self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, 100)
+        self.assertIsNone(self.context.n_input_tokens)
+        self.assertIsNone(self.context.n_output_tokens)
+        self.assertIsNone(self.context.n_cache_tokens)
+
+    def test_interrupted_followup_task_preserves_prior_turn_usage(self):
+        self.review_task("interrupted_followup")
+        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
+        self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, 100)
+        self.assertIsNone(self.context.n_input_tokens)
+        self.assertIsNone(self.context.n_output_tokens)
+        self.assertIsNone(self.context.n_cache_tokens)
+
+    def test_switching_models_mid_rollout_is_rejected(self):
+        self.review_task("switched_model")
+        self.assertNotIn("gpt-6.2-astra", self.context.model_usage)
+        self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, 100)
+        self.assertIsNone(self.context.n_input_tokens)
+        self.assertIsNone(self.context.n_output_tokens)
+        self.assertIsNone(self.context.n_cache_tokens)

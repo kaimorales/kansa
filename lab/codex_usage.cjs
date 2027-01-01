@@ -5,6 +5,7 @@ const readline = require("node:readline");
 
 async function usage(file) {
   let model, totals, prev;
+  let taskCounted = false;
   let complete = false;
   let corrupt = false;
   let root = null;
@@ -16,15 +17,26 @@ async function usage(file) {
       if (root !== null && root !== isRoot) return null;
       root = isRoot;
     }
-    if (type === "turn_context") model = payload.model;
+    if (type === "turn_context") {
+      const next = payload?.model;
+      if (typeof next !== "string" || !next.trim() || (model !== undefined && model !== next)) {
+        corrupt = true;
+        totals = undefined;
+        taskCounted = false;
+        complete = false;
+      } else {
+        model = next;
+      }
+    }
     if (type !== "event_msg") continue;
-    if (payload.type === "task_started") {
+    if (payload?.type === "task_started") {
       complete = false;
-      totals = undefined;
-    } else if (payload.type === "task_complete") {
-      complete = true;
-    } else if (payload.type === "token_count" && Object.hasOwn(payload.info ?? {}, "total_token_usage")) {
+      taskCounted = false;
+    } else if (payload?.type === "task_complete") {
+      complete = taskCounted;
+    } else if (payload?.type === "token_count" && Object.hasOwn(payload.info ?? {}, "total_token_usage")) {
       complete = false;
+      taskCounted = false;
       // Every update is cumulative within this session; reject malformed or
       // decreasing snapshots instead of reusing stale totals.
       const raw = payload.info.total_token_usage;
@@ -40,6 +52,7 @@ async function usage(file) {
       } else {
         prev = counts;
         totals = counts;
+        taskCounted = true;
       }
     }
   }
