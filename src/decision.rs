@@ -9,6 +9,7 @@ use std::collections::HashSet;
 
 pub const COMMENT_BYTES: usize = 65_535;
 pub const DELIVERY_MARKER_BYTES: usize = 64;
+const OUTSIDE_HEADING: &str = "\n\n#### Outside the diff";
 const SIZE_LIMIT: &str = "GitHub comment size limit";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -258,7 +259,7 @@ impl Decision {
     /// visit candidates in severity/confidence order without moving `self.items`
     /// (so one-based trace finding references remain intact).
     pub fn filter(&mut self, previous: &HashSet<u64>, limit: Option<usize>) -> HashSet<u64> {
-        self.select(previous, limit, None)
+        self.select(previous, limit, false)
     }
 
     pub fn exceeds_delivery_limit(&self) -> bool {
@@ -272,22 +273,21 @@ impl Decision {
         previous: &HashSet<u64>,
         limit: Option<usize>,
     ) -> HashSet<u64> {
-        // Reserve room for the heading, counts, notices, footer and both markers.
-        // The optional model summary only uses space left after the findings.
-        let budget = COMMENT_BYTES
-            .saturating_sub(512 + self.model.len() + self.head.len() + DELIVERY_MARKER_BYTES);
-        self.select(previous, limit, Some(budget))
+        self.select(previous, limit, true)
     }
 
     fn select(
         &mut self,
         previous: &HashSet<u64>,
         limit: Option<usize>,
-        mut folded_bytes: Option<usize>,
+        github: bool,
     ) -> HashSet<u64> {
         let mut next = HashSet::new();
         let mut seen = HashSet::new();
         let mut count = 0;
+        let mut counts = [0usize; 5];
+        let mut folded_bytes = 0;
+        let footer_len = if github { self.footer().len() } else { 0 };
         let mut order: Vec<usize> = (0..self.items.len())
             .filter(|&idx| self.items[idx].withheld.is_none())
             .collect();
@@ -302,36 +302,45 @@ impl Decision {
         for idx in order {
             // Only valid findings compete. Two different model citations
             // can resolve to one line, or a bad quote can precede a good one.
-            let item = &mut self.items[idx];
+            let item = &self.items[idx];
             let f = &item.finding;
-            if !seen.insert((f.path.clone(), f.line, normalized_title(f))) {
-                item.withheld = Some("Duplicate".into());
+            let identity = (f.path.clone(), f.line, normalized_title(f));
+            if seen.contains(&identity) {
+                self.items[idx].withheld = Some("Duplicate".into());
                 continue;
             }
             let key = item.fingerprint();
             if key.is_some_and(|k| previous.contains(&k)) {
-                item.withheld = Some("Already reported".into());
+                self.items[idx].withheld = Some("Already reported".into());
             } else if limit.is_some_and(|max| count >= max) {
-                item.withheld = Some("Comment limit".into());
+                self.items[idx].withheld = Some("Comment limit".into());
                 continue;
             } else {
-                if let Some(remaining) = folded_bytes.as_mut() {
+                if github {
                     let bytes = item.github_text().len();
-                    let available = if item.inline {
-                        COMMENT_BYTES
-                    } else {
-                        *remaining
-                    };
-                    if bytes > available {
-                        item.withheld = Some(SIZE_LIMIT.into());
+                    let mut proposed = counts;
+                    proposed[rank(&f.severity)] += 1;
+                    let folded = folded_bytes + if item.inline { 0 } else { bytes };
+                    // Even an inline finding can change the breakdown in the review body.
+                    let total = self.heading(proposed).len()
+                        + footer_len
+                        + DELIVERY_MARKER_BYTES
+                        + if folded == 0 {
+                            0
+                        } else {
+                            OUTSIDE_HEADING.len() + folded
+                        };
+                    if bytes > COMMENT_BYTES || total > COMMENT_BYTES {
+                        self.items[idx].withheld = Some(SIZE_LIMIT.into());
                         continue;
                     }
-                    if !item.inline {
-                        *remaining -= bytes;
-                    }
+                    counts = proposed;
+                    folded_bytes = folded;
                 }
                 count += 1;
             }
+            // An oversized copy should not hide a shorter duplicate that fits.
+            seen.insert(identity);
             if let Some(k) = key {
                 next.insert(k);
             }
@@ -378,6 +387,34 @@ impl Decision {
             }
         }
         let count = counts.iter().sum::<usize>();
+        let mut body = self.heading(counts);
+        let summary_at = body.len();
+        if !folded.is_empty() {
+            body.push_str(OUTSIDE_HEADING);
+            body.push_str(&folded);
+        }
+        body.push_str(&self.footer());
+        let summary = if self.exceeds_delivery_limit() {
+            "Some findings exceeded the GitHub comment size limit."
+        } else if !self.inconclusive() && self.pruned.is_empty() && self.items.len() == count {
+            self.summary.trim()
+        } else {
+            ""
+        };
+        if !summary.is_empty()
+            && body.len() + 2 + summary.len() + DELIVERY_MARKER_BYTES <= COMMENT_BYTES
+        {
+            body.insert_str(summary_at, &format!("\n\n{summary}"));
+        }
+        (body, comments, count)
+    }
+
+    fn footer(&self) -> String {
+        format!("\n\n---\nAutomated by [Kansa](https://github.com/kaimorales/kansa) · `{:.8}` · `{}`\n<!-- kansa-review sha={} -->",self.head,self.model,self.head)
+    }
+
+    fn heading(&self, counts: [usize; 5]) -> String {
+        let count = counts.iter().sum::<usize>();
         let status = match count {
             0 if self.is_clean() => "No findings".to_owned(),
             0 => "Review incomplete".to_owned(),
@@ -394,28 +431,10 @@ impl Decision {
         if !breakdown.is_empty() {
             body.push_str(&format!(" · {}", breakdown.join(" · ")));
         }
-        let summary_at = body.len();
         if self.inconclusive() {
             body.push_str("\n\nSome targeted checks were inconclusive.");
         }
-        if self.exceeds_delivery_limit() {
-            body.push_str("\n\nSome findings exceeded the GitHub comment size limit.");
-        }
-        if !folded.is_empty() {
-            body.push_str("\n\n#### Outside the diff");
-            body.push_str(&folded);
-        }
-        body.push_str(&format!("\n\n---\nAutomated by [Kansa](https://github.com/kaimorales/kansa) · `{:.8}` · `{}`\n<!-- kansa-review sha={} -->",self.head,self.model,self.head));
-        let summary = self.summary.trim();
-        if !self.inconclusive()
-            && self.pruned.is_empty()
-            && self.items.len() == count
-            && !summary.is_empty()
-            && body.len() + 2 + summary.len() + DELIVERY_MARKER_BYTES <= COMMENT_BYTES
-        {
-            body.insert_str(summary_at, &format!("\n\n{summary}"));
-        }
-        (body, comments, count)
+        body
     }
 
     pub fn print(&self) {
@@ -653,6 +672,40 @@ mod tests {
         local.filter_for_github(&keys, None);
         assert_eq!(local.count(), 1);
         assert!(local.items[0].withheld.is_none());
+    }
+
+    #[test]
+    fn exact_github_body_boundary_uses_the_rendered_heading_and_footer() {
+        let mut d = demo();
+        d.items.truncate(1);
+        d.summary.clear();
+        d.items[0].inline = false;
+        d.items[0].finding.body = "a".into();
+        let remaining = COMMENT_BYTES - DELIVERY_MARKER_BYTES - d.render().0.len();
+        d.items[0].finding.body.push_str(&"x".repeat(remaining));
+        let mut over = d.clone();
+        over.items[0].finding.body.push('x');
+        d.filter_for_github(&HashSet::new(), None);
+        assert_eq!(d.render().0.len() + DELIVERY_MARKER_BYTES, COMMENT_BYTES);
+        assert_eq!(d.count(), 1);
+        over.filter_for_github(&HashSet::new(), None);
+        assert_eq!(over.count(), 0);
+        assert!(over.exceeds_delivery_limit());
+        assert!(!over.is_clean());
+    }
+
+    #[test]
+    fn oversized_first_copy_does_not_hide_a_deliverable_duplicate() {
+        let mut d = demo();
+        d.items.truncate(1);
+        let mut short = d.items[0].clone();
+        short.finding.confidence = 0.9;
+        d.items[0].finding.suggestion = Some("x".repeat(COMMENT_BYTES));
+        d.items.push(short);
+        d.filter_for_github(&HashSet::new(), Some(1));
+        assert_eq!(d.items[0].withheld.as_deref(), Some(SIZE_LIMIT));
+        assert!(d.items[1].withheld.is_none());
+        assert_eq!(d.render().1.len(), 1);
     }
 
     #[test]
