@@ -21,17 +21,7 @@ pub(crate) struct HunkMasks {
 }
 
 impl HunkMasks {
-    pub(crate) fn begin(
-        &mut self,
-        old: &str,
-        new: &str,
-        start: u32,
-        read_head: &mut impl FnMut(&str) -> Option<String>,
-    ) -> &mut (CodeMask, CodeMask) {
-        self.begin_with_gap(old, new, start, read_head, |_, _, _| {})
-    }
-
-    fn begin_with_gap(
+    pub(crate) fn begin_with_gap(
         &mut self,
         old: &str,
         new: &str,
@@ -91,6 +81,7 @@ pub fn plan_with_source(
     let mut lines = diff.lines();
     let (mut old, mut new) = (None, None);
     let mut masks = HunkMasks::default();
+    let mut previous_command = None;
     while let Some(line) = lines.next() {
         if line.starts_with("diff --git ") {
             masks = HunkMasks::default();
@@ -103,6 +94,9 @@ pub fn plan_with_source(
             masks = HunkMasks::default();
             new = clean_diff_path(raw, "b/");
         } else if let Some(mut hunk) = Hunk::parse(line) {
+            if masks.next == 0 {
+                previous_command = None;
+            }
             let path = new.as_deref().or(old.as_deref()).filter(|p| production(p));
             let mut rows = Vec::new();
             let old_path = old.as_deref().or(path).unwrap_or_default();
@@ -118,7 +112,7 @@ pub fn plan_with_source(
                 },
             );
             if !rows.is_empty() {
-                leads.inspect(&rows, calls);
+                leads.inspect(&rows, calls, &mut previous_command);
                 rows.clear();
             }
             while !hunk.done() {
@@ -163,7 +157,7 @@ pub fn plan_with_source(
             }
             masks.next = hunk.next_new;
             if hunk.done() {
-                leads.inspect(&rows, calls);
+                leads.inspect(&rows, calls, &mut previous_command);
             }
         }
     }
@@ -1213,7 +1207,12 @@ impl Leads {
         }
     }
 
-    fn inspect(&mut self, rows: &[Row], calls: &DirectCalls) {
+    fn inspect(
+        &mut self,
+        rows: &[Row],
+        calls: &DirectCalls,
+        previous_command: &mut Option<(u32, String)>,
+    ) {
         let changed = |removed| {
             rows.iter()
                 .filter(move |r| r.changed && r.removed == removed)
@@ -1266,22 +1265,24 @@ impl Leads {
                 })
             };
             let write = has("write save persist commit flush publish enqueue send");
-            let mut ask = |name, score, question| self.ask(row, name, score, question);
 
-            // The patch alone cannot distinguish calls from examples inside a
-            // multiline comment or string that began outside the hunk.
-            if row.command_target().is_some_and(|name| {
-                rows.get(i + 1).is_some_and(|next| {
-                    row.number.checked_add(1) == Some(next.number)
-                        && next.command_target() == Some(name)
-                        && calls.get(row.path).is_some_and(|sites| {
-                            sites.contains(&(row.number, row.column))
-                                && sites.contains(&(next.number, next.column))
-                        })
-                })
+            // Keep just the previous verified command across hunk and gap
+            // batches. The HEAD coordinates must be consecutive even if an
+            // intervening blank line or comment produced no row.
+            if let Some(name) = row.command_target().filter(|_| {
+                calls
+                    .get(row.path)
+                    .is_some_and(|sites| sites.contains(&(row.number, row.column)))
             }) {
-                ask("callable", 9, "Trace the callee of these adjacent calls back to its production constructor or registration. Compare its real argument contract and side effects with the way existing callers use it. A permissive mock may accept arbitrary arguments. Check wrappers and overloads before reporting a concrete failure.");
+                if let Some((line, previous)) = previous_command {
+                    if line.checked_add(1) == Some(row.number) && previous == name {
+                        self.ask_location(row.path, *line, false, "callable", (9, true), "Trace the callee of these adjacent calls back to its production constructor or registration. Compare its real argument contract and side effects with the way existing callers use it. A permissive mock may accept arbitrary arguments. Check wrappers and overloads before reporting a concrete failure.");
+                    }
+                }
+                *previous_command = Some((row.number, name.to_owned()));
             }
+
+            let mut ask = |name, score, question| self.ask(row, name, score, question);
             if has("infinity unlimited unbounded")
                 || has("limit attempts retries timeout iterations")
                     && has("0 none null disabled")
@@ -2415,6 +2416,52 @@ mod tests {
         );
         assert_eq!(text, "SELECT ' # value' FROM #temp JOIN ##table");
         assert_eq!(code.trim_end(), "SELECT _ FROM #temp JOIN ##table");
+    }
+
+    #[test]
+    fn adjacent_commands_survive_both_edges_of_a_reconstructed_gap() {
+        for (first, second, expected) in [(3, 4, true), (4, 5, true), (3, 5, false)] {
+            let mut lines = ["work();"; 7];
+            lines[first - 1] = "  worker('pause');";
+            lines[second - 1] = "\tworker('resume');";
+            let head = lines.join("\n");
+            let patch = format!(
+                "--- a/job.js\n+++ b/job.js\n@@ -1,4 +1,3 @@\n-/*\n {}\n@@ -6,4 +5,3 @@\n {}\n-*/",
+                lines[..3].join("\n "),
+                lines[4..].join("\n ")
+            );
+            let facts = crate::syntax::parse("job.js", head.as_bytes()).unwrap();
+            let mut sites = facts.direct_calls();
+            let checks = |sites| {
+                let calls = DirectCalls::from([("job.js".into(), sites)]);
+                super::plan_with_source(&patch, &calls, &[], |_| Some(head.clone()))
+                    .into_iter()
+                    .find(|task| task.name == "callable")
+            };
+            let task = checks(sites.clone());
+            assert_eq!(task.is_some(), expected, "{patch}");
+            if let Some(task) = task {
+                assert!(task
+                    .brief
+                    .contains(&format!("head location `job.js:{first}`")));
+                // An unrelated direct call on the gap line cannot verify the pair.
+                sites.retain(|&(line, _)| line != 4);
+                sites.insert((4, 22));
+                assert!(checks(sites).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn consecutive_command_lines_in_different_files_do_not_pair() {
+        let patch = "+++ b/a.js\n@@ -0,0 +1 @@\n+worker('pause');\n+++ b/b.js\n@@ -1,0 +2 @@\n+worker('resume');";
+        let calls = DirectCalls::from([
+            ("a.js".into(), [(1, 0)].into()),
+            ("b.js".into(), [(2, 0)].into()),
+        ]);
+        assert!(!super::plan(patch, &calls, &[])
+            .iter()
+            .any(|task| task.name == "callable"));
     }
 
     #[test]

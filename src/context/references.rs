@@ -135,11 +135,21 @@ pub(super) fn symbols_with_source(
                 // Keep consuming the hunk even when only later headers can
                 // contribute. Reserve HEAD reads for searchable source files.
                 let mut pair = (names.len() < 10 && searchable).then(|| {
-                    masks.begin(
+                    masks.begin_with_gap(
                         before_path.unwrap_or_default(),
                         after_path.unwrap_or_default(),
                         hunk.next_new,
                         &mut read_head,
+                        |_, before, after| {
+                            // Delimiters in earlier hunks can expose or hide
+                            // a declaration on an otherwise unchanged line.
+                            if before_path.is_some() {
+                                record(&mut names, &before.clean, before.code);
+                            }
+                            if after_path.is_some() {
+                                record(&mut names, &after.clean, after.code);
+                            }
+                        },
                     )
                 });
                 while !hunk.done() {
@@ -393,6 +403,29 @@ pub(super) fn find(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gap_declarations_are_collected_only_when_their_executable_state_changes() {
+        let header = "--- a/Model.swift\n+++ b/Model.swift\n";
+        let disabled = "/*\na\nb\nc\n    func loadOrder() {}\nd\ne\nf\n*/\n";
+        let enabled = "a\nb\nc\n    func loadOrder() {}\nd\ne\nf\n";
+        for (hunks, head) in [
+            (
+                "@@ -1,4 +1,3 @@\n-/*\n a\n b\n c\n@@ -6,4 +5,3 @@\n d\n e\n f\n-*/",
+                enabled,
+            ),
+            (
+                "@@ -1,3 +1,4 @@\n+/*\n a\n b\n c\n@@ -5,3 +6,4 @@\n d\n e\n f\n+*/",
+                disabled,
+            ),
+        ] {
+            let patch = format!("{header}{hunks}");
+            let names = symbols_with_source(&patch, "", |_| Some(head.into()));
+            assert_eq!(names, BTreeSet::from(["loadOrder".to_owned()]));
+        }
+        let unchanged = format!("{header}@@ -1 +1 @@\n-z\n+a\n@@ -7 +7 @@\n-z\n+f");
+        assert!(symbols_with_source(&unchanged, "", |_| Some(enabled.into())).is_empty());
+    }
 
     #[test]
     fn declarations_after_multiline_literals_survive_a_hunk_boundary() {
