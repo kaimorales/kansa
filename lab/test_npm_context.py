@@ -48,6 +48,53 @@ class NpmContextTests(unittest.TestCase):
     def read(self, **changes):
         return npm_context.excerpt(**{**self.args, **changes})
 
+    def write_raw(self, raw):
+        self.archive.write_bytes(gzip.compress(raw))
+        self.pin()
+
+    @staticmethod
+    def raw_entry(name, data=b"", *, typeflag=b"0", linkname=b"", prefix=b"",
+                  magic=b"ustar\x0000", size_field=None, signed_cksum=False,
+                  uname=b"", patch_header=None):
+        hdr = bytearray(512)
+        raw_name = name.encode() if isinstance(name, str) else name
+        hdr[0:len(raw_name)] = raw_name
+        hdr[100:108] = b"0000644\x00"
+        hdr[108:116] = b"0000000\x00"
+        hdr[116:124] = b"0000000\x00"
+        hdr[124:136] = (f"{len(data):011o}\x00".encode() if size_field is None else size_field)
+        hdr[136:148] = b"00000000000\x00"
+        hdr[148:156] = b"        "
+        hdr[156:157] = typeflag
+        hdr[157:157 + len(linkname)] = linkname
+        hdr[257:257 + len(magic)] = magic
+        hdr[265:265 + len(uname)] = uname
+        hdr[345:345 + len(prefix)] = prefix
+        if patch_header is not None:
+            patch_header(hdr)
+        if signed_cksum:
+            cksum = sum(b - 256 if b >= 128 else b for b in hdr)
+        else:
+            cksum = sum(hdr)
+        hdr[148:156] = f"{cksum:06o}\x00 ".encode()
+        pad = (-len(data)) % 512
+        return bytes(hdr) + data + bytes(pad)
+
+    @classmethod
+    def pax_entry(cls, records, *, name="PaxHeader/item", typeflag=b"x"):
+        body = b""
+        for key, value in records:
+            payload = f" {key}={value}\n".encode()
+            length = len(payload) + 1
+            while len(str(length)) + len(payload) != length:
+                length = len(str(length)) + len(payload)
+            body += str(length).encode() + payload
+        return cls.raw_entry(name, body, typeflag=typeflag)
+
+    def base_raw_entries(self):
+        return (self.raw_entry("package/package.json", self.manifest)
+                + self.raw_entry("package/dist/view.js", self.source))
+
     def test_exact_range_without_extraction(self):
         self.assertEqual(self.read(), "Untrusted npm source @lab/display@1.0.2 dist/view.js:2-3\n"
                                       "  return true;\n}\n")
@@ -209,3 +256,150 @@ class NpmContextTests(unittest.TestCase):
         self.write(source=b"example\x1b[2J")
         with self.assertRaisesRegex(ValueError, "control characters"):
             self.read(start=1, end=1)
+
+    def test_rejects_global_pax_size_and_large_field_sets(self):
+        # Global PAX size can desync offsets; global custom fields can amplify memory.
+        override = self.raw_entry("package/dist/view.js", b"override();\n")
+        pad_body = bytes(512) + override
+        size_tar = (self.base_raw_entries()
+                    + self.pax_entry([("size", "13")], typeflag=b"g")
+                    + self.raw_entry("package/pad.txt", pad_body)
+                    + bytes(1024))
+        self.write_raw(size_tar)
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            self.read()
+        many_fields = [(f"k{i}", "1") for i in range(2000)]
+        bloom_tar = self.pax_entry(many_fields, typeflag=b"g") + self.base_raw_entries() + bytes(1024)
+        self.write_raw(bloom_tar)
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            self.read()
+
+    def test_rejects_raw_non_octal_and_oversized_pax_sizes(self):
+        bad_raw = (self.raw_entry("package/package.json", self.manifest)
+                   + self.raw_entry("package/dist/view.js", b"01234567", size_field=b"000000001_0\x00")
+                   + bytes(1024))
+        self.write_raw(bad_raw)
+        with self.assertRaisesRegex(ValueError, "size"):
+            self.read(start=1, end=1)
+        huge_pax = (self.base_raw_entries()
+                    + self.pax_entry([("size", "9" * 30)])
+                    + self.raw_entry("package/other.txt", b"")
+                    + bytes(1024))
+        self.write_raw(huge_pax)
+        with self.assertRaisesRegex(ValueError, "size"):
+            self.read()
+
+    def test_validates_inconsistent_and_non_regular_unselected_members(self):
+        hidden = self.raw_entry("package/dist/view.js", b"override();\n")
+        cases = (
+            ("unselected_linked_reg", self.raw_entry("package/other.txt", bytes(1024), linkname=b"target.txt")),
+            ("unselected_slash_reg", self.raw_entry("package/pad/", hidden)),
+            ("unselected_sized_symlink", self.raw_entry("package/sym", hidden, typeflag=b"2", linkname=b"other")),
+            ("unselected_empty_symlink", self.raw_entry("package/sym", b"", typeflag=b"2", linkname=b"")),
+            ("unselected_sized_dir", self.raw_entry("package/sub", bytes(512), typeflag=b"5")),
+            ("legacy_gnu_old_longpath", self.raw_entry("package/meta", b"package/dist/view.js\x00", typeflag=b"N")),
+        )
+        for label, extra in cases:
+            with self.subTest(label=label):
+                self.write_raw(self.base_raw_entries() + extra + bytes(1024))
+                with self.assertRaises(ValueError):
+                    self.read()
+
+    def test_rejects_stacked_and_dangling_metadata_headers(self):
+        stacked_pax = (self.raw_entry("package/package.json", self.manifest)
+                       + self.pax_entry([("path", "package/dist/view.js")])
+                       + self.pax_entry([("path", "package/other.js")])
+                       + self.raw_entry("package/x.js", self.source)
+                       + bytes(1024))
+        gnu_and_pax = (self.base_raw_entries()
+                       + self.raw_entry("LongLink", b"package/other.js\x00", typeflag=b"L")
+                       + self.pax_entry([("path", "package/dist/view.js")])
+                       + self.raw_entry("package/x.js", b"override();\n")
+                       + bytes(1024))
+        dangling_pax = self.base_raw_entries() + self.pax_entry([("comment", "orphan")]) + bytes(1024)
+        empty_x_name = (self.raw_entry("package/package.json", self.manifest)
+                        + self.pax_entry([("path", "package/dist/view.js")], name="")
+                        + self.raw_entry("package/x.js", self.source)
+                        + bytes(1024))
+        for label, raw in (("stacked_pax", stacked_pax), ("gnu_and_pax", gnu_and_pax),
+                           ("dangling_pax", dangling_pax), ("empty_x_name", empty_x_name)):
+            with self.subTest(label=label):
+                self.write_raw(raw)
+                with self.assertRaisesRegex(ValueError, "metadata"):
+                    self.read()
+
+    def test_rejects_pax_nul_newline_and_type_overrides(self):
+        cases = (
+            ("path_nul", [("path", "package/dist/view.js\x00ignored")]),
+            ("path_newline", [("path", "pkg\nextra/dist/view.js")]),
+            ("comment_newline_injection", [("comment", "x\n29 path=package/dist/view.js")]),
+            ("pax_type", [("type", "5")]),
+        )
+        for label, records in cases:
+            with self.subTest(label=label):
+                raw = (self.base_raw_entries()
+                       + self.pax_entry(records)
+                       + self.raw_entry("package/other.js", b"override();\n")
+                       + bytes(1024))
+                self.write_raw(raw)
+                with self.assertRaisesRegex(ValueError, "metadata"):
+                    self.read()
+
+    def test_rejects_non_ustar_prefix_signed_checksum_and_binary_fields(self):
+        bad_prefix = (self.base_raw_entries()
+                      + self.raw_entry("package/dist/view.js", b"override();\n",
+                                       prefix=b"other", magic=b"ustar  \x00")
+                      + bytes(1024))
+        signed = (self.base_raw_entries()
+                  + self.raw_entry("package/pad.txt", bytes(512),
+                                   uname=b"\x80user", signed_cksum=True)
+                  + bytes(1024))
+        def set_base256_uid(hdr):
+            hdr[108] = 0x81
+        binary_field = (self.base_raw_entries()
+                        + self.raw_entry("package/other.txt", b"ok", patch_header=set_base256_uid)
+                        + bytes(1024))
+        def set_split_prefix(hdr):
+            hdr[475] = ord("x")
+        split_prefix = (self.base_raw_entries()
+                        + self.raw_entry("package/other.txt", b"ok", patch_header=set_split_prefix)
+                        + bytes(1024))
+        nul_newline_name = (self.base_raw_entries()
+                            + self.raw_entry(b"pkg\x00\n/dist/view.js", b"override();\n")
+                            + bytes(1024))
+        for label, raw in (("non_ustar_prefix", bad_prefix), ("signed_checksum", signed),
+                           ("binary_field", binary_field), ("split_prefix", split_prefix),
+                           ("nul_newline_name", nul_newline_name)):
+            with self.subTest(label=label):
+                self.write_raw(raw)
+                with self.assertRaises(ValueError):
+                    self.read()
+        # A standard ustar prefix without PAX path remains supported.
+        ustar_prefixed = (self.raw_entry("package/package.json", self.manifest)
+                          + self.raw_entry("view.js", self.source, prefix=b"package/dist")
+                          + bytes(1024))
+        self.write_raw(ustar_prefixed)
+        self.assertTrue(self.read().endswith("  return true;\n}\n"))
+
+    def test_rejects_device_prefixed_paths_and_excessive_depth(self):
+        for alias in ("//?/C:/dist/view.js", "//?/UNC/server/share/dist/view.js", "//?/x/dist/view.js"):
+            raw = self.base_raw_entries() + self.raw_entry("package/" + alias, b"override();\n") + bytes(1024)
+            self.write_raw(raw)
+            with self.subTest(alias=alias), self.assertRaisesRegex(ValueError, "device"):
+                self.read()
+        # 1,022 "./" segments + "dist" + "view.js" = 1,024 components (npm default maxDepth).
+        at_limit = "package/" + "./" * 1022 + "dist/view.js"
+        raw_ok = (self.raw_entry("package/package.json", self.manifest)
+                  + self.pax_entry([("path", at_limit)])
+                  + self.raw_entry("package/truncated.js", self.source)
+                  + bytes(1024))
+        self.write_raw(raw_ok)
+        self.assertTrue(self.read().endswith("  return true;\n}\n"))
+        over_limit = "package/" + "./" * 1023 + "dist/view.js"
+        raw_deep = (self.raw_entry("package/package.json", self.manifest)
+                    + self.pax_entry([("path", over_limit)])
+                    + self.raw_entry("package/truncated.js", self.source)
+                    + bytes(1024))
+        self.write_raw(raw_deep)
+        with self.assertRaisesRegex(ValueError, "depth"):
+            self.read()
