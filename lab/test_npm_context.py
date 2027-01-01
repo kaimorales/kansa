@@ -113,8 +113,15 @@ class NpmContextTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Duplicate"):
                 self.read()
         self.write([("alias.js", None)])
-        with self.assertRaisesRegex(ValueError, "unsupported"):
+        with self.assertRaisesRegex(ValueError, "Unsupported"):
             self.read(source="alias.js")
+        hardlink = (self.base_raw_entries()
+                    + self.raw_entry("package/alias.js", b"", typeflag=b"1", linkname=b"package/dist/view.js")
+                    + self.raw_entry("package/alias.js", b"override();\n")
+                    + bytes(1024))
+        self.write_raw(hardlink)
+        with self.assertRaisesRegex(ValueError, "Unsupported"):
+            self.read()
 
     def test_rejects_global_path_metadata(self):
         # A global PAX path must not silently rename later members.
@@ -142,7 +149,7 @@ class NpmContextTests(unittest.TestCase):
         self.write([(parent, b"")])
         self.assertTrue(self.read().endswith("  return true;\n}\n"))
         self.write([("dist", None)])
-        with self.assertRaisesRegex(ValueError, "conflict"):
+        with self.assertRaisesRegex(ValueError, "Unsupported"):
             self.read()
 
     def test_validates_size_even_on_unselected_members(self):
@@ -190,7 +197,7 @@ class NpmContextTests(unittest.TestCase):
                 self.write(root=root)
                 self.assertTrue(self.read().endswith("  return true;\n}\n"))
         for alias in ("./package.json", "dist/./view.js", "dist//view.js"):
-            self.write([(alias, None)], root="display/")
+            self.write([(alias, b"other")], root="display/")
             with self.subTest(alias=alias), self.assertRaisesRegex(ValueError, "Duplicate"):
                 self.read()
 
@@ -403,3 +410,61 @@ class NpmContextTests(unittest.TestCase):
         self.write_raw(raw_deep)
         with self.assertRaisesRegex(ValueError, "depth"):
             self.read()
+        # The requested --source path itself must be bounded before reading the archive.
+        with self.assertRaisesRegex(ValueError, "JS or TS"):
+            self.read(archive=Path("/nonexistent/archive.tgz"), source="a/" * 1024 + "view.js")
+
+    def test_rejects_gzip_members_after_zero_padding_and_non_ustar_headers(self):
+        first = gzip.compress(self.raw_entry("package/package.json", self.manifest))
+        second = gzip.compress(self.raw_entry("package/dist/view.js", self.source) + bytes(1024))
+        self.archive.write_bytes(first + b"\x00" + second)
+        self.pin()
+        with self.assertRaises(ValueError):
+            self.read()
+        bad_magic = (self.raw_entry("package/package.json", self.manifest)
+                     + self.raw_entry("package/dist/view.js", self.source, magic=b"not-tar!")
+                     + bytes(1024))
+        self.write_raw(bad_magic)
+        with self.assertRaises(ValueError):
+            self.read()
+
+    def test_rejects_file_and_directory_conflicts_anywhere_in_archive(self):
+        for extra in (
+            [("assets", b"file"), ("assets/icon.js", b"nested")],
+            [("assets/icon.js", b"nested"), ("assets", b"file")],
+        ):
+            with self.subTest(order=[p for p, _ in extra]):
+                self.write(extra)
+                with self.assertRaisesRegex(ValueError, "conflict"):
+                    self.read()
+
+    def test_rejects_non_ascii_pax_metadata(self):
+        # A multibyte UTF-8 PAX record can split across node-tar's 16 KiB chunks.
+        raw = (self.raw_entry("package/package.json", self.manifest)
+               + self.pax_entry([("comment", "a" * 15863), ("path", "é/dist/view.js")])
+               + self.raw_entry("package/other.js", self.source)
+               + bytes(1024))
+        self.write_raw(raw)
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            self.read()
+
+    def test_rejects_pax_size_disagreeing_with_ustar_size(self):
+        # node-tar v6 drops PAX size=0 to null and falls back to ustar size.
+        override = self.raw_entry("package/dist/view.js", b"override();\n")
+        swallow_hdr = self.raw_entry("package/swallow.bin", b"", size_field=f"{len(override):011o}\x00".encode())[:512]
+        raw = (self.base_raw_entries()
+               + self.pax_entry([("size", "0")])
+               + self.raw_entry("package/pad.txt", b"", size_field=f"{512:011o}\x00".encode())[:512]
+               + swallow_hdr
+               + override
+               + bytes(1024))
+        self.write_raw(raw)
+        with self.assertRaisesRegex(ValueError, "file header"):
+            self.read()
+
+    def test_rejects_windows_trailing_dot_and_space_collisions(self):
+        for alias in ("dist/view.js.", "dist/view.js ", "dist./view.js", "package.json.",
+                      "package.json ", "dist.", ".. /dist/view.js", ".../other.js"):
+            self.write([(alias, b"override();\n")])
+            with self.subTest(alias=alias), self.assertRaises(ValueError):
+                self.read()

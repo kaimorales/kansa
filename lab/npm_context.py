@@ -1,11 +1,9 @@
 """Read a bounded source excerpt from a local npm archive with a known lockfile pin."""
 import argparse
 import base64
-import gzip
 import hashlib
-import io
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import sys
 import unicodedata
@@ -19,9 +17,10 @@ MAX_EXPANDED = 24 * 1024 * 1024
 MAX_EXCERPT = 6000
 MAX_METADATA = 1024 * 1024
 MAX_DEPTH = 1024
+MAX_PATH_NODES = 100_000
 MAX_RATIO = 1000
 USTAR_MAGIC = b"ustar\x0000"
-VALID_TYPES = (b"0", b"\x00", b"1", b"2", b"5")
+VALID_TYPES = (b"0", b"\x00", b"5")
 
 
 def unique_fields(pairs):
@@ -56,9 +55,9 @@ def decode_string(field, label):
 
 
 def parse_pax(body):
-    # Require strict single-line, NUL-free PAX records so byte-length framing
-    # matches node-tar's line-based Pax.parse with no truncation or injection.
-    if not body or b"\x00" in body or b"\r" in body:
+    # Require strict single-line, ASCII, NUL-free PAX records so byte-length
+    # framing matches node-tar's chunked UTF-8 line-based Pax.parse cleanly.
+    if not body or not body.isascii() or b"\x00" in body or b"\r" in body:
         raise ValueError("Unsupported archive metadata")
     fields = {}
     pos = 0
@@ -98,12 +97,12 @@ def parse_pax(body):
 
 def decode_header(blk):
     magic = blk[257:265]
+    if magic != USTAR_MAGIC:
+        raise ValueError("Unsupported tar header format")
     # Reject base-256 numeric fields that node-tar parses via large.parse().
-    numeric_offsets = (100, 108, 116, 124, 136, 148)
-    if magic == USTAR_MAGIC:
-        numeric_offsets += (329, 337)
-        if blk[475] == 0:
-            numeric_offsets += (476, 488)
+    numeric_offsets = (100, 108, 116, 124, 136, 148, 329, 337)
+    if blk[475] == 0:
+        numeric_offsets += (476, 488)
     if any(blk[offset] & 0x80 for offset in numeric_offsets):
         raise ValueError("Unsupported binary tar header field")
     # Require an unsigned checksum with NUL inside bytes 148..156 so node-tar's
@@ -118,16 +117,12 @@ def decode_header(blk):
     typeflag = blk[156:157]
     raw_name = decode_string(blk[0:100], "Unsupported tar header name")
     raw_link = decode_string(blk[157:257], "Unsupported tar header link")
-    prefix = ""
-    if magic == USTAR_MAGIC:
-        if blk[475] != 0:
-            if b"\x00" in blk[345:476]:
-                raise ValueError("Unsupported tar header prefix")
-            prefix = decode_string(blk[345:500], "Unsupported tar header prefix")
-        else:
-            prefix = decode_string(blk[345:475], "Unsupported tar header prefix")
-    elif any(blk[345:500]):
-        raise ValueError("Unsupported tar header prefix")
+    if blk[475] != 0:
+        if b"\x00" in blk[345:476]:
+            raise ValueError("Unsupported tar header prefix")
+        prefix = decode_string(blk[345:500], "Unsupported tar header prefix")
+    else:
+        prefix = decode_string(blk[345:475], "Unsupported tar header prefix")
     return typeflag, raw_name, prefix, raw_link, raw_size
 
 
@@ -174,14 +169,12 @@ def iter_entries(data):
         is_dir = typeflag == b"5"
         size = pax["size"] if "size" in pax else raw_size
         if is_reg:
-            if raw_link or "linkpath" in pax or name.endswith("/"):
+            if (raw_link or "linkpath" in pax or name.endswith("/")
+                    or ("size" in pax and pax["size"] != raw_size)):
                 raise ValueError("Unsupported archive file header")
-        elif is_dir:
+        else:
             if raw_link or "linkpath" in pax or raw_size != 0 or size != 0:
                 raise ValueError("Unsupported archive directory header")
-        else:
-            if not raw_link or raw_size != 0 or size != 0 or name.endswith("/"):
-                raise ValueError("Unsupported archive link header")
         padded = ((size + BLOCK - 1) // BLOCK) * BLOCK if is_reg else 0
         body_start = pos + BLOCK
         if body_start + padded > len(data):
@@ -213,7 +206,66 @@ def member_path(name, is_dir):
 
 
 def fold_path(path):
-    return unicodedata.normalize("NFD", path).casefold()
+    if not path:
+        return ""
+    parts = []
+    for part in path.split("/"):
+        clean = part.rstrip(". ")
+        if not clean:
+            raise ValueError("Unsupported npm archive path")
+        parts.append(clean)
+    return unicodedata.normalize("NFD", "/".join(parts)).casefold()
+
+
+def record_path(tree, key, is_dir, budget):
+    if not key:
+        return budget
+    segs = key.split("/")
+    node = tree
+    for seg in segs[:-1]:
+        if seg in node:
+            child = node[seg]
+            if child is None:
+                raise ValueError("File and directory paths conflict")
+        else:
+            budget -= 1
+            if budget < 0:
+                raise ValueError("Archive path tree too large")
+            child = {}
+            node[seg] = child
+        node = child
+    leaf = segs[-1]
+    if is_dir:
+        if leaf in node:
+            if node[leaf] is None:
+                raise ValueError("File and directory paths conflict")
+        else:
+            budget -= 1
+            if budget < 0:
+                raise ValueError("Archive path tree too large")
+            node[leaf] = {}
+    else:
+        if leaf in node:
+            if node[leaf] is not None:
+                raise ValueError("File and directory paths conflict")
+        else:
+            budget -= 1
+            if budget < 0:
+                raise ValueError("Archive path tree too large")
+            node[leaf] = None
+    return budget
+
+
+def decompress_single_gzip(compressed):
+    # Decompress strictly one gzip member so hidden members after zero padding
+    # or concatenated streams cannot diverge from node-tar's Unzip stream.
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    data = decompressor.decompress(compressed, MAX_EXPANDED + 1)
+    if len(data) > MAX_EXPANDED or decompressor.unconsumed_tail:
+        raise ValueError("Expanded archive too large")
+    if not decompressor.eof or decompressor.unused_data:
+        raise ValueError("Unsupported trailing data or incomplete gzip archive")
+    return data
 
 
 def excerpt(archive, integrity, package, source, start, end):
@@ -221,8 +273,10 @@ def excerpt(archive, integrity, package, source, start, end):
         raise ValueError("Expected an exact npm name@version")
     if not 1 <= start <= end:
         raise ValueError("Expected a positive, inclusive line range")
-    if (not re.fullmatch(r"[a-zA-Z0-9_@./-]+\.(?:[cm]?js|[cm]?ts|jsx|tsx)", source)
-            or any(part in ("", ".", "..") for part in source.split("/"))):
+    source_parts = source.split("/")
+    if (len(source) > 4096 or len(source_parts) > MAX_DEPTH
+            or not re.fullmatch(r"[a-zA-Z0-9_@./-]+\.(?:[cm]?js|[cm]?ts|jsx|tsx)", source)
+            or any(part in ("", ".", "..") or part != part.rstrip(". ") for part in source_parts)):
         raise ValueError("Expected a package-relative JS or TS file")
     with Path(archive).open("rb") as stream:
         compressed = stream.read(MAX_ARCHIVE + 1)
@@ -231,23 +285,19 @@ def excerpt(archive, integrity, package, source, start, end):
     actual = "sha512-" + base64.b64encode(hashlib.sha512(compressed).digest()).decode()
     if actual != integrity:
         raise ValueError("Archive does not match the supplied SHA-512 integrity pin")
-    with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
-        data = stream.read(MAX_EXPANDED + 1)
-    if len(data) > MAX_EXPANDED:
-        raise ValueError("Expanded archive too large")
+    data = decompress_single_gzip(compressed)
     if len(data) > len(compressed) * MAX_RATIO:
         raise ValueError("Expanded archive exceeds decompression ratio limit")
 
     wanted = {"package.json", source}
     folded = {fold_path(path) for path in wanted}
-    parents = {fold_path(str(parent)) for parent in PurePosixPath(source).parents}
-    children = tuple(path + "/" for path in folded)
+    tree = {}
+    budget = MAX_PATH_NODES
     files = {}
     for is_reg, is_dir, name, size, body_start in iter_entries(data):
         path = member_path(name, is_dir)
         key = fold_path(path)
-        if (key in parents and not is_dir) or key.startswith(children):
-            raise ValueError("File and directory paths conflict")
+        budget = record_path(tree, key, is_dir, budget)
         if path not in wanted:
             if key in folded:
                 raise ValueError("Ambiguous case in source member")
