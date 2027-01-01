@@ -34,6 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 lab/bench.py --self-test
+      - run: python3 -m unittest lab.test_reviewbench
       - run: python3 -B -m unittest discover -s lab -p test_wheel_context.py
 
   test:
