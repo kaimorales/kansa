@@ -163,15 +163,15 @@ Start in the Kansa repository. Set `checkout` to an isolated snapshot at the tas
 set -eu
 run=$(mktemp -d)
 python3 -m lab.reviewbench --checkout "$checkout" --pr "$pr" "$run/context.json"
-base=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["base"])' "$pr")
-repo=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["nwo"])' "$pr")
-(cd "$checkout" && kansa --config "$config" check --repo "$repo" --base "$base" \
+base=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["merge_base_sha"])' "$run/context.json")
+repo=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["repo"])' "$run/context.json")
+(cd "$checkout" && kansa --config "$config" check --mode standard --repo "$repo" --base "$base" \
   --pr-context "$run/context.json" --json) > "$run/decision.json"
 python3 -m lab.reviewbench --checkout "$checkout" --pr "$pr" \
   --decision "$run/decision.json" --agent kansa "$run/findings.json"
 ```
 
-The decision must match the PR, head and merge base. The output preserves the original base tip. Each visible finding needs a verified head line, including findings outside the diff. An unlocated finding fails the conversion so it cannot disappear from scoring. A completed review with no visible findings produces an empty array. Each conversion requires a new output path.
+Pass the prepared merge base to `--base` because Kansa records that exact revision in its decision. The exporter checks it against the common ancestor and preserves the original base tip in the output. Each visible finding needs a verified head line, including findings outside the diff. An unlocated finding fails the conversion so it cannot disappear from scoring. A completed review with no visible findings produces an empty array. Each conversion requires a new output path.
 
 ## Run Kansa on Validation Bench
 
