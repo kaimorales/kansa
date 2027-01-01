@@ -637,6 +637,7 @@ fn rust_lifetime(after_quote: &str) -> bool {
 #[derive(PartialEq)]
 enum MultilineQuote {
     Template,
+    JsString(char),
     GoRaw,
     Dart { quote: char, raw: bool },
     Java,
@@ -652,6 +653,7 @@ impl MultilineQuote {
         let word = |c: char| c.is_alphanumeric() || c == '_';
         match style {
             style if style.javascript() && quote == '`' => Some(Self::Template),
+            style if style.javascript() => Some(Self::JsString(quote)),
             StringStyle::Go if quote == '`' => Some(Self::GoRaw),
             StringStyle::Java if rest.trim_end() == "\"\"\"" => Some(Self::Java),
             StringStyle::Kotlin if rest.starts_with("\"\"\"") => Some(Self::Kotlin),
@@ -696,10 +698,15 @@ impl MultilineQuote {
         );
         let escapes = matches!(
             self,
-            Self::Template | Self::Dart { raw: false, .. } | Self::Rust | Self::Java
+            Self::Template
+                | Self::JsString(_)
+                | Self::Dart { raw: false, .. }
+                | Self::Rust
+                | Self::Java
         );
         let (quote, suffix, count) = match self {
             Self::Template | Self::GoRaw => ('`', '`', 0),
+            Self::JsString(quote) => (quote, quote, 0),
             Self::Dart { quote, .. } => (quote, quote, 2),
             Self::Java | Self::Kotlin | Self::Scala { .. } | Self::Swift { .. } => ('"', '"', 2),
             Self::Rust => ('"', '"', 0),
@@ -725,7 +732,9 @@ impl MultilineQuote {
                 continue;
             }
             if escapes && c == '\\' {
-                chars.next();
+                if chars.next().is_none() {
+                    return Some(self);
+                }
             } else if template && c == '$' && matches!(chars.peek(), Some((_, '{'))) {
                 // Leave the opening brace for the code scanner. Resume this
                 // literal after its expression, even inside another string.
@@ -746,7 +755,8 @@ impl MultilineQuote {
                 return None;
             }
         }
-        Some(self)
+        // Ordinary JS quotes cross a newline only through the escape above.
+        (!matches!(self, Self::JsString(_))).then_some(self)
     }
 }
 
@@ -869,6 +879,14 @@ impl CodeMask {
                 } else if opener && matches!(self.style.blocks, BlockComments::Nested) {
                     self.depth += 1;
                     chars.next();
+                }
+                continue;
+            }
+            // Rendered child text belongs in the original statement, never in
+            // the token stream used to score references and investigations.
+            if matches!(self.jsx.last(), Some(Jsx::Text)) && !matches!(c, '<' | '{') {
+                if start.is_some() {
+                    clean.push(c);
                 }
                 continue;
             }
@@ -1524,6 +1542,66 @@ mod tests {
     }
 
     #[test]
+    fn jsx_display_text_is_not_executable() {
+        for text in [
+            "\"retry(parse(data))\"",
+            "retry(parse(data))",
+            "'retry(parse(data))'",
+        ] {
+            let line = format!("const help = <code>{text}</code>;");
+            let patch = format!("+++ b/app.tsx\n@@ -0,0 +1 @@\n+{line}");
+            assert!(plan(&patch).is_empty(), "{text}");
+            let masked = code_only_for(&line, "app.jsx");
+            assert_eq!(masked.code, "const help = <code></code>;");
+            assert_eq!(masked.clean, line);
+        }
+
+        let mut mask = CodeMask::new("app.tsx");
+        mask.line("return <div>");
+        assert!(mask.line("Checkout()").code.is_empty());
+        let source = "<b>café Checkout()</b>{Checkout()}<br/></div>;";
+        let masked = mask.line(source);
+        assert_eq!(masked.code, "<b></b>{Checkout()}<br/></div>;");
+        let call = masked.code.find("Checkout").unwrap();
+        assert_eq!(
+            masked.source_offset(call),
+            source.rfind("Checkout").unwrap()
+        );
+    }
+
+    #[test]
+    fn js_quoted_strings_only_continue_after_unescaped_backslashes() {
+        let patch = "+++ b/app.js\n@@ -1,2 +1,3 @@\n const help = \"Include \\\n assets/*.png\";\n+const result = retry(parse(raw));";
+        let checks = names(patch);
+        assert!(checks.contains(&"recovery") && checks.contains(&"boundaries"));
+        for quote in ['\'', '"'] {
+            let mut mask = CodeMask::new("app.ts");
+            mask.line(&format!("const help = {quote}include \\"));
+            assert!(mask
+                .line(&format!("\\{quote}retry(fake)\\"))
+                .code
+                .is_empty());
+            let prefix = format!("assets/*.png{quote}");
+            let line = mask.line(&format!("{prefix}; run();"));
+            assert_eq!(line.code, "; run();");
+            assert_eq!(line.column, prefix.len());
+            assert_eq!(mask.line("next()").code, "next()");
+
+            mask.line(&format!("const note = {quote}example\\"));
+            let source = format!("// text{quote}; Checkout();");
+            let line = mask.line(&source);
+            assert_eq!(line.code, "; Checkout();");
+            assert_eq!(line.source_offset(2), source.find("Checkout").unwrap());
+
+            // An unclosed quote in a partial hunk must not consume more lines.
+            for tail in ["", "\\\\", "\\ "] {
+                mask.line(&format!("const broken = {quote}text{tail}"));
+                assert_eq!(mask.line("visible()").code, "visible()", "{tail}");
+            }
+        }
+    }
+
+    #[test]
     fn jsx_text_cannot_open_comments_but_expressions_can() {
         let patch = "+++ b/app.tsx\n@@ -1 +1,2 @@\n const hint = <code>src/*.ts</code>;\n+const result = retry(parse(data));";
         let checks = names(patch);
@@ -1596,7 +1674,9 @@ mod tests {
                 checks.contains(&"recovery") && checks.contains(&"boundaries"),
                 "{line}"
             );
-            assert_eq!(code_only_for(line, "app.jsx").code, line);
+            let masked = code_only_for(line, "app.jsx");
+            assert_eq!(masked.clean, line);
+            assert!(masked.code.contains("{retry(parse(data))}"));
         }
         assert_eq!(
             code_only_for("value</retry(parse)/.test(input)", "app.tsx").code,
