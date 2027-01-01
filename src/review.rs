@@ -565,12 +565,6 @@ impl ReviewEngine {
             return Ok(true);
         }
         let (mut body, comments, count) = d.render();
-        if count == 0 && d.exceeds_delivery_limit() {
-            return Err(
-                anyhow::anyhow!("No finding fits the GitHub comment size limit")
-                    .context(ModelFailure),
-            );
-        }
         if count == 0 && (!self.cfg.reviewer.post_when_clean || !d.is_clean()) {
             let current = self.gh.get_pr_detail(repo, detail.number)?;
             d.check_current(&current)?;
@@ -582,6 +576,12 @@ impl ReviewEngine {
                 !current.is_cross_repository || self.cfg.github.allow_fork_prs,
                 "Fork PR is no longer allowed"
             );
+            if d.exceeds_delivery_limit() {
+                return Err(
+                    anyhow::anyhow!("No finding fits the GitHub comment size limit")
+                        .context(ModelFailure),
+                );
+            }
             info!(
                 repo,
                 pr = d.pr,

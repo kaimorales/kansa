@@ -567,7 +567,10 @@ case "$1 $2" in
  "pr diff") cat "$FIX/diff";;
  "repo clone") git clone --bare "$FIX" "$4";;
  "api --paginate") echo '[[]]';;
- "review agent") echo run >> "$FIX/calls"; cat "$FIX/output";;
+ "review agent")
+  echo run >> "$FIX/calls"
+  if [ -f "$FIX/changed" ]; then mv "$FIX/changed" "$FIX/pr42.json"; fi
+  cat "$FIX/output";;
  *) exit 2;;
 esac
 "#,
@@ -613,15 +616,32 @@ fn oversized_review_exhausts_retries_and_frees_the_next_poll_slot() {
     output["findings"][0]["body"] = "x".repeat(65536).into();
     fs::write(dir.join("output"), output.to_string()).unwrap();
 
-    // Each PR should fail exactly once, even though the newest is listed first every time.
-    for expected in [1, 2, 2] {
-        let out = cli()
+    let poll = || {
+        cli()
             .env("FIX", dir)
             .arg("--config")
             .arg(&cfg)
             .arg("once")
             .output()
-            .unwrap();
+            .unwrap()
+    };
+
+    // A base change during inference must not consume a retry for this head.
+    let original = fs::read(dir.join("pr42.json")).unwrap();
+    let mut changed: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    changed["baseRefOid"] = "a".repeat(40).into();
+    fs::write(dir.join("changed"), changed.to_string()).unwrap();
+    let moved = poll();
+    let log = String::from_utf8_lossy(&moved.stderr);
+    assert!(
+        moved.status.success() && log.contains("Revision moved"),
+        "{log}"
+    );
+    fs::write(dir.join("pr42.json"), original).unwrap();
+
+    // Each current PR should fail exactly once, even though the newest is listed first.
+    for expected in [2, 3, 3] {
+        let out = poll();
         let log = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success(), "{log}");
         assert!(
