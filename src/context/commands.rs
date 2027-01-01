@@ -1,8 +1,10 @@
 //! A command example that gains an option can leave callers behind in another
 //! language. Look for exact, bare invocations, never execute the command.
 use super::Repo;
-use crate::investigations::{code_only_for, CodeMask};
+use crate::investigations::{code_only_for, CodeMask, MaskedLine};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 struct Invocation<'a> {
@@ -37,6 +39,62 @@ fn change<'a>(old: &str, new: &'a str) -> Option<Invocation<'a>> {
         return None;
     }
     (old.strip_prefix(before) == Some(tail)).then_some(Invocation { tool, verb, option })
+}
+
+// Stop after the last candidate, charging even the bytes buffered past it.
+// A failed capture with unknown consumption leaves no budget for more reads.
+fn head_prefix(
+    git: &Repo<'_>,
+    path: &str,
+    last: u32,
+    timeout: Duration,
+    bytes_left: &mut usize,
+) -> Option<String> {
+    let limit = std::mem::take(bytes_left);
+    if limit == 0 {
+        return None;
+    }
+    let (status, (bytes, remaining), _, stopped) = crate::process::capture_with(
+        Command::new(git.bin)
+            .current_dir(git.dir)
+            .args([
+                "--literal-pathspecs",
+                "cat-file",
+                "blob",
+                &format!("HEAD:{path}"),
+            ])
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0"),
+        None,
+        timeout,
+        move |input| {
+            let mut reader = BufReader::with_capacity(512, input.take(limit as u64));
+            let mut bytes = Vec::new();
+            let mut stopped = true;
+            for _ in 0..last {
+                let start = bytes.len();
+                if reader.read_until(b'\n', &mut bytes)? == 0 || !bytes.ends_with(b"\n") {
+                    stopped = reader.get_ref().limit() == 0;
+                    if stopped {
+                        // A line cut by the byte limit cannot be verified.
+                        bytes.truncate(start);
+                    }
+                    break;
+                }
+            }
+            Ok(((bytes, reader.get_ref().limit() as usize), stopped))
+        },
+    )
+    .ok()?;
+    *bytes_left = remaining;
+    (stopped || status.success()).then(|| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn shell(path: &str) -> bool {
+    matches!(
+        Path::new(path).extension().and_then(|ext| ext.to_str()),
+        Some("sh" | "bash" | "zsh")
+    )
 }
 
 pub(super) fn find(git: &Repo<'_>, diff: &str, paths: &[String]) -> Option<String> {
@@ -83,34 +141,57 @@ pub(super) fn find(git: &Repo<'_>, diff: &str, paths: &[String]) -> Option<Strin
     ]);
     let budget = Duration::from_secs(3);
     let start = Instant::now();
-    let (hits, _) = git.read_with_timeout(&args, budget).ok()?;
+    let (hits, truncated) = git.read_with_timeout(&args, budget).ok()?;
+    let mut bytes_left = if truncated {
+        0
+    } else {
+        (128 * 1024usize).saturating_sub(hits.len())
+    };
     let candidates: Vec<_> = super::grep_rows(&hits)
         .map(|(path, number, text)| (path, number, text.trim()))
         .filter(|(path, _, text)| {
             path.len() + text.len() <= 200
                 && !text.chars().any(char::is_control)
                 && !paths.iter().any(|p| p == path)
+                && if shell(path) {
+                    *text == bare
+                } else {
+                    wrappers
+                        .iter()
+                        .chain(&argv)
+                        .any(|pattern| text.contains(pattern))
+                }
         })
         .collect();
     let mut rows = Vec::new();
     let masked_call = format!("{tool}(_)");
+    let matches_call = |masked: MaskedLine| {
+        let statement = masked.clean.as_str();
+        let wrapper = statement.strip_suffix(';').unwrap_or(statement).trim_end();
+        let call = wrappers.iter().any(|w| {
+            wrapper
+                .strip_suffix(w)
+                .is_some_and(|s| s.is_empty() || s.ends_with([' ', '=', '.']))
+        });
+        (call && masked.code.contains(&masked_call))
+            || (argv.iter().any(|a| statement.contains(a)) && masked.code.contains("[_, _]"))
+    };
     for group in candidates.chunk_by(|a, b| a.0 == b.0) {
-        let path = group[0].0;
-        let shell = matches!(
-            Path::new(path).extension().and_then(|ext| ext.to_str()),
-            Some("sh" | "bash" | "zsh")
-        );
-        // Only shell scripts can match a plain command string.
-        if !shell
-            && !group.iter().any(|(_, _, text)| {
-                wrappers
-                    .iter()
-                    .chain(&argv)
-                    .any(|pattern| text.contains(pattern))
-            })
-        {
+        if rows.len() == 6 {
+            break;
+        }
+        let (path, first, text) = group[0];
+        // No preceding lines can affect a first-line match. Use grep directly,
+        // even when later hits in the file would need an additional blob read.
+        if shell(path) || (first == 1 && matches_call(code_only_for(text, path))) {
+            rows.push(format!("{path}:{first}:{text}"));
             continue;
         }
+        let group = &group[usize::from(first == 1)..];
+        if group.is_empty() {
+            continue;
+        }
+        let last = group[group.len() - 1].1;
         // Git groups hits by file and line. Scan intervening lines once, so
         // an example inside a block comment cannot claim the file's only row.
         let mut mask = CodeMask::new(path);
@@ -118,9 +199,7 @@ pub(super) fn find(git: &Repo<'_>, diff: &str, paths: &[String]) -> Option<Strin
             let Some(remaining) = budget.checked_sub(start.elapsed()) else {
                 break;
             };
-            let Ok((source, _)) =
-                git.read_with_timeout(&["cat-file", "blob", &format!("HEAD:{path}")], remaining)
-            else {
+            let Some(source) = head_prefix(git, path, last, remaining, &mut bytes_left) else {
                 continue;
             };
             Some(source)
@@ -140,28 +219,10 @@ pub(super) fn find(git: &Repo<'_>, diff: &str, paths: &[String]) -> Option<Strin
             } else {
                 code_only_for(text, path)
             };
-            let matched = if shell {
-                text == bare
-            } else {
-                let statement = masked.clean.as_str();
-                let call = wrappers.iter().any(|w| {
-                    statement
-                        .strip_suffix(';')
-                        .unwrap_or(statement)
-                        .strip_suffix(w)
-                        .is_some_and(|s| s.is_empty() || s.ends_with([' ', '=', '.']))
-                });
-                (call && masked.code.contains(&masked_call))
-                    || (argv.iter().any(|a| statement.contains(a))
-                        && masked.code.contains("[_, _]"))
-            };
-            if matched {
+            if matches_call(masked) {
                 rows.push(format!("{path}:{number}:{text}"));
                 break;
             }
-        }
-        if rows.len() == 6 {
-            break;
         }
     }
     (!rows.is_empty()).then(|| format!(
@@ -173,6 +234,66 @@ pub(super) fn find(git: &Repo<'_>, diff: &str, paths: &[String]) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn commit_files(git: &Repo<'_>) {
+        git.read(&["add", "."]).unwrap();
+        git.read(&[
+            "-c",
+            "user.name=Sample",
+            "-c",
+            "user.email=sample@example.com",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            "Add callers",
+        ])
+        .unwrap();
+    }
+
+    #[test]
+    fn command_search_shares_grep_and_blob_bytes_and_stops_at_relevant_lines() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        // The tails exceed the budget together. Neither contains a wrapper.
+        for path in ["a.ts", "b.ts"] {
+            std::fs::write(
+                git.dir.join(path),
+                format!(
+                    "// job\nbook('list');\n// {}\n// book list\n",
+                    "x".repeat(80 * 1024)
+                ),
+            )
+            .unwrap();
+        }
+        // Both prefixes and the buffered tails fit without the grep output.
+        std::fs::write(git.dir.join("notes.ts"), "// book list\n".repeat(256)).unwrap();
+        for path in ["c.ts", "d.ts"] {
+            std::fs::write(
+                git.dir.join(path),
+                format!("// {}\nbook('list');", "x".repeat(64 * 1024 - 1024)),
+            )
+            .unwrap();
+        }
+        // Once the prefix budget is gone, grep still establishes line one.
+        std::fs::write(git.dir.join("e.ts"), "book('list');\nbook('list');\n").unwrap();
+        commit_files(&git);
+        let output = find(&git, "-book list\n+book list --long", &[]).unwrap();
+        assert_eq!(
+            output.lines().skip(1).collect::<Vec<_>>(),
+            [
+                "a.ts:2:book('list');",
+                "b.ts:2:book('list');",
+                "c.ts:2:book('list');",
+                "e.ts:1:book('list');",
+            ]
+        );
+    }
 
     #[test]
     fn comments_at_head_do_not_displace_the_first_real_command() {
@@ -199,26 +320,15 @@ mod tests {
             format!("/* {}\nparcel('pack');\n*/\n", "x".repeat(128 * 1024)),
         )
         .unwrap();
-        git.read(&["add", "."]).unwrap();
-        git.read(&[
-            "-c",
-            "user.name=Sample",
-            "-c",
-            "user.email=sample@example.com",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "commit",
-            "--no-gpg-sign",
-            "-qm",
-            "Add callers",
-        ])
-        .unwrap();
+        std::fs::write(git.dir.join("before.ts"), "parcel('pack') /* legacy */;\n").unwrap();
+        commit_files(&git);
         std::fs::write(caller, "parcel('pack');\n").unwrap();
 
         let output = find(&git, "-parcel pack\n+parcel pack --receipt", &[]).unwrap();
         assert_eq!(
             output.lines().skip(1).collect::<Vec<_>>(),
             [
+                "before.ts:1:parcel('pack') /* legacy */;",
                 "caller.dart:4:parcel('pack');",
                 "job.ts:3:*/ run(['parcel', 'pack']);"
             ]
