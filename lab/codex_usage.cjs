@@ -37,9 +37,23 @@ async function usage(file) {
   let corrupt = false;
   let root = null;
   let metaCorrupt = false;
-  const completedTurns = new Set();
-  const startTurn = (id, keepOpenId) => {
-    const continuing = keepOpenId && turnOpen && !taskCounted;
+  const closedTurns = new Set();
+  const startTurn = (id, isContext) => {
+    if (isContext && turnOpen && typeof id === "string" && turnId === id) {
+      return;
+    }
+    if (isContext && turnOpen && !taskCounted && (id === undefined || turnId === undefined)) {
+      turnBase = prev || [0, 0, 0];
+      complete = false;
+      taskCounted = false;
+      if (id === null) {
+        turnId = null;
+      } else if (typeof id === "string") {
+        turnId = closedTurns.has(id) ? null : id;
+      }
+      return;
+    }
+    if (turnOpen && typeof turnId === "string") closedTurns.add(turnId);
     turnBase = prev || [0, 0, 0];
     complete = false;
     taskCounted = false;
@@ -47,10 +61,8 @@ async function usage(file) {
     if (id === null) {
       turnId = null;
     } else if (id === undefined) {
-      if (!continuing) turnId = undefined;
-    } else if (completedTurns.has(id)) {
-      turnId = null;
-    } else if (continuing && turnId !== undefined && turnId !== id) {
+      turnId = undefined;
+    } else if (closedTurns.has(id)) {
       turnId = null;
     } else {
       turnId = id;
@@ -105,11 +117,11 @@ async function usage(file) {
       const idMatches =
         id !== null &&
         turnId !== null &&
-        (id === undefined ? turnId === undefined : !completedTurns.has(id) && (turnId === undefined || turnId === id));
+        (id === undefined ? turnId === undefined : !closedTurns.has(id) && (turnId === undefined || turnId === id));
       if (turnOpen && taskCounted && idMatches) {
         complete = true;
         turnOpen = false;
-        if (id !== undefined) completedTurns.add(id);
+        if (id !== undefined) closedTurns.add(id);
         turnId = undefined;
       } else {
         complete = false;
