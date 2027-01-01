@@ -34,15 +34,17 @@ pub fn plan(diff: &str, calls: &DirectCalls) -> Vec<Investigation> {
                 let removed = raw.starts_with('-');
                 let number = after.unwrap_or(before);
                 let Some(path) = path else { continue };
-                let Some(text) = raw.get(1..).map(str::trim) else {
+                let Some(source) = raw.get(1..) else {
                     continue;
                 };
+                let text = source.trim();
                 if text.is_empty() || text.len() > 1000 {
                     continue;
                 }
                 let (text, code) = code_only(text, path.ends_with(".py"));
                 if !code.is_empty() {
                     rows.push(Row {
+                        column: source.len() - source.trim_start().len(),
                         path: if removed {
                             old.as_deref().unwrap_or(path)
                         } else {
@@ -151,6 +153,7 @@ fn words(code: &str) -> String {
 }
 
 struct Row<'a> {
+    column: usize,
     path: &'a str,
     number: u32,
     removed: bool,
@@ -282,8 +285,8 @@ impl Leads {
                     row.number.checked_add(1) == Some(next.number)
                         && next.command_target() == Some(name)
                         && calls.get(row.path).is_some_and(|sites| {
-                            sites.contains(&(row.number, name.to_owned()))
-                                && sites.contains(&(next.number, name.to_owned()))
+                            sites.contains(&(row.number, row.column))
+                                && sites.contains(&(next.number, next.column))
                         })
                 })
             }) {
@@ -431,6 +434,13 @@ mod tests {
             "\n'''",
         );
         assert!(!examples.iter().any(|task| task.name == "callable"));
+        let same_name = indexed_plan(
+            "app.py",
+            "f'''\n",
+            "worker('pause') # {worker(0)}\n+worker('resume') # {worker(1)}",
+            "\n'''",
+        );
+        assert!(!same_name.iter().any(|task| task.name == "callable"));
         for (path, before, after) in [
             ("app.py", "\"\"\"\n", "\n\"\"\""),
             ("app.js", "/*\n", "\n*/"),
@@ -450,7 +460,7 @@ mod tests {
         let plan_for = |body: &str| indexed_plan("src/worker.ts", &"\n".repeat(6), body, "");
         let py = indexed_plan("src/job.py", "", "job('start')\n+job('stop')", "");
         assert!(py.iter().any(|task| task.name == "callable"));
-        let tasks = plan_for("worker('pause'); // release lock\n+worker('resume');");
+        let tasks = plan_for("  worker('pause'); // release lock\n+\tworker('resume');");
         let task = tasks.iter().find(|t| t.name == "callable").unwrap();
         assert!(task.brief.contains("src/worker.ts:7"));
         assert!(!task.brief.contains("pause"));

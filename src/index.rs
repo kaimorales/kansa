@@ -183,10 +183,10 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v6:{}:{}", self.grammar, self.oid)
+        format!("v7:{}:{}", self.grammar, self.oid)
     }
 }
-pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, String)>>;
+pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, usize)>>;
 
 #[derive(Default, Debug)]
 pub struct Evidence {
