@@ -453,7 +453,8 @@ impl StringStyle {
         let tag = |name: &str| {
             rest.get(..name.len())
                 .is_some_and(|s| s.eq_ignore_ascii_case(name))
-                && rest[name.len()..].starts_with(|c: char| c == '>' || c.is_whitespace())
+                && (rest.len() == name.len()
+                    || rest[name.len()..].starts_with(|c: char| c == '>' || c.is_whitespace()))
         };
         *self = match self {
             Component | ComponentMarkup if tag("<script") => ComponentScript,
@@ -1478,6 +1479,26 @@ mod tests {
             assert_eq!(mask.line(markup).code, markup);
             mask.line("<script>const re = /[/*]/;</script>");
             assert_eq!(mask.line("run()").code, "run()");
+
+            let mut wrapped = CodeMask::new(path);
+            wrapped.line("<script");
+            wrapped.line("  setup");
+            wrapped.line("  lang='ts'>");
+            assert!(wrapped.line("// Checkout()").code.is_empty());
+            assert!(wrapped.line("/* Checkout() */").code.is_empty());
+            wrapped.line("const text = `");
+            assert!(wrapped.line("retry(parse(data))").code.is_empty());
+            wrapped.line("`;");
+            assert_eq!(wrapped.line("Checkout()").code, "Checkout()");
+            wrapped.line("</script");
+            wrapped.line(">");
+            assert_eq!(wrapped.line(markup).code, markup);
+            wrapped.line("<style");
+            wrapped.line("  lang='scss'>");
+            assert!(wrapped.line("/* Checkout() */").code.is_empty());
+            wrapped.line("</style");
+            wrapped.line(">");
+            assert_eq!(wrapped.line(markup).code, markup);
 
             // A clipped hunk can begin after the script tag.
             let mut partial = CodeMask::new(path);
