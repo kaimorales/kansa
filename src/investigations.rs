@@ -298,6 +298,35 @@ pub(crate) fn code_only_for(text: &str, path: &str) -> MaskedLine {
     CodeMask::new(path).line(text)
 }
 
+// A comma can introduce another temporary table, but not in a SELECT
+// list. Walk masked tokens in the same clause, skipping completed subqueries.
+fn sql_table_list(mut code: &str) -> bool {
+    let mut depth = 0usize;
+    while let Some(c) = code.chars().next_back() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            let head = code.trim_end_matches(|x: char| x.is_ascii_alphanumeric() || x == '_');
+            if depth == 0 && !head.ends_with(['.', '#']) {
+                match code[head.len()..].to_ascii_lowercase().as_str() {
+                    "from" | "table" | "update" => return true,
+                    "select" | "where" | "order" | "group" | "having" | "limit" | "values"
+                    | "set" | "returning" | "on" => return false,
+                    _ => {}
+                }
+            }
+            code = head;
+        } else {
+            match c {
+                ')' => depth += 1,
+                '(' if depth > 0 => depth -= 1,
+                '(' | ';' => return false,
+                _ => {}
+            }
+            code = &code[..code.len() - c.len_utf8()];
+        }
+    }
+    false
+}
+
 // MySQL comments may start with a word. Only preserve SQL Server temp
 // tables in identifier positions, and PostgreSQL JSON operators.
 fn sql_hash_comment(prefix: &str, suffix: &str) -> bool {
@@ -319,7 +348,8 @@ fn sql_hash_comment(prefix: &str, suffix: &str) -> bool {
         .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .next()
         .unwrap_or_default();
-    !prefix.ends_with([',', '('])
+    !prefix.ends_with('(')
+        && !(prefix.ends_with(',') && sql_table_list(prefix))
         && !matches!(
             keyword.to_ascii_lowercase().as_str(),
             "table"
@@ -752,7 +782,7 @@ impl CodeMask {
             if c == '#' {
                 match self.style.hash {
                     HashComments::Always => break,
-                    HashComments::Sql if sql_hash_comment(&clean, &rest[1..]) => break,
+                    HashComments::Sql if sql_hash_comment(&code, &rest[1..]) => break,
                     HashComments::Sql if rest.starts_with("##") => {
                         chars.next();
                         code.push('#');
@@ -1972,6 +2002,22 @@ mod tests {
 
     #[test]
     fn inline_mysql_comments_do_not_trigger_investigations() {
+        for prefix in [
+            "SELECT 1,",
+            "SELECT 'from',",
+            "SELECT (SELECT col FROM t),",
+            "SELECT * FROM t ORDER BY id,",
+        ] {
+            let diff = format!("--- a/query.sql\n+++ b/query.sql\n@@ -1,2 +1,2 @@\n-{prefix}\n+{prefix} #retry(parse(value))\n 2;");
+            assert!(plan(&diff).is_empty(), "{prefix}");
+        }
+        for list in [
+            "SELECT * FROM users u, #temp",
+            "DROP TABLE #one, ##two",
+            "SELECT * FROM (SELECT 1) x, #next",
+        ] {
+            assert_eq!(code_only_for(list, "query.sql").clean, list);
+        }
         for suffix in [" #TODO: retry(parse(value))", " #retry(parse(value))"] {
             let diff = format!(
                 "--- a/query.sql\n+++ b/query.sql\n@@ -1 +1 @@\n-SELECT 1\n+SELECT 1{suffix}"
