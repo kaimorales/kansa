@@ -21,6 +21,7 @@ MAX_PATH_NODES = 100_000
 MAX_RATIO = 1000
 USTAR_MAGIC = b"ustar\x0000"
 VALID_TYPES = (b"0", b"\x00", b"5")
+PAX_KEYS = frozenset({"path", "size", "mtime", "atime", "ctime", "uid", "gid", "uname", "gname", "comment"})
 
 
 def unique_fields(pairs):
@@ -34,7 +35,9 @@ def invalid_constant(value):
     raise ValueError(f"Invalid JSON constant in package manifest: {value}")
 
 
-def parse_octal(field, label, *, require_nul=False):
+def parse_octal(field, label, *, require_nul=False, allow_empty=False):
+    if allow_empty and not field.strip(b"\x00 "):
+        return 0
     if require_nul and b"\x00" not in field:
         raise ValueError(label)
     head, _, tail = field.partition(b"\x00")
@@ -77,8 +80,7 @@ def parse_pax(body):
             raise ValueError("Unsupported archive metadata")
         payload = record[len(len_bytes) + 1 : -1].decode("utf-8")
         key, sep, value = payload.partition("=")
-        if (not sep or not key or any(c.isspace() for c in key) or key in fields
-                or key == "type" or key.startswith("GNU.sparse.")):
+        if not sep or key not in PAX_KEYS or key in fields:
             raise ValueError("Unsupported archive metadata")
         if key == "size":
             if not re.fullmatch(r"[0-9]+", value):
@@ -99,12 +101,12 @@ def decode_header(blk):
     magic = blk[257:265]
     if magic != USTAR_MAGIC:
         raise ValueError("Unsupported tar header format")
-    # Reject base-256 numeric fields that node-tar parses via large.parse().
-    numeric_offsets = (100, 108, 116, 124, 136, 148, 329, 337)
+    # Reject signed, non-octal, or base-256 numeric fields throughout the header.
+    optional_numeric = [(100, 108), (108, 116), (116, 124), (136, 148), (329, 337), (337, 345)]
     if blk[475] == 0:
-        numeric_offsets += (476, 488)
-    if any(blk[offset] & 0x80 for offset in numeric_offsets):
-        raise ValueError("Unsupported binary tar header field")
+        optional_numeric.extend([(476, 488), (488, 500)])
+    for start, end in optional_numeric:
+        parse_octal(blk[start:end], "Unsupported numeric tar header field", allow_empty=True)
     # Require an unsigned checksum with NUL inside bytes 148..156 so node-tar's
     # 12-byte checksum slice stops before typeflag.
     cksum = parse_octal(blk[148:156], "Invalid tar header checksum", require_nul=True)
@@ -198,7 +200,7 @@ def member_path(name, is_dir):
     path = "/".join(part for part in stripped if part not in ("", "."))
     if re.match(r"[A-Za-z]:", parts[0]) or re.match(r"[A-Za-z]:", path):
         raise ValueError("Unsupported drive-prefixed archive path")
-    if re.match(r"/{2,}\?(?:/|$)", remainder):
+    if re.match(r"/{2,}[?.](?:/|$)", remainder):
         raise ValueError("Unsupported device-prefixed archive path")
     if not path and not is_dir:
         raise ValueError("Unsupported npm archive path")
@@ -298,6 +300,9 @@ def excerpt(archive, integrity, package, source, start, end):
         path = member_path(name, is_dir)
         key = fold_path(path)
         budget = record_path(tree, key, is_dir, budget)
+        if is_reg and (key == ".gitignore" or key.endswith("/.gitignore")):
+            # npm's pacote unpack filter renames .gitignore to .npmignore when absent.
+            budget = record_path(tree, key[:-len(".gitignore")] + ".npmignore", False, budget)
         if path not in wanted:
             if key in folded:
                 raise ValueError("Ambiguous case in source member")

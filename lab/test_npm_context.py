@@ -136,7 +136,9 @@ class NpmContextTests(unittest.TestCase):
             self.read()
 
     def test_rejects_ambiguous_pax_fields(self):
-        for fields in ({"path": "package/dist/view.js/"}, {"GNU.sparse.realsize": "11"}):
+        for fields in ({"path": "package/dist/view.js/"}, {"GNU.sparse.realsize": "11"},
+                       {"SCHILY.filetype": "sparse", "SCHILY.realsize": "2097152"},
+                       {"SUN.holesdata": "0 1024"}):
             header = tarfile.TarInfo("package/dist/view.js")
             header.pax_headers = fields
             self.write(source_header=header)
@@ -366,6 +368,11 @@ class NpmContextTests(unittest.TestCase):
         binary_field = (self.base_raw_entries()
                         + self.raw_entry("package/other.txt", b"ok", patch_header=set_base256_uid)
                         + bytes(1024))
+        def set_signed_uid(hdr):
+            hdr[108:116] = b"-000001\x00"
+        signed_uid = (self.base_raw_entries()
+                      + self.raw_entry("package/other.txt", b"ok", patch_header=set_signed_uid)
+                      + bytes(1024))
         def set_split_prefix(hdr):
             hdr[475] = ord("x")
         split_prefix = (self.base_raw_entries()
@@ -375,8 +382,8 @@ class NpmContextTests(unittest.TestCase):
                             + self.raw_entry(b"pkg\x00\n/dist/view.js", b"override();\n")
                             + bytes(1024))
         for label, raw in (("non_ustar_prefix", bad_prefix), ("signed_checksum", signed),
-                           ("binary_field", binary_field), ("split_prefix", split_prefix),
-                           ("nul_newline_name", nul_newline_name)):
+                           ("binary_field", binary_field), ("signed_uid", signed_uid),
+                           ("split_prefix", split_prefix), ("nul_newline_name", nul_newline_name)):
             with self.subTest(label=label):
                 self.write_raw(raw)
                 with self.assertRaises(ValueError):
@@ -389,7 +396,8 @@ class NpmContextTests(unittest.TestCase):
         self.assertTrue(self.read().endswith("  return true;\n}\n"))
 
     def test_rejects_device_prefixed_paths_and_excessive_depth(self):
-        for alias in ("//?/C:/dist/view.js", "//?/UNC/server/share/dist/view.js", "//?/x/dist/view.js"):
+        for alias in ("//?/C:/dist/view.js", "//?/UNC/server/share/dist/view.js",
+                      "//?/x/dist/view.js", "//./pipe/view.js"):
             raw = self.base_raw_entries() + self.raw_entry("package/" + alias, b"override();\n") + bytes(1024)
             self.write_raw(raw)
             with self.subTest(alias=alias), self.assertRaisesRegex(ValueError, "device"):
@@ -432,6 +440,8 @@ class NpmContextTests(unittest.TestCase):
         for extra in (
             [("assets", b"file"), ("assets/icon.js", b"nested")],
             [("assets/icon.js", b"nested"), ("assets", b"file")],
+            [(".gitignore", b"dist/\n"), (".npmignore/view.js", b"nested")],
+            [(".npmignore/view.js", b"nested"), (".gitignore", b"dist/\n")],
         ):
             with self.subTest(order=[p for p, _ in extra]):
                 self.write(extra)
