@@ -85,6 +85,33 @@ class KansaOptions(InstalledAgentOptions):
         return value
 
 
+def _match_sessions(candidates: dict) -> set:
+    """Match the most strongly supported groups first, using each ID once."""
+    owners = {}
+    for start in candidates:
+        # Find a free ID, possibly by moving a previously matched group
+        # to another candidate. Never evict that group to make room.
+        queue = [start]
+        via = {start: None}
+        for group in queue:
+            for key in candidates[group]:
+                if key not in owners:
+                    while True:
+                        owners[key] = group
+                        if group == start:
+                            break
+                        group, key = via[group]
+                    break
+                other = owners[key]
+                if other not in via:
+                    via[other] = (group, key)
+                    queue.append(other)
+            else:
+                continue
+            break
+    return set(owners.values())
+
+
 def _observed_sessions(sessions: list):
     """Count each named session once per model within this invocation."""
     snapshots = {}
@@ -136,28 +163,29 @@ def _observed_sessions(sessions: list):
                 seen.add(ancestor)
                 matches.discard(ancestor)
                 pending.extend(parents.get(ancestor, ()))
-        if not matches:
-            snapshots[group, model] = rows
-        elif len(matches) == 1:
-            key = (next(iter(matches)), model)
-            candidates.setdefault(key, []).append(group)
-        # An ambiguous copy of multiple named sessions cannot safely add usage.
+        candidates[group] = sorted((identity, model) for identity in matches)
 
-    for key, groups in candidates.items():
-        counters = {tuple(r[1:4]) for r in snapshots[key]}
+    # Conflicting snapshots without a cumulative measurement provide no
+    # evidence for assigning an ID. Keep the named measurement in that case.
+    measured = {group: _cumulative_snapshot(rows) for group, rows in anonymous.items()}
+    counters = {key: {tuple(r[1:4]) for r in rows} for key, rows in snapshots.items()}
 
-        def evidence(group):
-            rows = anonymous[group]
-            exact = any(tuple(r[1:4]) in counters for r in rows)
-            # Prefer identical measurements. Otherwise overlap the largest
-            # observation to avoid inflating estimates for incomplete trials.
-            return exact, max((r[1] + r[3], r[1], r[2], r[3]) for r in rows)
+    def evidence(group):
+        row = measured[group]
+        exact = any(tuple(row[1:4]) in counters[key] for key in candidates[group])
+        # Prefer identical measurements, then the largest cumulative copy.
+        # A stable final key makes tied groups independent of file order.
+        return exact, row[1] + row[3], row[1], row[2], repr(group)
 
-        selected = max(groups, key=evidence)
-        snapshots[key].extend(anonymous[selected])
-        for group in groups:
-            if group != selected:
-                snapshots[group, key[1]] = anonymous[group]
+    groups = sorted((g for g in anonymous if measured[g] is not None), key=evidence, reverse=True)
+    matched = _match_sessions({g: candidates[g] for g in groups})
+    for group in groups:
+        if group not in matched:
+            snapshots[group, group[0]] = anonymous[group]
+        elif len(candidates[group]) == 1:
+            snapshots[candidates[group][0]].extend(anonymous[group])
+        # Multiple possible IDs establish overlap but not which named
+        # measurement, if any, can safely advance to the anonymous counters.
 
     # Without metadata a rollout could be a copy of any session of this
     # model. Only add it to a unique group, never as a second measurement.

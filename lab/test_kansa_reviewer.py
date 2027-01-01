@@ -388,6 +388,35 @@ class SessionTests(unittest.TestCase):
             for rows in permutations([root, child, unknown]):
                 self.assertEqual(sorted(r[1] for r in _observed_sessions(rows)), [20, 100])
 
+    def test_multiple_damaged_ids_cannot_cover_more_groups_than_sessions(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        base = ["model", 100, 0, 1, True]
+        damaged = [[*base, None, name, None, None, None] for name in ("one", "two")]
+        root = [*base, True, None, None, 0, "exec"]
+        review = [*base, False, None, None, None, "review"]
+        compact = [*base, False, None, None, None, "compact"]
+        for rows in permutations([*damaged, root, review, compact]):
+            self.assertEqual(sorted(r[1] for r in _observed_sessions(rows)), [100] * 3)
+
+        # Both children can only match "one". The root must use "two"
+        # even if it was provisionally matched to "one" first.
+        children = [[*row[:7], "two", *row[8:]] for row in (review, compact)]
+        for rows in permutations([*damaged, root, *children]):
+            self.assertEqual(sorted(r[1] for r in _observed_sessions(rows)), [100] * 3)
+
+    def test_inconsistent_anonymous_group_cannot_change_attribution_by_file_order(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        damaged = ["model", 50, 0, 1, True, None, "one", None, None, None]
+        root = ["model", 100, 0, 1, True, True, None, None, 0, "exec"]
+        review = ["model", 100, 0, 1, True, False, None, None, None, "review"]
+        conflicting = ["model", 90, 10, *review[3:]]
+        for rows in permutations([damaged, root, review, conflicting]):
+            self.assertEqual(list(_observed_sessions(rows)), [root])
+
     def test_standalone_kinds_distinguish_sessions_and_conflicting_metadata(self):
         from lab.kansa_reviewer import _observed_sessions
 
