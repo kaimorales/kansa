@@ -1,0 +1,86 @@
+"""Read a bounded source excerpt from a local npm archive with a known lockfile pin."""
+import argparse
+import base64
+import gzip
+import hashlib
+import io
+import json
+from pathlib import Path
+import re
+import tarfile
+import unicodedata
+import zlib
+
+
+MAX_ARCHIVE = 8 * 1024 * 1024
+MAX_EXPANDED = 24 * 1024 * 1024
+MAX_EXCERPT = 6000
+
+
+def excerpt(archive, integrity, package, source, start, end):
+    if not re.fullmatch(r"(?:@[a-zA-Z0-9_.-]+/)?[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.+-]+", package):
+        raise ValueError("Expected an exact npm name@version")
+    if not 1 <= start <= end:
+        raise ValueError("Expected a positive, inclusive line range")
+    if (not re.fullmatch(r"[a-zA-Z0-9_@./-]+\.(?:[cm]?js|[cm]?ts|jsx|tsx)", source)
+            or any(part in ("", ".", "..") for part in source.split("/"))):
+        raise ValueError("Expected a package-relative JS or TS file")
+    with Path(archive).open("rb") as stream:
+        compressed = stream.read(MAX_ARCHIVE + 1)
+    if len(compressed) > MAX_ARCHIVE:
+        raise ValueError("Archive too large")
+    actual = "sha512-" + base64.b64encode(hashlib.sha512(compressed).digest()).decode()
+    if actual != integrity:
+        raise ValueError("Archive does not match the supplied SHA-512 integrity pin")
+    with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
+        data = stream.read(MAX_EXPANDED + 1)
+    if len(data) > MAX_EXPANDED:
+        raise ValueError("Expanded archive too large")
+
+    wanted = {"package/package.json", "package/" + source}
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tar:
+        for index, entry in enumerate(tar):
+            if index >= 3000:
+                raise ValueError("Too many archive members")
+            if entry.name not in wanted:
+                continue
+            if entry.name in files or not entry.isfile() or entry.issparse():
+                raise ValueError("Duplicate or unsupported source member")
+            if not 0 <= entry.size <= 1024 * 1024:
+                raise ValueError("Source file too large")
+            files[entry.name] = tar.extractfile(entry).read().decode("utf-8")
+    if files.keys() != wanted:
+        raise ValueError("Missing manifest or source file")
+    manifest = json.loads(files["package/package.json"])
+    if not isinstance(manifest, dict):
+        raise ValueError("Invalid package manifest")
+    name, version = manifest.get("name"), manifest.get("version")
+    if not (isinstance(name, str) and isinstance(version, str)
+            and name and version and package == name + "@" + version):
+        raise ValueError("Expected package name and version do not match")
+    source_text = files["package/" + source].replace("\r\n", "\n").replace("\r", "\n")
+    lines = source_text.removesuffix("\n").split("\n") if source_text else []
+    if end > len(lines):
+        raise ValueError("Range extends past the file")
+    result = f"Untrusted npm source {package} {source}:{start}-{end}\n"
+    result += "\n".join(lines[start - 1:end]) + "\n"
+    if len(result.encode("utf-8")) > MAX_EXCERPT:
+        raise ValueError("Excerpt exceeds 6000 UTF-8 bytes. Select fewer lines.")
+    if any(c not in "\n\t" and unicodedata.category(c) in ("Cc", "Cf") for c in result):
+        raise ValueError("Excerpt contains unsupported control characters")
+    return result
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archive", type=Path, required=True)
+    parser.add_argument("--integrity", required=True, help="Exact sha512-... lockfile entry")
+    parser.add_argument("--package", required=True, help="Exact name@version")
+    parser.add_argument("--source", required=True, help="Relative to the package root")
+    parser.add_argument("--start", type=int, required=True)
+    parser.add_argument("--end", type=int, required=True)
+    try:
+        print(excerpt(**vars(parser.parse_args())), end="")
+    except (OSError, EOFError, ValueError, tarfile.TarError, zlib.error) as exc:
+        parser.error(str(exc))
