@@ -433,6 +433,23 @@ class ReviewerTests(unittest.TestCase):
         with patch.dict(os.environ, OPENAI_API_KEY="fixture", KANSA_BIN=str(ROOT / "target/release/kansa")):
             asyncio.run(trial())
 
+    def test_harbor_stops_install_on_partial_version_output(self):
+        from harbor.agents.installed.base import NonZeroAgentExitCodeError
+
+        (self.root / "codex").write_text("#!/bin/sh\necho 'version failed' >&2\nexit 1\n")
+        with self.assertRaisesRegex(NonZeroAgentExitCodeError, "version failed"):
+            self.review_task("clean")
+        self.assertFalse((self.logs / "versions.txt").exists())
+        self.assertFalse(self.review.exists())
+
+    def test_harbor_rejects_stale_snapshot_before_review(self):
+        work = self.root / "tmp/kansa-review"
+        work.mkdir()
+        with self.assertRaisesRegex(ReviewInfraError, "mkdir"):
+            self.review_task("clean")
+        self.assertFalse(self.review.exists())
+        self.assertFalse((work / "codex").exists())
+
     def test_uses_tagged_merge_base_but_reports_base_tip(self):
         self.review_task("bug")
         review = json.loads(self.review.read_text())
