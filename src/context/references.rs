@@ -271,6 +271,9 @@ pub(super) fn find(
                 continue;
             }
             if number > 1 && mask.has_block_comments() {
+                if super::commands::comment_only(path, text) {
+                    continue;
+                }
                 pending.push((path, number, text));
                 snippets.push(snippet);
                 continue;
@@ -444,7 +447,7 @@ mod tests {
             std::fs::write(
                 git.dir.join(format!("a{i}.ts")),
                 format!(
-                    "// job\nRunner();\nRunner();\n// {}\n// Runner();\n",
+                    "// job\nRunner();\nRunner();\n// {}\nRunner();\n",
                     "x".repeat(120 * 1024)
                 ),
             )
@@ -483,13 +486,26 @@ mod tests {
                 "/* example\nCheckout();\n*/\n",
             )
             .unwrap();
-            // First-line and invisible hits must not take a blob slot.
+            // Line comments and clipped matches must not take a blob slot.
             std::fs::write(
                 git.dir.join(format!("src/{i:02}.ts")),
-                format!("// Checkout();\n{}Checkout();\n", "x ".repeat(100)),
+                format!(
+                    "// Checkout();\n  // Checkout();\n{}Checkout();\n",
+                    "x ".repeat(100)
+                ),
             )
             .unwrap();
         }
+        std::fs::write(
+            git.dir.join("src/interpolation.ts"),
+            "const note = `example\n// ${Checkout()}\n`;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            git.dir.join("src/terminator.ts"),
+            "/* notes\n// */ Checkout();\n",
+        )
+        .unwrap();
         std::fs::write(
             git.dir.join("src/view.ts"),
             "import { Checkout } from './model';\nCheckout();\nCheckout();\n",
@@ -501,6 +517,8 @@ mod tests {
         assert_eq!(
             find(&git, &["src/model.ts"], &names).unwrap(),
             [
+                "src/interpolation.ts:2:// ${Checkout()}",
+                "src/terminator.ts:2:// */ Checkout();",
                 "src/view.ts:2:Checkout();",
                 "src/view.ts:3:Checkout();",
                 "apps/z.ts:1:Checkout();",

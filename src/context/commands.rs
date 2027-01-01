@@ -41,6 +41,19 @@ fn change<'a>(old: &str, new: &'a str) -> Option<Invocation<'a>> {
     (old.strip_prefix(before) == Some(tail)).then_some(Invocation { tool, verb, option })
 }
 
+// Before reading the prefix, a leading // might still be inside a block
+// comment or multiline string. Keep hits that can return to executable code.
+pub(super) fn comment_only(path: &str, text: &str) -> bool {
+    text.trim_start().starts_with("//")
+        && !text.contains("*/")
+        && !text.contains("${")
+        && !text.contains('`')
+        && !text.contains("\"\"\"")
+        && !text.contains("'''")
+        && !(path.ends_with(".rs") && text.contains('"'))
+        && CodeMask::new(path).has_block_comments()
+}
+
 // Scan the committed lines once, until the visitor has enough evidence or
 // the last hit is reached. Charge buffered bytes even when stopping early.
 pub(super) fn scan_head<T: Default + Send + 'static>(
@@ -170,6 +183,7 @@ pub(super) fn find(git: &Repo<'_>, diff: &str, paths: &[String]) -> Option<Strin
             path.len() + text.len() <= 200
                 && !text.chars().any(char::is_control)
                 && !paths.iter().any(|p| p == path)
+                && !comment_only(path, text)
                 && if shell(path) {
                     *text == bare
                 } else {
@@ -264,27 +278,44 @@ mod tests {
     }
 
     #[test]
-    fn a_late_commented_hit_cannot_spend_the_next_callers_budget() {
+    fn line_comments_and_late_hits_cannot_spend_the_next_callers_budget() {
         let temp = tempfile::tempdir().unwrap();
         let git = Repo {
             bin: "git",
             dir: temp.path(),
         };
         git.read(&["init", "-q"]).unwrap();
+        // Even when a comment is the only grep hit, its prefix is unnecessary.
+        std::fs::write(
+            git.dir.join("0.ts"),
+            format!("// {}\n  // book('list');\n", "x".repeat(129 * 1024)),
+        )
+        .unwrap();
         std::fs::write(
             git.dir.join("a.ts"),
             format!(
-                "// job\nbook('list');\n// {}\n// book('list');\n",
+                "// job\nbook('list');\n// {}\n/* example */ book('list');\n",
                 "x".repeat(129 * 1024)
             ),
         )
         .unwrap();
         std::fs::write(git.dir.join("b.ts"), "// job\nbook('list');\n").unwrap();
+        std::fs::write(git.dir.join("c.ts"), "/* notes\n// */ book('list');\n").unwrap();
+        std::fs::write(
+            git.dir.join("d.ts"),
+            "const note = `example\n// ${run(['book', 'list'])}`;\n",
+        )
+        .unwrap();
         commit_files(&git);
         let output = find(&git, "-book list\n+book list --long", &[]).unwrap();
         assert_eq!(
             output.lines().skip(1).collect::<Vec<_>>(),
-            ["a.ts:2:book('list');", "b.ts:2:book('list');"]
+            [
+                "a.ts:2:book('list');",
+                "b.ts:2:book('list');",
+                "c.ts:2:// */ book('list');",
+                "d.ts:2:// ${run(['book', 'list'])}`;",
+            ]
         );
     }
 
