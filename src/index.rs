@@ -424,6 +424,16 @@ fn file_basename(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, f)| f)
 }
 
+fn is_generated(path: &str) -> bool {
+    let base = file_basename(path).to_ascii_lowercase();
+    let stem = base.rsplit_once('.').map_or(base.as_str(), |(s, _)| s);
+    stem.ends_with("_gen")
+        || stem.ends_with(".gen")
+        || stem.ends_with("_generated")
+        || stem.ends_with(".generated")
+        || stem.ends_with(".pb")
+}
+
 fn nearby_sibling(src: &str, sib: &str) -> bool {
     let (da, db) = (parent_dir(src), parent_dir(sib));
     if da == db {
@@ -461,7 +471,7 @@ fn find_siblings(
             continue;
         };
         let src = files[i].path.as_str();
-        if contracts::is_test(src) {
+        if contracts::is_test(src) || is_generated(src) {
             continue;
         }
         let edits = Edits::file(diff, src, false);
@@ -485,6 +495,7 @@ fn find_siblings(
             let sib = file.path.as_str();
             if changed.contains(sib)
                 || contracts::is_test(sib)
+                || is_generated(sib)
                 || family(file.grammar) != lang
                 || !nearby_sibling(src, sib)
             {
@@ -1355,6 +1366,7 @@ mod tests {
         for (path, text) in [
             ("lib/client.js", client_v1),
             ("lib/native/client.js", native),
+            ("lib/client_gen.js", native),
             ("other/pkg/client.js", native),
             ("lib/client.test.js", native),
         ] {
