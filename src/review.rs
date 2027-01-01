@@ -1,5 +1,5 @@
 use crate::config::{BackendKind, Config};
-use crate::decision::Decision;
+use crate::decision::{Decision, COMMENT_BYTES, DELIVERY_MARKER_BYTES};
 use crate::diff::DiffMap;
 use crate::git::GitWorkspace;
 use crate::github::{GithubClient, PrDetail, RateLimited};
@@ -75,6 +75,7 @@ pub struct ReviewPlan {
     pub max_calls: usize,
     /// Timeouts on the longest model path. Local work and scheduling are extra.
     pub stage_timeouts_secs: Vec<u64>,
+    pub max_comments: Option<usize>,
     pub specialists: usize,
     pub trace_mode: crate::trace::Mode,
     pub judge: Option<String>,
@@ -531,13 +532,16 @@ impl ReviewEngine {
 
         *attempts += 1;
         let record_budget = automatic || !dry_run;
-        let mut decision = self.analyze_inner(
-            repo,
-            detail,
-            &diff,
-            DiffMap::parse(&diff),
-            worktree.path(),
-            || {
+        let diff_map = DiffMap::parse(&diff);
+        let comment_limit = self
+            .cfg
+            .reviewer
+            .comment_limit(crate::config::is_large_diff(
+                diff_map.file_count,
+                diff.len(),
+            ));
+        let mut decision =
+            self.analyze_inner(repo, detail, &diff, diff_map, worktree.path(), || {
                 if record_budget {
                     Ok(Some(self.db.record_review_attempt(
                         repo,
@@ -547,15 +551,14 @@ impl ReviewEngine {
                 } else {
                     Ok(None)
                 }
-            },
-        )?;
+            })?;
         drop(worktree);
         let previous = if !force && self.cfg.reviewer.suppress_repeats {
             self.db.previous(repo, detail.number)?
         } else {
             Default::default()
         };
-        let keys = decision.filter(&previous, self.cfg.reviewer.max_comments);
+        let keys = decision.filter_for_github(&previous, comment_limit);
         let d = &decision;
         if dry_run {
             d.print();
@@ -573,6 +576,12 @@ impl ReviewEngine {
                 !current.is_cross_repository || self.cfg.github.allow_fork_prs,
                 "Fork PR is no longer allowed"
             );
+            if d.size_exclusions() > 0 {
+                return Err(
+                    anyhow::anyhow!("No finding fits the GitHub comment size limit")
+                        .context(ModelFailure),
+                );
+            }
             info!(
                 repo,
                 pr = d.pr,
@@ -608,14 +617,15 @@ impl ReviewEngine {
             "PR is a draft. Enable github.include_drafts to publish."
         );
         anyhow::ensure!(
-            body.len() + 64 <= 65535 && comments.iter().all(|c| c.body.len() <= 65535),
+            body.len() + DELIVERY_MARKER_BYTES <= COMMENT_BYTES
+                && comments.iter().all(|c| c.body.len() <= COMMENT_BYTES),
             "Review exceeds Kansa's 65535-byte comment limit"
         );
         let idx = body
             .rfind("\n<!-- kansa-review ")
             .context("Missing delivery marker")?;
         let token = self.db.begin_delivery(d, &keys)?;
-        body.insert_str(idx, &format!("\n<!-- kansa-delivery {token} -->"));
+        body.insert_str(idx, &crate::decision::delivery_marker(&token));
         let id = self
             .gh
             .post_review(repo, d.pr, &d.head, &body, &comments)
@@ -626,6 +636,7 @@ impl ReviewEngine {
             pr = d.pr,
             inline = comments.len(),
             summary = count - comments.len(),
+            withheld_for_size = d.size_exclusions(),
             "Posted review"
         );
         Ok(true)
@@ -725,23 +736,30 @@ impl ReviewEngine {
             || trace_mode == crate::trace::Mode::Verify;
         let escalation = &self.cfg.escalation;
         let escalation_backend = escalation.enabled.then_some(escalation.backend);
-        let large_diff = diff_map.file_count >= 10 || diff.len() > 30_000;
+        let large_diff = crate::config::is_large_diff(diff_map.file_count, diff.len());
         let extended_timeout = large_diff || diff_map.additions + diff_map.deletions >= 500;
+        let max_comments = cfg.comment_limit(large_diff);
+        let configured_effort = forwarded_effort(cfg.backend, cfg.effort.as_deref());
         let boost_for_size = cfg.adaptive_effort
             && large_diff
-            && matches!(cfg.effort.as_deref(), None | Some("high"));
+            && configured_effort
+                .as_deref()
+                .is_none_or(|e| e.eq_ignore_ascii_case("high"));
+        let deep = cfg.mode == Some(crate::config::ReviewMode::Deep);
         let primary_effort = if matches!(cfg.backend, BackendKind::Agy | BackendKind::Codex)
-            && (cfg.mode == Some(crate::config::ReviewMode::Deep) || boost_for_size)
+            && (deep || boost_for_size)
         {
             Some("xhigh".to_owned())
         } else {
-            forwarded_effort(cfg.backend, cfg.effort.as_deref())
+            configured_effort
         };
         let judge_effort = verify
             .then(|| {
+                // Deep's historical discovery override is independent of the verifier.
+                let fallback = if deep { &cfg.effort } else { &primary_effort };
                 forwarded_effort(
                     cfg.backend,
-                    cfg.judge_effort.as_deref().or(cfg.effort.as_deref()),
+                    cfg.judge_effort.as_deref().or(fallback.as_deref()),
                 )
             })
             .flatten();
@@ -772,6 +790,7 @@ impl ReviewEngine {
             parallel_calls: calls,
             max_calls: calls + stage_timeouts_secs.len() - 1,
             stage_timeouts_secs,
+            max_comments,
             verify_all,
             verify_empty_only,
             judge: verify.then(|| cfg.judge_model.clone().unwrap_or_else(|| cfg.model.clone())),

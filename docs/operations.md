@@ -12,7 +12,7 @@ Run `kansa init --repo owner/project --backend codex` and open the config it wri
 | macOS | `~/Library/Application Support/kansa/config.toml` |
 | Windows | `%APPDATA%\kansa\config.toml` |
 
-The `codex` preset runs `gpt-6.2-astra` at high effort. If Astra finds nothing, Kansa asks `gpt-6.2-sol` to check the change at high effort. The `claude` preset uses your Claude Code default, while `agy` includes an example model.
+The `codex` preset runs `gpt-6.2-astra` at high effort on small diffs and automatically steps up to `xhigh` on large diffs (at least 10 files or over 30,000 bytes). If Astra finds nothing, Kansa asks `gpt-6.2-sol` to check the change at high effort. The `claude` preset uses your Claude Code default, while `agy` includes an example model.
 
 Run `kansa doctor` before polling, then preview a trusted PR with `review --dry-run`. A version check can succeed even when your account lacks access to the configured model.
 
@@ -281,7 +281,9 @@ The first command previews the evidence and maximum call count. Look at `plan.st
 
 The preview names the CLI in `plan.backend`. For Codex and Antigravity, `plan.effort` shows the requested effort. A null value leaves the choice to the backend, as it does for Claude, OpenCode and custom commands. Kansa can't read the CLI's own defaults.
 
-Verification inherits the primary model and effort unless you set `judge_model` or `judge_effort` on the same CLI. With `adaptive_effort = true`, a review configured for `"high"` steps up to `"xhigh"` when the diff touches at least 10 files or exceeds 30 KB. For escalation, see `plan.escalation_backend` and, when forwarded, `plan.escalation_effort`.
+Verification inherits the primary model and effort unless you set `judge_model` or `judge_effort` on the same CLI. By default (`adaptive_effort = true`), a Codex or Antigravity review configured for `"high"` (or with no effort set) steps up to `"xhigh"` when the diff touches at least 10 files or exceeds 30,000 bytes. Set `adaptive_effort = false` or an explicit `"low"` or `"medium"` effort to keep a fixed effort. For escalation, see `plan.escalation_backend` and, when forwarded, `plan.escalation_effort`.
+
+By default (`max_comments` unset), Kansa caps small diffs at 10 comments and lifts the comment limit on large diffs (at least 10 files or over 30,000 bytes). Set `max_comments` explicitly to enforce a fixed limit on every review. Look at `plan.max_comments` (`null` when uncapped) to preview the active limit.
 
 ### Inspect withheld candidates
 
@@ -365,6 +367,8 @@ Read the schema file for each invocation. Parallel workers receive different che
 Kansa treats a review as clean only when the final reviewer returns `approve` with no findings or unresolved examples. A `comment` or `request_changes` response with no findings stays quiet. The same applies when Kansa withholds every finding or has only unresolved checks, even with `post_when_clean` enabled.
 
 Low confidence, duplicates, missing source, unmatched quotes and the comment limit can all cause Kansa to withhold a finding. A comment about an unchanged caller can appear in the summary. If a line doesn't exist and the quote has no exact match, Kansa removes the line reference.
+
+GitHub delivery also has a size limit, even on uncapped reviews. Kansa budgets 65,535 bytes for the review body and for each inline comment separately. Findings outside the diff share the body budget in severity and confidence order. If one doesn't fit, Kansa marks it as withheld, tries the remaining findings and leaves it eligible for the next review. If none fit, delivery fails. A dry run shows these exclusions. Local `kansa check` has no GitHub size limit.
 
 Kansa remembers a fingerprint of the previous review's eligible findings. Matching uses the file, source line, nearby context, title and severity. A uniquely identified repeated line can move. An intervening clean review clears the fingerprints. Ambiguous or short lines are intentionally excluded from this suppression, and reworded findings can still repeat. Set `suppress_repeats = false` to disable it.
 

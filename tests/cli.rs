@@ -455,11 +455,8 @@ fn review_help_has_no_presets() {
 }
 
 #[cfg(unix)]
-#[test]
-fn daily_review_cap_stops_automatic_polls_but_allows_manual_reviews() {
+fn setup_two_pr_poll(dir: &std::path::Path, per_poll: usize, per_day: usize) {
     use std::os::unix::fs::PermissionsExt;
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let git = |args: &[&str]| {
         let r = Command::new("git")
             .current_dir(dir)
@@ -570,7 +567,10 @@ case "$1 $2" in
  "pr diff") cat "$FIX/diff";;
  "repo clone") git clone --bare "$FIX" "$4";;
  "api --paginate") echo '[[]]';;
- "review agent") echo run >> "$FIX/calls"; cat "$FIX/output";;
+ "review agent")
+  echo run >> "$FIX/calls"
+  if [ -f "$FIX/changed" ]; then mv "$FIX/changed" "$FIX/pr42.json"; fi
+  cat "$FIX/output";;
  *) exit 2;;
 esac
 "#,
@@ -586,8 +586,8 @@ esac
 owners=["example"]
 only_repos=["example/store"]
 seed_existing_on_first_run=false
-max_reviews_per_poll=3
-max_reviews_per_day=1
+max_reviews_per_poll={per_poll}
+max_reviews_per_day={per_day}
 gh_bin={gh:?}
 [storage]
 data_dir={:?}
@@ -595,12 +595,77 @@ data_dir={:?}
 backend="custom"
 model="fixture"
 custom_command=[{gh:?},"review","agent"]
+max_failures_per_sha=1
 "#,
             dir.join("data")
         ),
     )
     .unwrap();
+}
 
+#[cfg(unix)]
+#[test]
+fn oversized_review_exhausts_retries_and_frees_the_next_poll_slot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    setup_two_pr_poll(dir, 1, 0);
+    let cfg = dir.join("config.toml");
+    let mut output: serde_json::Value =
+        serde_json::from_str(include_str!("../examples/review.json")).unwrap();
+    output["findings"].as_array_mut().unwrap().truncate(1);
+    output["findings"][0]["body"] = "x".repeat(65536).into();
+    fs::write(dir.join("output"), output.to_string()).unwrap();
+
+    let poll = || {
+        cli()
+            .env("FIX", dir)
+            .arg("--config")
+            .arg(&cfg)
+            .arg("once")
+            .output()
+            .unwrap()
+    };
+
+    // A base change during inference must not consume a retry for this head.
+    let original = fs::read(dir.join("pr42.json")).unwrap();
+    let mut changed: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    changed["baseRefOid"] = "a".repeat(40).into();
+    fs::write(dir.join("changed"), changed.to_string()).unwrap();
+    let moved = poll();
+    let log = String::from_utf8_lossy(&moved.stderr);
+    assert!(
+        moved.status.success() && log.contains("Revision moved"),
+        "{log}"
+    );
+    fs::write(dir.join("pr42.json"), original).unwrap();
+
+    // Each current PR should fail exactly once, even though the newest is listed first.
+    for expected in [2, 3, 3] {
+        let out = poll();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{log}");
+        assert!(
+            log.contains("No finding fits") || log.contains("Model retry budget exhausted"),
+            "{log}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("calls"))
+                .unwrap()
+                .lines()
+                .count(),
+            expected,
+            "{log}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn daily_review_cap_stops_automatic_polls_but_allows_manual_reviews() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    setup_two_pr_poll(dir, 3, 1);
+    let cfg = dir.join("config.toml");
     let run = |args: &[&str]| {
         let out = cli()
             .env("FIX", dir)
@@ -1474,5 +1539,178 @@ custom_command={cmd}
         capped_poll.status.success(),
         "{}",
         String::from_utf8_lossy(&capped_poll.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn large_pr_review_posts_more_than_ten_comments_unless_max_comments_is_configured() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let git = |args: &[&str]| {
+        let r = Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=local@example.org",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        String::from_utf8(r.stdout).unwrap()
+    };
+
+    git(&["init", "-b", "main"]);
+    fs::write(dir.join("seed.txt"), "base\n").unwrap();
+    git(&["add", "seed.txt"]);
+    git(&["commit", "-m", "base"]);
+    let base = git(&["rev-parse", "HEAD"]).trim().to_string();
+
+    // Create 10 files (14 added lines in file_0.py + 9 extra files) to trigger large-diff handling.
+    let mut main_src = String::new();
+    for i in 1..=14 {
+        main_src.push_str(&format!("item_{i} = process({i})\n"));
+    }
+    fs::write(dir.join("file_0.py"), main_src).unwrap();
+    for f in 1..10 {
+        fs::write(dir.join(format!("file_{f}.py")), format!("flag = {f}\n")).unwrap();
+    }
+    git(&["add", "."]);
+    git(&["commit", "-m", "ten files"]);
+    let head = git(&["rev-parse", "HEAD"]).trim().to_string();
+    git(&["update-ref", "refs/pull/42/head", &head]);
+    let diff = git(&["diff", "--src-prefix=a/", "--dst-prefix=b/", &base, &head]);
+    git(&["reset", "--hard", &base]);
+
+    let pr = serde_json::json!({
+        "number": 42,
+        "title": "Large PR",
+        "headRefName": "large",
+        "headRefOid": head,
+        "baseRefName": "main",
+        "baseRefOid": base,
+        "state": "OPEN",
+        "isCrossRepository": false,
+        "changedFiles": 10
+    });
+    fs::write(dir.join("pr.json"), pr.to_string()).unwrap();
+    fs::write(dir.join("diff"), diff).unwrap();
+
+    // 10 high + 4 medium findings, returned with medium first to verify severity priority.
+    let findings: Vec<_> = (1..=14)
+        .map(|i| {
+            let severity = if i <= 4 { "medium" } else { "high" };
+            serde_json::json!({
+                "path": "file_0.py",
+                "line": i,
+                "severity": severity,
+                "confidence": 0.80 + (i as f64) * 0.01,
+                "title": format!("Finding {i}"),
+                "body": format!("Trigger on line {i}."),
+                "source_line": format!("item_{i} = process({i})"),
+                "suggestion": null
+            })
+        })
+        .collect();
+    fs::write(
+        dir.join("output.json"),
+        serde_json::json!({
+            "summary": "Large review",
+            "verdict": "request_changes",
+            "findings": findings
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let gh = dir.join("gh-fixture");
+    fs::write(
+        &gh,
+        r#"#!/bin/sh
+set -eu
+case "$1 $2" in
+ "pr view") cat "$FIX/pr.json";;
+ "pr diff") cat "$FIX/diff";;
+ "repo clone") git clone --bare "$FIX" "$4";;
+ "api --paginate") echo '[[]]';;
+ "api --method") test "$3" = POST; cat >"$FIX/sent.json"; printf '{"id":77,"commit_id":"%s","state":"COMMENTED"}\n' "$(git -C "$FIX" rev-parse refs/pull/42/head)";;
+ "review agent") cat "$FIX/output.json";;
+ *) exit 2;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let cfg = dir.join("config.toml");
+    let base_cfg = format!(
+        r#"[github]
+owners=["example"]
+gh_bin={gh:?}
+[storage]
+data_dir={:?}
+[reviewer]
+backend="custom"
+model="fixture"
+custom_command=[{gh:?},"review","agent"]
+"#,
+        dir.join("data")
+    );
+    fs::write(&cfg, &base_cfg).unwrap();
+
+    // Default (max_comments unset) lifts the cap on the 10-file PR and posts all 14 comments.
+    let out = cli()
+        .env("FIX", dir)
+        .arg("--config")
+        .arg(&cfg)
+        .args(["review", "example/repo#42"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sent: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("sent.json")).unwrap()).unwrap();
+    assert_eq!(sent["comments"].as_array().unwrap().len(), 14);
+
+    // Explicit max_comments = 11 enforces the fixed cap and keeps all 10 high + top medium.
+    fs::write(&cfg, format!("{base_cfg}max_comments=11\n")).unwrap();
+    let out = cli()
+        .env("FIX", dir)
+        .arg("--config")
+        .arg(&cfg)
+        .args(["review", "example/repo#42", "--force"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sent: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("sent.json")).unwrap()).unwrap();
+    let comments = sent["comments"].as_array().unwrap();
+    assert_eq!(comments.len(), 11);
+    assert_eq!(
+        comments
+            .iter()
+            .filter(|c| c["body"].as_str().unwrap().contains("**HIGH ·"))
+            .count(),
+        10
+    );
+    assert_eq!(
+        comments
+            .iter()
+            .filter(|c| c["body"].as_str().unwrap().contains("**MEDIUM · Finding 4"))
+            .count(),
+        1
     );
 }

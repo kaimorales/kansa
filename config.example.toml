@@ -72,8 +72,9 @@ model = "gemini-helium"
 # Optional effort for agy and codex ("low", "medium", "high", "xhigh").
 effort = "xhigh"
 
-# Automatically step primary effort from high to xhigh on large diffs (>=10 files or >30 KB).
-adaptive_effort = false
+# Automatically step primary effort from high (or unset) to xhigh on large diffs
+# (>=10 files or >30,000 bytes). Set false to keep a fixed effort.
+adaptive_effort = true
 
 # Each call gets 300 seconds, or 900 for custom commands, xhigh,
 # or diffs with 10+ files, 500+ changed lines or over 30,000 bytes.
@@ -85,8 +86,9 @@ adaptive_effort = false
 # Unset defaults to 0.75 for Standard and 0.50 for paired reviews.
 min_confidence = 0.75
 
-# Limit the number of comments per review.
-max_comments = 10
+# Default: up to 10 comments on small diffs, uncapped on large diffs (>=10 files or >30,000 bytes).
+# Uncomment to enforce a fixed comment cap on every review.
+# max_comments = 10
 
 # Maximum failed model attempts per (repo, pr, head_sha). Transport errors do not count.
 max_failures_per_sha = 2
