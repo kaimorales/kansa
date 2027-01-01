@@ -3,6 +3,11 @@ const fs = require("node:fs");
 const path = require("node:path");
 const readline = require("node:readline");
 
+const validId = v => typeof v === "string" && v.trim().length > 0;
+const validSubagent = v =>
+  (typeof v === "string" && v.trim().length > 0) ||
+  (v !== null && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length > 0);
+
 async function usage(file) {
   let model, totals, prev;
   let taskCounted = false;
@@ -16,11 +21,20 @@ async function usage(file) {
     if (type === "session_meta") {
       let isRoot = null;
       if (payload && typeof payload === "object") {
-        if (payload.source === "exec" && !payload.forked_from_id) {
-          isRoot = true;
+        const forked = payload.forked_from_id;
+        if (payload.source === "exec") {
+          if (forked === undefined || forked === null) {
+            isRoot = true;
+          } else if (validId(forked)) {
+            isRoot = false;
+          }
         } else if (
-          payload.forked_from_id ||
-          (payload.source && typeof payload.source === "object" && "subagent" in payload.source)
+          payload.source &&
+          typeof payload.source === "object" &&
+          !Array.isArray(payload.source) &&
+          Object.keys(payload.source).length === 1 &&
+          validSubagent(payload.source.subagent) &&
+          (forked === undefined || forked === null || validId(forked))
         ) {
           isRoot = false;
         }
@@ -60,7 +74,7 @@ async function usage(file) {
         !counts ||
         !counts.every(n => Number.isSafeInteger(n) && n >= 0) ||
         counts[1] > counts[0] ||
-        (prev && counts.some((n, i) => n < prev[i]))
+        (prev && (counts.some((n, i) => n < prev[i]) || counts[0] - counts[1] < prev[0] - prev[1]))
       ) {
         corrupt = true;
         totals = undefined;

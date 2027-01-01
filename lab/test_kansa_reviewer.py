@@ -44,9 +44,8 @@ with (root_home / "calls").open("a") as log:
 attempt = len((root_home / "calls").read_text().splitlines())
 result = os.environ["RESULT"]
 if result == "log_error" and attempt == 1:
-    (root_home / "sessions" / "2026").mkdir(parents=True, exist_ok=True)
-    root_home.chmod(0o500)
-if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "decreasing_counter", "child_only", "extra_root", "missing_meta", "interrupted_followup", "switched_model") or (
+    (root_home / "fail-mktemp").touch()
+if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "decreasing_counter", "decreasing_uncached", "child_only", "extra_root", "missing_meta", "malformed_child_meta", "interrupted_followup", "switched_model") or (
     result in ("repeat_partial", "repeat_double_first", "readonly_meter", "readonly_fail") and attempt == 1
 ) or (
     result == "partial" and model == "gpt-6.2-astra"
@@ -60,9 +59,13 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
         files.append((sessions / f"rollout-extra-root-{attempt}.jsonl", True, "gpt-6.2-sol"))
     if result == "missing_meta" and attempt == 1:
         files.append((sessions / f"rollout-missing-meta-{attempt}.jsonl", None, "gpt-6.2-sol"))
+    if result == "malformed_child_meta" and attempt == 1:
+        files.append((sessions / f"rollout-malformed-child-{attempt}.jsonl", "bad_child", "gpt-6.2-sol"))
     for path, is_root, file_model in files:
         with path.open("w") as log:
-            if is_root is not None:
+            if is_root == "bad_child":
+                print(json.dumps(dict(type="session_meta", payload=dict(source=dict(subagent=None)))), file=log)
+            elif is_root is not None:
                 source = "exec" if is_root else dict(subagent="collab")
                 print(json.dumps(dict(type="session_meta", payload=dict(source=source))), file=log)
             reported_model = dict(id=file_model) if result == "bad_model" and file_model == "gpt-6.2-sol" else file_model
@@ -71,9 +74,14 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
                 print(json.dumps(dict(type="event_msg", payload=dict(type="token_count",
                                  info=dict(total_token_usage=dict(input_tokens=60, cached_input_tokens=2, output_tokens=4))))), file=log)
             print(json.dumps(dict(type="turn_context", payload=dict(model=reported_model))), file=log)
-            counts = (100, 5) if result == "decreasing_counter" and model == "gpt-6.2-sol" else (5, 100)
-            for n in counts:
-                usage = dict(input_tokens=n, cached_input_tokens=2, output_tokens=4)
+            if result == "decreasing_uncached" and model == "gpt-6.2-sol":
+                snapshots = ((100, 0), (110, 50))
+            elif result == "decreasing_counter" and model == "gpt-6.2-sol":
+                snapshots = ((100, 2), (5, 2))
+            else:
+                snapshots = ((5, 2), (100, 2))
+            for inp, cached in snapshots:
+                usage = dict(input_tokens=inp, cached_input_tokens=cached, output_tokens=4)
                 print(json.dumps(dict(type="event_msg", payload=dict(type="token_count",
                                  info=dict(total_token_usage=usage)))), file=log)
                 if result == "clean":
@@ -93,15 +101,13 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
             if result == "truncated" and model == "gpt-6.2-sol":
                 print("{", file=log)
     if result in ("readonly_meter", "readonly_fail") and attempt == 1:
-        if (root_home / "invocations").exists():
-            (root_home / "invocations").chmod(0o444)
-        root_home.chmod(0o500)
+        (root_home / "fail-mktemp").touch()
 if result == "fail" or (result == "readonly_fail" and attempt == 2):
     sys.exit(1)
 finding = dict(path="order.py", line=1, severity="high", confidence=1.0,
                title="Total", body="Tax omitted", source_line="total = subtotal")
 print(json.dumps(dict(summary="Checked", verdict="comment",
-                      findings=[finding] if result in ("bug", "repeat", "repeat_partial", "repeat_double_first", "extra_root", "missing_meta", "replace_race") else [])))
+                      findings=[finding] if result in ("bug", "repeat", "repeat_partial", "repeat_double_first", "extra_root", "missing_meta", "malformed_child_meta", "replace_race") else [])))
 """
 
 
@@ -159,6 +165,12 @@ class ReviewerTests(unittest.TestCase):
         (root / "tmp").mkdir()
         (root / "codex").write_text(CODEX)
         (root / "codex").chmod(0o755)
+        real_mktemp = shutil.which("mktemp")
+        assert real_mktemp is not None
+        (root / "mktemp").write_text(
+            f'#!/bin/sh\nif [ -n "${{CODEX_HOME:-}}" ] && [ -e "$CODEX_HOME/fail-mktemp" ]; then exit 1; fi\nexec "{real_mktemp}" "$@"\n'
+        )
+        (root / "mktemp").chmod(0o755)
         repo = root / "app"
         repo.mkdir()
 
@@ -279,17 +291,12 @@ class ReviewerTests(unittest.TestCase):
         self.assertTrue(self.review.exists())
 
     def test_meter_failure_does_not_abort_verification(self):
-        codex_dir = self.root / "tmp/kansa-review/codex"
-        self.addCleanup(lambda: codex_dir.exists() and codex_dir.chmod(0o700))
         self.review_task("log_error")
         self.assertEqual(json.loads(self.review.read_text())["comments"], [])
         self.assertIsNone(self.context.n_input_tokens)
         self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, 100)
 
     def test_readonly_meter_does_not_publish_stale_prefix_as_total(self):
-        codex_dir = self.root / "tmp/kansa-review/codex"
-        self.addCleanup(lambda: codex_dir.exists() and codex_dir.chmod(0o700))
-        self.addCleanup(lambda: (codex_dir / "invocations").exists() and (codex_dir / "invocations").chmod(0o600))
         self.review_task("readonly_meter")
         self.assertEqual(json.loads(self.review.read_text())["comments"], [])
         self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
@@ -298,9 +305,6 @@ class ReviewerTests(unittest.TestCase):
         self.assertIsNone(self.context.n_cache_tokens)
 
     def test_failed_second_pass_with_readonly_meter_leaves_total_unknown(self):
-        codex_dir = self.root / "tmp/kansa-review/codex"
-        self.addCleanup(lambda: codex_dir.exists() and codex_dir.chmod(0o700))
-        self.addCleanup(lambda: (codex_dir / "invocations").exists() and (codex_dir / "invocations").chmod(0o600))
         with self.assertRaises(ReviewInfraError):
             self.review_task("readonly_fail")
         self.assertFalse(self.review.exists())
@@ -325,12 +329,18 @@ class ReviewerTests(unittest.TestCase):
         self.assertIsNone(self.context.n_cache_tokens)
 
     def test_decreasing_cumulative_token_count_is_rejected(self):
-        self.review_task("decreasing_counter")
-        self.assertEqual(list(self.context.model_usage), ["gpt-6.2-astra"])
-        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
-        self.assertIsNone(self.context.n_input_tokens)
-        self.assertIsNone(self.context.n_output_tokens)
-        self.assertIsNone(self.context.n_cache_tokens)
+        for case in ("decreasing_counter", "decreasing_uncached"):
+            with self.subTest(case=case):
+                if (self.root / "tmp/kansa-review").exists():
+                    shutil.rmtree(self.root / "tmp/kansa-review")
+                if self.review.exists():
+                    self.review.unlink()
+                self.review_task(case)
+                self.assertEqual(list(self.context.model_usage), ["gpt-6.2-astra"])
+                self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
+                self.assertIsNone(self.context.n_input_tokens)
+                self.assertIsNone(self.context.n_output_tokens)
+                self.assertIsNone(self.context.n_cache_tokens)
 
     def test_child_only_rollout_does_not_satisfy_launch_completeness(self):
         self.review_task("child_only")
@@ -446,12 +456,18 @@ class ReviewerTests(unittest.TestCase):
         self.assertIsNone(self.context.n_cache_tokens)
 
     def test_missing_session_metadata_excludes_rollout_from_trial_total(self):
-        self.review_task("missing_meta")
-        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
-        self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, 100)
-        self.assertIsNone(self.context.n_input_tokens)
-        self.assertIsNone(self.context.n_output_tokens)
-        self.assertIsNone(self.context.n_cache_tokens)
+        for case in ("missing_meta", "malformed_child_meta"):
+            with self.subTest(case=case):
+                if (self.root / "tmp/kansa-review").exists():
+                    shutil.rmtree(self.root / "tmp/kansa-review")
+                if self.review.exists():
+                    self.review.unlink()
+                self.review_task(case)
+                self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
+                self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, 100)
+                self.assertIsNone(self.context.n_input_tokens)
+                self.assertIsNone(self.context.n_output_tokens)
+                self.assertIsNone(self.context.n_cache_tokens)
 
     def test_sha256_repository_is_rejected_before_codex(self):
         repo = self.root / "app"
