@@ -47,7 +47,10 @@ pub fn plan(diff: &str, calls: &DirectCalls, siblings: &[SiblingLead]) -> Vec<In
                 let (path, masked) = if removed {
                     (old_path, old_mask.line(input))
                 } else {
-                    (path, new_mask.line(input))
+                    (
+                        path,
+                        new_mask.head_line(input, path, number, source.len() - input.len(), calls),
+                    )
                 };
                 let base_context = base_context.filter(|code| code != &masked.code);
                 if (!masked.code.is_empty() || base_context.is_some())
@@ -130,11 +133,17 @@ enum BlockComments {
     Nested,
 }
 
+enum Backticks {
+    Template,
+    Raw,
+    SingleLine,
+}
+
 struct CommentStyle {
     hash: HashComments,
     line_slash: bool,
     blocks: BlockComments,
-    javascript: bool,
+    backticks: Backticks,
 }
 
 fn comment_style(path: &str) -> CommentStyle {
@@ -168,7 +177,13 @@ fn comment_style(path: &str) -> CommentStyle {
         hash,
         line_slash,
         blocks,
-        javascript,
+        backticks: if javascript {
+            Backticks::Template
+        } else if ext == "go" {
+            Backticks::Raw
+        } else {
+            Backticks::SingleLine
+        },
     }
 }
 
@@ -292,7 +307,7 @@ pub(crate) struct MaskedLine {
 pub(crate) struct CodeMask {
     style: CommentStyle,
     depth: usize,
-    template_text: bool,
+    in_backtick: bool,
     // Brace depth for each active interpolation, including nested templates.
     interpolations: Vec<usize>,
 }
@@ -302,7 +317,7 @@ impl CodeMask {
         Self {
             style: comment_style(path),
             depth: 0,
-            template_text: false,
+            in_backtick: false,
             interpolations: Vec::new(),
         }
     }
@@ -311,24 +326,57 @@ impl CodeMask {
         !matches!(self.style.blocks, BlockComments::None)
     }
 
-    // Stop before the opening brace so the ordinary code scanner handles
+    // Go raw strings end at the next backtick. In JS, stop before an
+    // interpolation's opening brace so the ordinary code scanner handles
     // expressions, including their own comments, strings and nested braces.
-    fn scan_template(&mut self, chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>) {
-        self.template_text = false;
+    fn scan_backtick(&mut self, chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>) {
+        self.in_backtick = false;
+        let template = matches!(self.style.backticks, Backticks::Template);
         while let Some((_, c)) = chars.next() {
             match c {
-                '\\' => {
+                '\\' if template => {
                     chars.next();
                 }
                 '`' => return,
-                '$' if matches!(chars.peek(), Some((_, '{'))) => {
+                '$' if template && matches!(chars.peek(), Some((_, '{'))) => {
                     self.interpolations.push(0);
                     return;
                 }
                 _ => {}
             }
         }
-        self.template_text = true;
+        self.in_backtick = true;
+    }
+
+    fn head_line(
+        &mut self,
+        text: &str,
+        path: &str,
+        number: u32,
+        indent: usize,
+        calls: &DirectCalls,
+    ) -> MaskedLine {
+        // At a hunk boundary a closing backtick can look like an opener.
+        // Only reset the scanner if HEAD confirms the first candidate token
+        // is an actual call, not an example near a different call.
+        let continued = self.in_backtick || self.depth > 0;
+        let masked = self.line(text);
+        if !continued || !masked.code.is_empty() {
+            return masked;
+        }
+        let Some(&(_, column)) = calls
+            .get(path)
+            .and_then(|sites| sites.range((number, indent)..=(number, usize::MAX)).next())
+        else {
+            return masked;
+        };
+        let mut fresh = Self::new(path);
+        let candidate = fresh.line(text);
+        if !candidate.code.is_empty() && indent + candidate.column == column {
+            *self = fresh;
+            return candidate;
+        }
+        masked
     }
 
     pub(crate) fn line(&mut self, text: &str) -> MaskedLine {
@@ -336,7 +384,7 @@ impl CodeMask {
         let trimmed = text.trim_start();
         // Only real openers persist across lines, not a guessed continuation at a hunk edge.
         let mut continuation = block_slash
-            && !self.template_text
+            && !self.in_backtick
             && self.depth == 0
             && (trimmed == "*" || trimmed.starts_with("* ") || trimmed.starts_with("*/"));
         if continuation {
@@ -345,12 +393,12 @@ impl CodeMask {
         let mut code = String::new();
         let mut clean = String::new();
         let mut chars = text.char_indices().peekable();
-        if self.template_text {
-            self.scan_template(&mut chars);
+        if self.in_backtick {
+            self.scan_backtick(&mut chars);
         }
         let mut start = None;
         let mut gap = false;
-        let mut regex_possible = self.style.javascript;
+        let mut regex_possible = matches!(self.style.backticks, Backticks::Template);
         while let Some((i, c)) = chars.next() {
             let rest = &text[i..];
             let opener = block_slash && rest.starts_with("/*") && !escaped(&text[..i]);
@@ -368,6 +416,9 @@ impl CodeMask {
             if opener {
                 self.depth = 1;
                 chars.next();
+                // Treat surrounding whitespace as part of the comment gap.
+                clean.truncate(clean.trim_end().len());
+                code.truncate(code.trim_end().len());
                 gap = start.is_some();
                 continue;
             }
@@ -385,7 +436,7 @@ impl CodeMask {
                 break;
             }
             if gap {
-                if c.is_whitespace() && clean.ends_with(char::is_whitespace) {
+                if c.is_whitespace() {
                     continue;
                 }
                 // Keep adjacent words or operators separate without introducing
@@ -421,11 +472,14 @@ impl CodeMask {
                 // Avoid repeatedly scanning an unterminated character class.
                 regex_possible = js_regex(&mut chars);
                 code.push(if regex_possible { '_' } else { '/' });
-            } else if c == '`' && self.style.javascript {
+            } else if c == '`' && !matches!(self.style.backticks, Backticks::SingleLine) {
                 code.push('_');
                 // A hunk can start at a template terminator with no visible opener.
-                if !clean.is_empty() || rest.trim_end() != "`;" {
-                    self.scan_template(&mut chars);
+                if matches!(self.style.backticks, Backticks::Raw)
+                    || !clean.is_empty()
+                    || rest.trim_end() != "`;"
+                {
+                    self.scan_backtick(&mut chars);
                 }
             } else if matches!(c, '"' | '\'' | '`') {
                 code.push('_');
@@ -446,7 +500,7 @@ impl CodeMask {
                         *depth -= 1;
                         if *depth == 0 {
                             self.interpolations.pop();
-                            self.scan_template(&mut chars);
+                            self.scan_backtick(&mut chars);
                         }
                     }
                 }
@@ -876,6 +930,42 @@ mod tests {
     }
 
     #[test]
+    fn indexed_calls_recover_after_a_template_opened_outside_the_hunk() {
+        for end in ["`", "end`", "` // tail"] {
+            let source = format!("const text = `example\n{end}\n  /* café */ worker('pause')\n  worker('resume')\nretry(1)");
+            let calls = crate::syntax::parse("app.ts", source.as_bytes())
+                .unwrap()
+                .direct_calls();
+            let patch = format!("+++ b/app.ts\n@@ -2 +2,4 @@\n {end}\n+  /* café */ worker('pause')\n+  worker('resume')\n+retry(1)");
+            let tasks = super::plan(&patch, &DirectCalls::from([("app.ts".into(), calls)]), &[]);
+            assert!(tasks.iter().any(|task| task.name == "callable"), "{end}");
+            assert!(tasks.iter().any(|task| task.name == "recovery"), "{end}");
+        }
+
+        // Calls in an interpolation do not validate an earlier literal example.
+        let source = "const text =\n`\nretry(1) ${render()}\nparse(value)\n`";
+        let calls = crate::syntax::parse("app.ts", source.as_bytes())
+            .unwrap()
+            .direct_calls();
+        let patch = "+++ b/app.ts\n@@ -2,2 +2,4 @@\n `\n+retry(1) ${render()}\n+parse(value)\n `";
+        assert!(super::plan(patch, &DirectCalls::from([("app.ts".into(), calls)]), &[]).is_empty());
+    }
+
+    #[test]
+    fn go_raw_strings_mask_globs_without_escapes_or_interpolation() {
+        let patch = "+++ b/main.go\n@@ -1,3 +1,4 @@\n const paths = `\n assets/*.json\n `\n+retry(parse(data))";
+        let checks = names(patch);
+        assert!(checks.contains(&"recovery") && checks.contains(&"boundaries"));
+
+        let mut mask = CodeMask::new("main.go");
+        mask.line("const label = `");
+        assert!(mask.line("* ${retry(1)} /*").code.is_empty());
+        let line = mask.line(r"foo\`; run()");
+        assert_eq!(line.code, "; run()");
+        assert_eq!(mask.line("next()").code, "next()");
+    }
+
+    #[test]
     fn template_interpolations_keep_executable_expressions_visible() {
         let mut mask = CodeMask::new("app.mjs");
         mask.line("const text = `");
@@ -925,6 +1015,15 @@ mod tests {
         for (old, new) in [
             ("retry(/* old */ value)", "retry(/* new */ value)"),
             (
+                "retry(/* old */parse(value))",
+                "retry(/* new */ parse(value))",
+            ),
+            (
+                "retry( /* old */ parse(value))",
+                "retry(/* new */parse(value))",
+            ),
+            ("retry(1 /* old */ + 2)", "retry(1/* new */+ 2)"),
+            (
                 "retry(parse(value));",
                 "retry(parse(value)); /* ok */ // note",
             ),
@@ -941,6 +1040,11 @@ mod tests {
         assert_eq!(masked.column, "  /* café */ ".len());
         assert_eq!(masked.clean, "return '/* text */';");
         assert_eq!(masked.code, "return _;");
+        let line = "return /* note */ '  keep  spaces  ' + /* note */ +value";
+        assert_eq!(
+            code_only_for(line, "main.ts").clean,
+            "return '  keep  spaces  ' + +value"
+        );
     }
 
     #[test]
