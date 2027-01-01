@@ -45,7 +45,7 @@ attempt = len((root_home / "calls").read_text().splitlines())
 result = os.environ["RESULT"]
 if result == "log_error" and attempt == 1:
     (root_home / "fail-mktemp").touch()
-if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "missing_final_total", "decreasing_counter", "decreasing_uncached", "child_only", "extra_root", "missing_meta", "malformed_child_meta", "interrupted_followup", "switched_model") or (
+if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "missing_final_total", "decreasing_counter", "decreasing_uncached", "child_only", "extra_root", "missing_meta", "malformed_child_meta", "interrupted_followup", "interrupted_turn_context", "switched_model") or (
     result in ("repeat_partial", "repeat_double_first", "readonly_meter", "readonly_fail") and attempt == 1
 ) or (
     result == "partial" and model == "gpt-6.2-astra"
@@ -98,6 +98,8 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
                 print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete"))), file=log)
                 if result == "interrupted_followup" and model == "gpt-6.2-sol":
                     print(json.dumps(dict(type="event_msg", payload=dict(type="task_started"))), file=log)
+                if result == "interrupted_turn_context" and model == "gpt-6.2-sol":
+                    print(json.dumps(dict(type="turn_context", payload=dict(model=reported_model))), file=log)
             if result == "truncated" and model == "gpt-6.2-sol":
                 print("{", file=log)
     if result in ("readonly_meter", "readonly_fail") and attempt == 1:
@@ -446,12 +448,18 @@ class ReviewerTests(unittest.TestCase):
         self.assertIsNone(self.context.n_cache_tokens)
 
     def test_interrupted_followup_task_preserves_prior_turn_usage(self):
-        self.review_task("interrupted_followup")
-        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
-        self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, 100)
-        self.assertIsNone(self.context.n_input_tokens)
-        self.assertIsNone(self.context.n_output_tokens)
-        self.assertIsNone(self.context.n_cache_tokens)
+        for case in ("interrupted_followup", "interrupted_turn_context"):
+            with self.subTest(case=case):
+                if (self.root / "tmp/kansa-review").exists():
+                    shutil.rmtree(self.root / "tmp/kansa-review")
+                if self.review.exists():
+                    self.review.unlink()
+                self.review_task(case)
+                self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
+                self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, 100)
+                self.assertIsNone(self.context.n_input_tokens)
+                self.assertIsNone(self.context.n_output_tokens)
+                self.assertIsNone(self.context.n_cache_tokens)
 
     def test_switching_models_mid_rollout_is_rejected(self):
         self.review_task("switched_model")

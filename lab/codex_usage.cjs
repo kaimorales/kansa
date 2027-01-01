@@ -48,11 +48,11 @@ async function usage(file) {
     }
     if (type === "turn_context") {
       const next = payload?.model;
+      taskCounted = false;
+      complete = false;
       if (typeof next !== "string" || !next.trim() || (model !== undefined && model !== next)) {
         corrupt = true;
         totals = undefined;
-        taskCounted = false;
-        complete = false;
       } else {
         model = next;
       }
