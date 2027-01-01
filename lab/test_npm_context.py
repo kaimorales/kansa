@@ -1,5 +1,6 @@
 """Exercise local dependency inspection with invented npm archives."""
 import base64
+import gzip
 import hashlib
 import io
 import os
@@ -35,6 +36,9 @@ class NpmContextTests(unittest.TestCase):
                 else:
                     item.size = len(data)
                     tar.addfile(item, io.BytesIO(data))
+        self.pin()
+
+    def pin(self):
         digest = hashlib.sha512(self.archive.read_bytes()).digest()
         self.args = dict(archive=self.archive, integrity="sha512-" + base64.b64encode(digest).decode(),
                          package="@lab/display@1.0.2", source="dist/view.js", start=2, end=3)
@@ -71,14 +75,30 @@ class NpmContextTests(unittest.TestCase):
                 self.read()
 
     def test_strips_one_archive_root_before_matching(self):
-        for root in ("./package/", "display-1.0.2/"):
+        for root in ("./", "display-1.0.2/"):
             with self.subTest(root=root):
                 self.write(root=root)
                 self.assertTrue(self.read().endswith("  return true;\n}\n"))
         for alias in ("./package.json", "dist/./view.js", "dist//view.js"):
-            self.write([(alias, None)], root="./display/")
+            self.write([(alias, None)], root="display/")
             with self.subTest(alias=alias), self.assertRaisesRegex(ValueError, "Duplicate"):
                 self.read()
+
+    def test_leading_dot_is_the_root_component(self):
+        # npm installs ./dist/view.js and ./package/dist/view.js at different paths.
+        self.write([("package/dist/view.js", b"nested")], root="./")
+        self.assertTrue(self.read().endswith("  return true;\n}\n"))
+        self.assertTrue(self.read(source="package/dist/view.js", start=1, end=1).endswith("\nnested\n"))
+
+    def test_rejects_unread_members_after_single_zero_block(self):
+        self.write([("dist/view.js", b"other")])
+        data = gzip.decompress(self.archive.read_bytes())
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            offset = tar.getmembers()[-1].offset
+        self.archive.write_bytes(gzip.compress(data[:offset] + bytes(tarfile.BLOCKSIZE) + data[offset:]))
+        self.pin()
+        with self.assertRaisesRegex(ValueError, "Unexamined"):
+            self.read()
 
     def test_leading_utf8_bom(self):
         self.manifest = b"\xef\xbb\xbf" + self.manifest

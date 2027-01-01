@@ -5,7 +5,7 @@ import gzip
 import hashlib
 import io
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import sys
 import tarfile
@@ -52,12 +52,12 @@ def excerpt(archive, integrity, package, source, start, end):
         for index, entry in enumerate(tar):
             if index >= 3000:
                 raise ValueError("Too many archive members")
-            # Compare installed paths, independent of the tarball's top-level
-            # directory. PurePosixPath collapses dots and repeated separators.
-            member = PurePosixPath(entry.name)
-            if member.is_absolute() or "\\" in entry.name or ".." in member.parts:
+            # npm strips one raw component, including a leading dot, before
+            # normalizing the remaining package-relative path.
+            parts = entry.name.split("/")
+            if not parts[0] or "\\" in entry.name or ".." in parts:
                 raise ValueError("Unsupported npm archive path")
-            path = "/".join(member.parts[1:])
+            path = "/".join(part for part in parts[1:] if part not in ("", "."))
             if path not in wanted:
                 if path.casefold() in folded:
                     raise ValueError("Ambiguous case in source member")
@@ -67,6 +67,10 @@ def excerpt(archive, integrity, package, source, start, end):
             if not 0 <= entry.size <= 1024 * 1024:
                 raise ValueError("Source file too large")
             files[path] = tar.extractfile(entry).read().decode("utf-8-sig")
+        # tarfile stops at the first zero block. npm can read another member
+        # after a single zero block, so only accept zero padding from here.
+        if any(memoryview(data)[tar.offset:]):
+            raise ValueError("Unexamined data after the last tar member")
     if files.keys() != wanted:
         raise ValueError("Missing manifest or source file")
     manifest = json.loads(files["package.json"], object_pairs_hook=unique_fields)
