@@ -231,6 +231,10 @@ enum BlockComments {
 #[derive(PartialEq)]
 enum StringStyle {
     JavaScript,
+    // A component hunk may begin in script code without an opening tag.
+    Component,
+    ComponentScript,
+    ComponentMarkup,
     Go,
     Dart,
     Java,
@@ -282,6 +286,7 @@ fn comment_style(path: &str) -> CommentStyle {
         blocks,
         strings: match ext {
             _ if javascript => StringStyle::JavaScript,
+            "vue" | "svelte" => StringStyle::Component,
             "go" => StringStyle::Go,
             "dart" => StringStyle::Dart,
             "java" => StringStyle::Java,
@@ -387,6 +392,8 @@ fn js_expression_start(prefix: &str) -> bool {
         && matches!(
             word,
             "default"
+                | "else"
+                | "do"
                 | "return"
                 | "case"
                 | "throw"
@@ -412,9 +419,46 @@ fn js_control_keyword(prefix: &str) -> bool {
 
 // A line break alone does not end a JS expression.
 fn js_ends_value(code: &str) -> bool {
+    let (head, word) = js_last_word(code);
     code.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | ')' | ']'))
         && !js_expression_start(code)
-        && !matches!(code, "else" | "do" | "break" | "continue")
+        && (head.ends_with('.') || !matches!(word, "break" | "continue"))
+}
+
+impl StringStyle {
+    fn javascript(&self) -> bool {
+        matches!(
+            self,
+            Self::JavaScript | Self::Component | Self::ComponentScript
+        )
+    }
+
+    // Only switch languages outside literals and comments. A complete script
+    // tag starts a fresh JS expression context, even on the same line.
+    fn component_tag(&mut self, rest: &str) -> Option<usize> {
+        use StringStyle::{Component, ComponentMarkup, ComponentScript};
+        let marker = match self {
+            Component | ComponentMarkup => "<script",
+            ComponentScript => "</script",
+            _ => return None,
+        };
+        if !rest
+            .get(..marker.len())
+            .is_some_and(|name| name.eq_ignore_ascii_case(marker))
+            || !rest[marker.len()..].starts_with(|c: char| c == '>' || c.is_whitespace())
+        {
+            if *self == Component {
+                *self = ComponentMarkup;
+            }
+            return None;
+        }
+        *self = if *self == ComponentScript {
+            ComponentMarkup
+        } else {
+            ComponentScript
+        };
+        Some(rest.find('>').map_or(rest.len(), |pos| pos + 1))
+    }
 }
 
 // A JSX closing tag (including a fragment) may precede more JS on this
@@ -533,7 +577,7 @@ impl MultilineQuote {
     fn opener(style: &StringStyle, prefix: &str, rest: &str, quote: char) -> Option<Self> {
         let word = |c: char| c.is_alphanumeric() || c == '_';
         match style {
-            StringStyle::JavaScript if quote == '`' => Some(Self::Template),
+            style if style.javascript() && quote == '`' => Some(Self::Template),
             StringStyle::Go if quote == '`' => Some(Self::GoRaw),
             StringStyle::Java if rest.trim_end() == "\"\"\"" => Some(Self::Java),
             StringStyle::Kotlin if rest.starts_with("\"\"\"") => Some(Self::Kotlin),
@@ -718,12 +762,24 @@ impl CodeMask {
         }
         let mut start = None;
         let mut gap = false;
-        let javascript = matches!(self.style.strings, StringStyle::JavaScript);
+        let mut javascript = self.style.strings.javascript();
         let mut regex_possible = javascript;
         let mut after_condition = false;
         let mut after_postfix = false;
         while let Some((i, c)) = chars.next() {
             let rest = &text[i..];
+            if c == '<' && self.depth == 0 {
+                if let Some(len) = self.style.strings.component_tag(rest) {
+                    while chars.next_if(|(pos, _)| *pos < i + len).is_some() {}
+                    self.js_after_keyword = false;
+                    self.js_after_value = false;
+                    self.js_parens.clear();
+                    javascript = self.style.strings.javascript();
+                    regex_possible = javascript;
+                    continue;
+                }
+                javascript = self.style.strings.javascript();
+            }
             let opener = block_slash && rest.starts_with("/*") && !escaped(&text[..i]);
             if self.depth > 0 {
                 if rest.starts_with("*/") {
@@ -798,6 +854,7 @@ impl CodeMask {
                 && !after_condition
                 && (after_postfix || js_ends_value(code.trim_end()));
             if c == '/'
+                && javascript
                 && regex_possible
                 && !after_postfix
                 && (!clean.is_empty() || !self.js_after_value)
@@ -1282,6 +1339,72 @@ mod tests {
 
     fn names(diff: &str) -> Vec<&'static str> {
         plan(diff).into_iter().map(|t| t.name).collect()
+    }
+
+    #[test]
+    fn component_scripts_mask_js_literals_without_leaking_into_markup() {
+        for path in ["App.vue", "App.svelte"] {
+            let patch = format!("+++ b/{path}\n@@ -1,3 +1,4 @@\n <script setup lang=\"ts\">\n const pattern = /[/*]/;\n+return retry(parse(data));\n </script>");
+            let checks = names(&patch);
+            assert!(
+                checks.contains(&"recovery") && checks.contains(&"boundaries"),
+                "{path}"
+            );
+
+            let mut mask = CodeMask::new(path);
+            mask.line("<template><span>unpaired `</span></template>");
+            mask.line("<script lang='ts'>");
+            assert_eq!(mask.line("/[/*]/.test(data);").code, "_.test(data);");
+            mask.line("const paths = `");
+            assert!(mask.line("assets/*.png").code.is_empty());
+            mask.line("`;");
+            let division = "return total / Number(count) / 100;";
+            assert_eq!(mask.line(division).code, division);
+            mask.line("/* example");
+            assert!(mask.line("hidden()").code.is_empty());
+            mask.line("*/");
+            mask.line("</script>");
+            let markup = "<p>{/if}{retry(parse(data))}</p>";
+            assert_eq!(mask.line(markup).code, markup);
+            mask.line("<script>const re = /[/*]/;</script>");
+            assert_eq!(mask.line("run()").code, "run()");
+
+            // A clipped hunk can begin after the script tag.
+            let mut partial = CodeMask::new(path);
+            partial.line("const pattern = /[/*]/;");
+            assert_eq!(partial.line("run()").code, "run()");
+        }
+    }
+
+    #[test]
+    fn js_statement_keywords_keep_regexes_distinct_from_property_division() {
+        for prefix in [
+            "} else\n",
+            "if (enabled) run(); else ",
+            "} else !",
+            "do ",
+            "if (enabled) do\n",
+            "if (done) break\n",
+            "if (skip) continue\n",
+        ] {
+            let mut mask = CodeMask::new("main.js");
+            let source = format!("{prefix}/[/*]/.test(value);");
+            let last = source.lines().map(|line| mask.line(line)).last().unwrap();
+            assert!(last.code.ends_with("_.test(value);"), "{prefix}");
+            assert_eq!(
+                mask.line("return retry(parse(data));").code,
+                "return retry(parse(data));"
+            );
+        }
+        for name in ["else", "do", "break", "continue"] {
+            let mut mask = CodeMask::new("main.js");
+            let value = format!("options.{name}");
+            let division = "/ Number(count) / 100;";
+            let line = format!("{value} {division}");
+            assert_eq!(mask.line(&line).code, line);
+            mask.line(&value);
+            assert_eq!(mask.line(division).code, division);
+        }
     }
 
     #[test]
