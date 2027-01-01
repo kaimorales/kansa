@@ -45,13 +45,14 @@ result = os.environ["RESULT"]
 if result == "log_error" and attempt == 1:
     (home / "invocations").unlink()
     (home / "invocations").mkdir()
-if result in ("clean", "truncated", "repeat", "log_error", "unfinished") or (result == "repeat_partial" and attempt == 1) or (
+if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model") or (result == "repeat_partial" and attempt == 1) or (
     result == "partial" and model == "gpt-6.2-astra"
 ):
     sessions = home / "sessions" / "2026"
     sessions.mkdir(parents=True, exist_ok=True)
     with (sessions / f"rollout-{model}-{attempt}.jsonl").open("w") as log:
-        print(json.dumps(dict(type="turn_context", payload=dict(model=model))), file=log)
+        reported_model = dict(id=model) if result == "bad_model" and model == "gpt-6.2-sol" else model
+        print(json.dumps(dict(type="turn_context", payload=dict(model=reported_model))), file=log)
         for n in (5, 100):
             usage = dict(input_tokens=n, cached_input_tokens=2, output_tokens=4)
             print(json.dumps(dict(type="event_msg", payload=dict(type="token_count",
@@ -191,6 +192,13 @@ class ReviewerTests(unittest.TestCase):
     def test_truncated_rollout_does_not_discard_other_measurements(self):
         self.review_task("truncated")
         self.assertEqual(list(self.context.model_usage), ["gpt-6.2-astra"])
+        self.assertIsNone(self.context.n_input_tokens)
+        self.assertTrue(self.review.exists())
+
+    def test_malformed_model_id_does_not_discard_other_measurements(self):
+        self.review_task("bad_model")
+        self.assertEqual(list(self.context.model_usage), ["gpt-6.2-astra"])
+        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
         self.assertIsNone(self.context.n_input_tokens)
         self.assertTrue(self.review.exists())
 

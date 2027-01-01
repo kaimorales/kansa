@@ -21,7 +21,7 @@ async function usage(file) {
       totals = payload.info.total_token_usage;
     }
   }
-  if (!model || !totals) return null;
+  if (typeof model !== "string" || !model.trim() || !totals) return null;
   const counts = [totals.input_tokens, totals.cached_input_tokens, totals.output_tokens];
   if (!counts.every(n => Number.isSafeInteger(n) && n >= 0) || counts[1] > counts[0]) return null;
   return [model, ...counts, complete];
