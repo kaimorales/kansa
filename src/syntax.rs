@@ -240,8 +240,12 @@ fn syntax_hash(root: Node<'_>, source: &str, is_rust: bool) -> u64 {
                 "attribute_item" if is_rust => {
                     // A test guard can follow other attributes on the same item.
                     attributes.get_or_insert(hash);
-                    pending_test |= matches!(rust_attribute(child, source), RustAttribute::Test);
-                    pending_test
+                    let attr = rust_attribute(child, source);
+                    pending_test |= matches!(attr, RustAttribute::Test);
+                    pending_test || matches!(attr, RustAttribute::TestConfig)
+                }
+                "inner_attribute_item" if is_rust => {
+                    matches!(rust_attribute(child, source), RustAttribute::TestConfig)
                 }
                 _ => {
                     let before = attributes.take().unwrap_or(hash);
@@ -369,6 +373,31 @@ struct Scope<'a> {
     guards: RustGuards,
 }
 
+// Parentheses and TypeScript assertions leave the runtime initializer intact.
+fn introduces_owner(mut value: Node<'_>) -> bool {
+    loop {
+        match value.kind() {
+            "object" | "class" => return true,
+            "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "type_assertion"
+            | "non_null_expression"
+            | "instantiation_expression" => {
+                // A prefix assertion places type arguments before the expression.
+                let Some(inner) = value
+                    .named_children(&mut value.walk())
+                    .find(|n| !n.is_extra() && n.kind() != "type_arguments")
+                else {
+                    return false;
+                };
+                value = inner;
+            }
+            _ => return false,
+        }
+    }
+}
+
 // Fold only owner names into the path. Hashing a whole class would make
 // one changed method appear to change every other method in the class.
 fn owner_scope(parent: u64, node: Node<'_>, source: &str) -> u64 {
@@ -397,17 +426,13 @@ fn owner_scope(parent: u64, node: Node<'_>, source: &str) -> u64 {
                 .and_then(|param| param.child_by_field_name("type"))
         }),
         "variable_declarator" | "pair" | "field_definition" | "public_field_definition"
-            if field("value").is_some_and(|v| matches!(v.kind(), "object" | "class")) =>
+            if field("value").is_some_and(introduces_owner) =>
         {
             field("name")
                 .or_else(|| field("key"))
                 .or_else(|| field("property"))
         }
-        "assignment_expression"
-            if field("right").is_some_and(|v| matches!(v.kind(), "object" | "class")) =>
-        {
-            field("left")
-        }
+        "assignment_expression" if field("right").is_some_and(introduces_owner) => field("left"),
         _ => None,
     };
     name.map_or(parent, |name| extend(parent, name))
@@ -442,6 +467,7 @@ fn cfg_requires_test(op: &str, args: Node<'_>, source: &str, depth: usize) -> bo
 
 enum RustAttribute {
     Test,
+    TestConfig,
     RuntimeConfig,
     Other,
 }
@@ -467,7 +493,7 @@ fn rust_attribute(item: Node<'_>, source: &str) -> RustAttribute {
             match (name, only_tests) {
                 ("cfg", true) => RustAttribute::Test,
                 // cfg_attr(test, ...) affects test builds but leaves the item available.
-                (_, true) => RustAttribute::Other,
+                (_, true) => RustAttribute::TestConfig,
                 _ => RustAttribute::RuntimeConfig,
             }
         }
@@ -516,7 +542,7 @@ impl RustGuards {
                     &attr.to_le_bytes(),
                 ));
             }
-            RustAttribute::Other => {}
+            RustAttribute::TestConfig | RustAttribute::Other => {}
         }
     }
 }
@@ -761,6 +787,81 @@ mod tests {
             assert_eq!(owners.len(), 2, "{path}");
             assert_ne!(owners[0], owners[1], "{path}");
         }
+    }
+
+    #[test]
+    fn transparent_initializers_preserve_method_owners() {
+        let owners = |path: &str, src: &str| {
+            parse(path, src.as_bytes())
+                .unwrap()
+                .definitions
+                .into_iter()
+                .filter(|d| d.callable)
+                .map(|d| d.owner_hash)
+                .collect::<Vec<_>>()
+        };
+        for (path, source, wrapped) in [
+            ("api.js", "const api = VALUE;", "(/* note */ VALUE)"),
+            (
+                "api.ts",
+                "const api = VALUE;",
+                "(VALUE as const) satisfies Api",
+            ),
+            ("api.ts", "exports.api = VALUE;", "<Api> /* note */ VALUE"),
+            (
+                "api.tsx",
+                "class Client { api = VALUE; }",
+                "(VALUE as Api)!",
+            ),
+            ("api.js", "const clients = { api: VALUE };", "((VALUE))"),
+        ] {
+            let object = "{ connect() {}, query() {} }";
+            let plain = owners(path, &source.replace("VALUE", object));
+            assert_eq!(plain.len(), 2);
+            assert_eq!(
+                plain,
+                owners(
+                    path,
+                    &source.replace("VALUE", &wrapped.replace("VALUE", object))
+                ),
+                "{source} with {wrapped}"
+            );
+        }
+        let plain = owners("api.ts", "const api = class { connect() {} };");
+        assert_eq!(
+            plain,
+            owners("api.ts", "const api = (class { connect() {} }) as Client;")
+        );
+        assert_ne!(
+            plain,
+            owners("api.ts", "const other = (class { connect() {} });")
+        );
+    }
+
+    #[test]
+    fn test_only_cfg_attr_preserves_runtime_statements() {
+        let hash = |attr, call| {
+            let src = format!("fn connect() {{ {attr} let client = {call}(); }}");
+            parse("client.rs", src.as_bytes()).unwrap().definitions[0].body_hash
+        };
+        let plain = hash("", "open");
+        for attr in [
+            "#[cfg_attr(test, allow(unused_variables))]",
+            "#[cfg_attr(all(test, unix), allow(unused_variables))]",
+            "#![cfg_attr(test, allow(unused_variables))]",
+        ] {
+            assert_eq!(plain, hash(attr, "open"), "{attr}");
+            assert_ne!(plain, hash(attr, "close"), "{attr}");
+        }
+        let runtime = "#[cfg_attr(unix, allow(unused_variables))]";
+        assert_ne!(plain, hash(runtime, "open"));
+        assert_eq!(
+            hash(runtime, "open"),
+            hash(
+                "#[cfg_attr(unix, allow(unused_variables))] #[cfg_attr(test, allow(dead_code))]",
+                "open"
+            )
+        );
     }
 
     #[test]
