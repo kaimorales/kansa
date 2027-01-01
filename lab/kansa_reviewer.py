@@ -88,6 +88,7 @@ class KansaOptions(InstalledAgentOptions):
 def _observed_sessions(sessions: list):
     """Count each named session once per model within this invocation."""
     snapshots = {}
+    unidentified = {}
     # Resolve missing IDs in a separate pass so file order cannot affect
     # attribution. Role, parent and depth distinguish unrelated child groups.
     named = {}
@@ -99,6 +100,9 @@ def _observed_sessions(sessions: list):
         if row is None:
             continue
         identity = row[6]
+        if identity is None and row[5] is None:
+            unidentified.setdefault(row[0], []).append(row)
+            continue
         if identity is None:
             group = (row[0], row[5], row[7], row[8])
             matches = named.get(group, set())
@@ -107,6 +111,18 @@ def _observed_sessions(sessions: list):
                 continue
             identity = next(iter(matches), group)
         snapshots.setdefault((identity, row[0]), []).append(row)
+
+    # Without metadata a rollout could be a copy of any session of this
+    # model. Only add it to a unique group, never as a second measurement.
+    by_model = {}
+    for key in snapshots:
+        by_model.setdefault(key[1], []).append(key)
+    for model, rows in unidentified.items():
+        keys = by_model.get(model, [])
+        if not keys:
+            snapshots[(None, model)] = rows
+        elif len(keys) == 1:
+            snapshots[keys[0]].extend(rows)
 
     # Rollout files are unordered. Only use an actual snapshot that covers
     # every observed counter, including uncached inputs. Never add copies.
@@ -154,7 +170,8 @@ def _launch_complete(launch: dict) -> bool:
             seen.add(cur_parent)
             parent = by_id[cur_parent]
             if expected_depth is not None:
-                if parent[8] != expected_depth:
+                # Forks omit depth but still contribute an edge to the root.
+                if parent[8] is not None and parent[8] != expected_depth:
                     return False
                 expected_depth -= 1
             if parent[5] is True:

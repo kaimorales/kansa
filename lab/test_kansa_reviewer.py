@@ -257,6 +257,51 @@ class LocalTask:
 
 
 class SessionTests(unittest.TestCase):
+    def test_metadata_free_copies_do_not_add_same_model_usage(self):
+        from lab.kansa_reviewer import _observed_sessions
+
+        root = ["model", 100, 2, 4, True, True, "root", None, 0]
+        child = ["model", 20, 0, 1, True, False, "child", "root", 1]
+        copy = [*root[:5], None, None, None, None]
+        other = ["another", *copy[1:]]
+        for rows in ([copy, root], [root, copy]):
+            self.assertEqual([r[1] for r in _observed_sessions(rows)], [100])
+        self.assertCountEqual(list(_observed_sessions([root, copy, child, other])), [root, child, other])
+
+    def test_thread_depth_counts_intervening_forks(self):
+        from lab.kansa_reviewer import _launch_complete
+
+        root = ["model", 100, 2, 4, True, True, "root", None, 0]
+        fork = [*root[:5], False, "fork", "root", None]
+        child = [*root[:5], False, "child", "fork", 2]
+
+        def complete(*rows):
+            return _launch_complete(dict(model="model", sessions=list(rows)))
+
+        self.assertTrue(complete(child, fork, root))
+        self.assertFalse(complete(root, fork, [*child[:-1], 1]))
+        self.assertFalse(complete(root, fork, [*child[:-1], 3]))
+        self.assertFalse(complete(root, [*fork[:-2], "child", None], child))
+        self.assertFalse(complete(root, [*fork[:-2], "absent", None], child))
+
+    def test_untagged_start_keeps_pending_context_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sessions = Path(directory) / "sessions"
+            sessions.mkdir()
+            usage = dict(input_tokens=100, cached_input_tokens=2, output_tokens=4)
+            for finish, expected in [("a", True), ("b", False)]:
+                with self.subTest(finish=finish):
+                    events = [
+                        dict(type="session_meta", payload=dict(source="exec", id="root")),
+                        dict(type="turn_context", payload=dict(model="model", turn_id="a")),
+                        dict(type="event_msg", payload=dict(type="task_started")),
+                        dict(type="event_msg", payload=dict(type="token_count", info=dict(total_token_usage=usage))),
+                        dict(type="event_msg", payload=dict(type="task_complete", turn_id=finish)),
+                    ]
+                    (sessions / "rollout-context.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+                    report = subprocess.check_output(["node", ROOT / "lab/codex_usage.cjs"], cwd=directory)
+                    self.assertEqual(json.loads(report)["loose"][0][4], expected)
+
     def test_anonymous_copies_do_not_collapse_distinct_named_children(self):
         from lab.kansa_reviewer import _observed_sessions
 
