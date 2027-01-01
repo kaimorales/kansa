@@ -45,7 +45,7 @@ result = os.environ["RESULT"]
 if result == "log_error" and attempt == 1:
     (home / "invocations").unlink()
     (home / "invocations").mkdir()
-if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model") or (result == "repeat_partial" and attempt == 1) or (
+if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model") or (result in ("repeat_partial", "readonly_meter", "readonly_fail") and attempt == 1) or (
     result == "partial" and model == "gpt-6.2-astra"
 ):
     sessions = home / "sessions" / "2026"
@@ -63,7 +63,10 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
             print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete"))), file=log)
         if result == "truncated" and model == "gpt-6.2-sol":
             print("{", file=log)
-if result == "fail":
+    if result in ("readonly_meter", "readonly_fail") and attempt == 1:
+        (home / "invocations").chmod(0o444)
+        home.chmod(0o500)
+if result == "fail" or (result == "readonly_fail" and attempt == 2):
     sys.exit(1)
 finding = dict(path="order.py", line=1, severity="high", confidence=1.0,
                title="Total", body="Tax omitted", source_line="total = subtotal")
@@ -207,6 +210,29 @@ class ReviewerTests(unittest.TestCase):
         self.assertEqual(json.loads(self.review.read_text())["comments"], [])
         self.assertIsNone(self.context.n_input_tokens)
         self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, 100)
+
+    def test_readonly_meter_does_not_publish_stale_prefix_as_total(self):
+        codex_dir = self.root / "tmp/kansa-review/codex"
+        self.addCleanup(lambda: codex_dir.exists() and codex_dir.chmod(0o700))
+        self.addCleanup(lambda: (codex_dir / "invocations").exists() and (codex_dir / "invocations").chmod(0o600))
+        self.review_task("readonly_meter")
+        self.assertEqual(json.loads(self.review.read_text())["comments"], [])
+        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
+        self.assertIsNone(self.context.n_input_tokens)
+        self.assertIsNone(self.context.n_output_tokens)
+        self.assertIsNone(self.context.n_cache_tokens)
+
+    def test_failed_second_pass_with_readonly_meter_leaves_total_unknown(self):
+        codex_dir = self.root / "tmp/kansa-review/codex"
+        self.addCleanup(lambda: codex_dir.exists() and codex_dir.chmod(0o700))
+        self.addCleanup(lambda: (codex_dir / "invocations").exists() and (codex_dir / "invocations").chmod(0o600))
+        with self.assertRaises(ReviewInfraError):
+            self.review_task("readonly_fail")
+        self.assertFalse(self.review.exists())
+        self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
+        self.assertIsNone(self.context.n_input_tokens)
+        self.assertIsNone(self.context.n_output_tokens)
+        self.assertIsNone(self.context.n_cache_tokens)
 
     def test_complete_json_lines_alone_do_not_prove_completion(self):
         self.review_task("unfinished")

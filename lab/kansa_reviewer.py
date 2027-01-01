@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shlex
 import time
 from collections import Counter
@@ -22,6 +23,21 @@ from lab.validation import unique_fields, validated_comments
 
 BINARY = "/installed-agent/kansa"
 WORK = "/tmp/kansa-review"
+LAUNCH_LINE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+"
+    r"(?:INFO (?:running primary review repo=\"[^\"]*\" pr=\d+ sha=[0-9a-f]+ model=(\S+)|"
+    r"checking proposals against the source candidates=\d+ model=(\S+))|"
+    r"WARN codex flagged possible cybersecurity risk; retrying with neutral framing model=(\S+) attempt=\d+)\s*$"
+)
+
+
+def kansa_launches(stderr: str) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for line in stderr.splitlines():
+        match = LAUNCH_LINE.match(line)
+        if match:
+            counts[next(group for group in match.groups() if group is not None)] += 1
+    return counts
 
 
 class KansaOptions(InstalledAgentOptions):
@@ -33,7 +49,7 @@ class KansaOptions(InstalledAgentOptions):
     @field_validator("judge_model")
     @classmethod
     def explicit_verifier(cls, value: str | None) -> str | None:
-        if value is not None and (value.strip() in ("", "default") or value != value.strip()):
+        if value is not None and (value.strip() in ("", "default") or any(c.isspace() for c in value)):
             raise ValueError("Specify an explicit judge_model or omit it for a single pass")
         return value
 
@@ -73,7 +89,7 @@ class KansaReviewer(BaseInstalledAgent):
 
     def config(self) -> str:
         provider, model = self._parse_model_name(self.model_name or "")
-        if provider != "openai" or not model or model == "default":
+        if provider != "openai" or not model or model == "default" or any(c.isspace() for c in model):
             raise ValueError("Use -m openai/<codex-model> for Kansa")
         config = f"""[github]
 owners = ["benchmark"]
@@ -91,12 +107,17 @@ timeout_secs = 900
             config += f'judge_model = {json.dumps(self.options.judge_model)}\njudge_effort = "high"\n'
         return config
 
-    async def record_usage(self, environment: BaseEnvironment, context: AgentContext) -> None:
+    async def record_usage(
+        self,
+        environment: BaseEnvironment,
+        context: AgentContext,
+        launched: Counter[str] | None,
+    ) -> None:
         # Usage is optional. Never turn missing accounting data into a billable retry.
         try:
             script = Path(__file__).with_name("codex_usage.cjs")
-            await environment.upload_file(script, f"{WORK}/codex/usage.cjs")
-            result = await self.exec_as_agent(environment, "node usage.cjs", cwd=f"{WORK}/codex")
+            await environment.upload_file(script, f"{WORK}/usage.cjs")
+            result = await self.exec_as_agent(environment, f"node {WORK}/usage.cjs", cwd=f"{WORK}/codex")
             usage = {}
             report = json.loads(result.stdout)
             sessions = report["sessions"]
@@ -111,9 +132,16 @@ timeout_secs = 900
                 counts.n_output_tokens += outputs
             if usage:
                 context.model_usage = usage
-            # Repeated launches of the same model need distinct, complete rollouts.
+            # Repeated launches of the same model need distinct, complete rollouts
+            # corroborated by both the wrapper log and Kansa's own launch logs.
             complete = all(row is not None and row[4] for row in sessions)
-            if expected and complete and Counter(row[0] for row in sessions) == Counter(expected):
+            if (
+                launched
+                and expected
+                and complete
+                and Counter(expected) == launched
+                and Counter(row[0] for row in sessions) == launched
+            ):
                 context.n_input_tokens = sum(row.n_input_tokens for row in usage.values())
                 context.n_cache_tokens = sum(row.n_cache_tokens for row in usage.values())
                 context.n_output_tokens = sum(row.n_output_tokens for row in usage.values())
@@ -123,6 +151,7 @@ timeout_secs = 900
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         started = time.monotonic()
         attempted = False
+        launched: Counter[str] | None = None
         try:
             task = task_coordinates(instruction)
             # The PR base tip is for the grader. Kansa checks the tagged merge base.
@@ -144,14 +173,20 @@ timeout_secs = 900
                 await environment.upload_file(path, f"{WORK}/{name}")
 
             attempted = True
-            await self.exec_as_agent(
+            run_result = await self.exec_as_agent(
                 environment,
                 f"""printf '%s\\n' 'web_search = "disabled"' > {WORK}/codex/config.toml && """
                 f'PATH=/installed-agent:"$PATH" {BINARY} --config {WORK}/kansa.toml check --mode standard --base {tag} '
                 f"--repo {shlex.quote(pr['repo'])} --pr-context {WORK}/pr.json --json > {WORK}/decision.json",
                 cwd=REPO_DIR,
-                env={"CODEX_HOME": f"{WORK}/codex", "CODEX_API_KEY": key},
+                env={
+                    "CODEX_HOME": f"{WORK}/codex",
+                    "CODEX_API_KEY": key,
+                    "RUST_LOG": "kansa=info",
+                    "NO_COLOR": "1",
+                },
             )
+            launched = kansa_launches(run_result.stderr or "")
             path = self.logs_dir / "decision.json"
             await environment.download_file(f"{WORK}/decision.json", path)
             decision = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
@@ -161,4 +196,4 @@ timeout_secs = 900
             raise ReviewInfraError(f"Kansa did not produce a usable review: {error}") from error
         finally:
             if attempted:
-                await self.record_usage(environment, context)
+                await self.record_usage(environment, context, launched)

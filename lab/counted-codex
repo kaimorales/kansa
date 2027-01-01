@@ -10,8 +10,10 @@ for arg do
     fi
     previous=$arg
 done
-# A broken meter must never make Harbor retry a review.
-if ! printf '%s\n' "$model" >> "$CODEX_HOME/invocations"; then
-    touch "$CODEX_HOME/incomplete-meter" || true
+# A broken meter must never make Harbor retry a review, nor leave a stale
+# invocation log that looks complete to later accounting.
+if ! printf '%s\n' "$model" >> "$CODEX_HOME/invocations" 2>/dev/null; then
+    rm -f "$CODEX_HOME/invocations" 2>/dev/null || true
+    touch "$CODEX_HOME/incomplete-meter" 2>/dev/null || true
 fi
 exec codex "$@"
