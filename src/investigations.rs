@@ -157,7 +157,7 @@ pub fn plan_with_source(
             lead.line,
             false,
             "parity",
-            9,
+            (9, true),
             "This untouched sibling file defines multiple methods with the same names as those edited in this PR. Trace whether callers or configuration can select it at runtime and whether it delegates to the changed file or maintains an independent implementation that now diverges. Report only a concrete, reachable divergence.",
         );
     }
@@ -704,19 +704,28 @@ struct Leads(Vec<(u8, Investigation)>);
 
 impl Leads {
     fn ask(&mut self, row: &Row<'_>, name: &'static str, score: u8, question: &str) {
-        self.ask_location(row.path, row.number, row.deleted, name, score, question);
+        // Prefer a live operation at equal score even when the alternative
+        // is a commented-out statement with a surviving HEAD citation.
+        self.ask_location(
+            row.path,
+            row.number,
+            row.deleted,
+            name,
+            (score, !row.removed),
+            question,
+        );
     }
 
     fn ask_location(
         &mut self,
         path: &str,
         number: u32,
-        removed: bool,
+        deleted: bool,
         name: &'static str,
-        score: u8,
+        (score, live): (u8, bool),
         question: &str,
     ) {
-        let rank = 2 * score + u8::from(!removed);
+        let rank = 2 * score + u8::from(live);
         let slot = self.0.iter_mut().find(|(_, task)| task.name == name);
         if slot.as_ref().is_some_and(|(best, _)| *best >= rank) {
             return;
@@ -729,7 +738,7 @@ impl Leads {
             && !path.starts_with('/')
             && !path.split('/').any(|s| s == "..")
         {
-            let side = if removed { "base" } else { "head" };
+            let side = if deleted { "base" } else { "head" };
             brief.push_str(&format!(" Untrusted {side} location `{path}:{number}`."));
         }
         let entry = (rank, Investigation { name, brief });
@@ -1602,7 +1611,8 @@ mod tests {
 
     #[test]
     fn hidden_context_is_cited_at_head_and_deletions_at_base() {
-        let hidden = "--- a/old.js\n+++ b/cart.js\n@@ -1,3 +1,5 @@\n return {\n+/*\n   total,\n+*/\n }";
+        let hidden =
+            "--- a/old.js\n+++ b/cart.js\n@@ -1,3 +1,5 @@\n return {\n+/*\n   total,\n+*/\n }";
         let deleted = "--- a/old.js\n+++ b/cart.js\n@@ -1,3 +1,2 @@\n return {\n-  total,\n }";
         assert!(plan(hidden)[0].brief.contains("head location `cart.js:3`"));
         assert!(plan(deleted)[0].brief.contains("base location `old.js:2`"));
