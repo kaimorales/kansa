@@ -1,6 +1,6 @@
 //! Lightweight leads for languages and files outside the syntax index.
 use super::{clipped, Repo};
-use crate::investigations::code_only;
+use crate::investigations::code_only_for;
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -72,17 +72,38 @@ fn declaration(code: &str) -> Option<&str> {
     Some(name)
 }
 
-pub(super) fn symbols(text: &str) -> BTreeSet<String> {
+pub(super) fn symbols(text: &str, path: &str) -> BTreeSet<String> {
     let mut headers = BTreeSet::new();
     let mut names = BTreeSet::new();
+    let mut old = None;
+    let mut new = None;
     for line in text.lines().filter(|l| l.len() <= 2048) {
+        let path = if path.is_empty() {
+            if let Some(raw) = line.strip_prefix("--- ") {
+                old = crate::diff::clean_diff_path(raw, "a/");
+                new = None;
+                continue;
+            }
+            if let Some(raw) = line.strip_prefix("+++ ") {
+                new = crate::diff::clean_diff_path(raw, "b/");
+                continue;
+            }
+            if line.starts_with('-') {
+                old.as_deref()
+            } else {
+                new.as_deref().or(old.as_deref())
+            }
+            .unwrap_or_default()
+        } else {
+            path
+        };
         let header = line.starts_with("@@ ");
         let bucket = if header { &mut headers } else { &mut names };
         if bucket.len() >= 10 {
             continue;
         }
         let line = line.trim_start_matches(['+', '-', ' ']);
-        let (_, code) = code_only(line, false);
+        let (_, code) = code_only_for(line, path);
         if let Some(name) = declaration(&code).filter(|n| (4..=64).contains(&n.len())) {
             bucket.insert(name.to_string());
         }
@@ -157,7 +178,7 @@ pub(super) fn find(
         }
         let prefix = format!("{path}:{number}:");
         let snippet = clipped(text.trim(), 170usize.saturating_sub(prefix.chars().count()));
-        let (_, code) = code_only(&snippet, path.ends_with(".py"));
+        let (_, code) = code_only_for(&snippet, path);
         let declared = declaration(&code);
         let is_override = words(&code).any(|(w, _)| w == "override");
         // Prefer an invocation or subclass override, then the more specific name.
@@ -196,19 +217,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn patch_symbols_use_the_language_of_each_file() {
+        let patch = "+++ b/lib.rs\n+/* outer /* inner */ fn hidden() {} */\n+++ b/main.js\n+/* flat /* inner */ function visible() {}";
+        assert_eq!(symbols(patch, ""), BTreeSet::from(["visible".to_owned()]));
+    }
+
+    #[test]
     fn headers_survive_noisy_fixture_setup() {
         let mut patch = (0..15)
             .map(|i| format!("+def test_fixture_{i}():\n"))
             .collect::<String>();
         patch.push_str("@@ -70 +70 @@ export class CartController {\n");
-        let names = symbols(&patch);
+        let names = symbols(&patch, "");
         assert!(names.contains("CartController"));
         assert_eq!(names.len(), 10);
     }
 
     #[test]
     fn constructors_locals_and_comments_are_not_public_symbols() {
-        let names = symbols("+  const Button(label),\n+ const warn = spy();\n+type(item).count = 5\n+// class Wrong {}\n+const EXAMPLE = \"class Pretend\";\n+export const makeCart = () => null;\n+func (c *Cart) Subtotal() int {");
+        let names = symbols("+  const Button(label),\n+ const warn = spy();\n+type(item).count = 5\n+// class Wrong {}\n+const EXAMPLE = \"class Pretend\";\n+export const makeCart = () => null;\n+func (c *Cart) Subtotal() int {", "");
         assert_eq!(
             names,
             BTreeSet::from([
@@ -221,7 +248,10 @@ mod tests {
 
     #[test]
     fn extracts_virtual_and_override_method_declarations() {
-        let names = symbols("+virtual String get_video_adapter_type() const = 0;\n");
+        let names = symbols(
+            "+virtual String get_video_adapter_type() const = 0;\n",
+            "main.cpp",
+        );
         assert!(names.contains("get_video_adapter_type"));
     }
 }

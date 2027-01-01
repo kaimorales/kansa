@@ -465,13 +465,13 @@ pub fn inspect(
         if let Some(ci) = manifests::find(&git, patch, paths) {
             lines.push(ci);
         }
-        names = symbols(patch);
+        names = symbols(patch, "");
     } else {
         for path in targets.iter().take(3) {
             let file = git
                 .read(&["show", &format!("HEAD:{path}")])
                 .context("Expected a tracked file relative to the repository root")?;
-            names.extend(symbols(&file));
+            names.extend(symbols(&file, path));
         }
     }
     let refs = references::find(&git, &targets, &names)?;
@@ -484,7 +484,10 @@ pub fn inspect(
 
 #[test]
 fn finds_function_names_in_diff_hunk_headers() {
-    let names = symbols("@@ -4 +5 @@ async fn load_invoice(key: Key)\n-def take(pending):");
+    let names = symbols(
+        "@@ -4 +5 @@ async fn load_invoice(key: Key)\n-def take(pending):",
+        "",
+    );
     assert!(names.contains("load_invoice") && names.contains("take"));
 }
 

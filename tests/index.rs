@@ -913,6 +913,32 @@ fn caller_search_reaches_code_past_large_changelogs_and_literal_matches() {
 }
 
 #[test]
+fn nested_rust_comments_do_not_report_references() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let cache = tempfile::tempdir().unwrap();
+    git(root, &["init", "-b", "main"]);
+    fs::write(root.join("lib.rs"), "fn helper() {}\n").unwrap();
+    fs::write(
+        root.join("client.rs"),
+        "/* outer /* inner */ helper(); */\nfn run() { helper(); }\n",
+    )
+    .unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "Initial helpers"]);
+    git(root, &["switch", "-c", "topic"]);
+    fs::write(root.join("lib.rs"), "fn helper() { run(); }\n").unwrap();
+    git(root, &["commit", "-am", "Adjust helper"]);
+    let evidence = explain(root, cache.path(), "syntax_index=false");
+    let refs = evidence
+        .split_once("Possible callers and tests at the reviewed commit\n")
+        .unwrap()
+        .1;
+    assert!(refs.contains("client.rs:2:"), "{refs}");
+    assert!(!refs.contains("client.rs:1:"), "{refs}");
+}
+
+#[test]
 fn references_cross_js_extensions_and_keep_the_committed_call_over_imports() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

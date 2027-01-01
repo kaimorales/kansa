@@ -53,6 +53,8 @@ pub struct Definition {
     pub callable: bool,
     pub nested: bool,
     pub test_only: bool,
+    /// Enclosing named scopes for comparing this file with its base revision.
+    pub owner_hash: u64,
     pub body_hash: u64,
 }
 
@@ -214,8 +216,8 @@ fn hash_bytes(mut state: u64, bytes: &[u8]) -> u64 {
     state ^ 0xff
 }
 
-// Comment- and whitespace-free AST fingerprint for one non-nested callable.
-fn callable_hash(root: Node<'_>, source: &str) -> u64 {
+// Comment- and whitespace-free AST fingerprint for a callable or owner name.
+fn syntax_hash(root: Node<'_>, source: &str) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
     let mut cursor = root.walk();
     let mut depth = 0usize;
@@ -347,9 +349,51 @@ fn call_end(mut node: Node<'_>) -> u32 {
 
 #[derive(Clone, Copy, Default)]
 struct Scope<'a> {
+    owner_hash: u64,
     caller: Option<&'a str>,
     in_callable: bool,
     test_only: bool,
+}
+
+// Fold only owner names into the path. Hashing a whole class would make
+// one changed method appear to change every other method in the class.
+fn owner_scope(parent: u64, node: Node<'_>, source: &str) -> u64 {
+    let extend = |scope, name| hash_bytes(scope, &syntax_hash(name, source).to_le_bytes());
+    let field = |key| node.child_by_field_name(key);
+    let name = match node.kind() {
+        "class"
+        | "class_declaration"
+        | "abstract_class_declaration"
+        | "class_definition"
+        | "interface_declaration"
+        | "internal_module"
+        | "module"
+        | "mod_item"
+        | "trait_item"
+        | "struct_item"
+        | "type_spec" => field("name"),
+        "impl_item" => {
+            let scope = field("trait").map_or(parent, |t| extend(parent, t));
+            return field("type").map_or(scope, |ty| extend(scope, ty));
+        }
+        "method_declaration" => field("receiver")
+            .and_then(|params| params.named_child(0))
+            .and_then(|param| param.child_by_field_name("type")),
+        "variable_declarator" | "pair" | "field_definition" | "public_field_definition"
+            if field("value").is_some_and(|v| matches!(v.kind(), "object" | "class")) =>
+        {
+            field("name")
+                .or_else(|| field("key"))
+                .or_else(|| field("property"))
+        }
+        "assignment_expression"
+            if field("right").is_some_and(|v| matches!(v.kind(), "object" | "class")) =>
+        {
+            field("left")
+        }
+        _ => None,
+    };
+    name.map_or(parent, |name| extend(parent, name))
 }
 
 // Tree-sitter keeps nested parentheses and literals in separate nodes, so
@@ -415,6 +459,7 @@ impl Facts {
         depth: usize,
     ) {
         let Scope {
+            owner_hash,
             caller,
             in_callable,
             test_only,
@@ -507,6 +552,11 @@ impl Facts {
                 self.members.push(access);
             }
         }
+        let owner_hash = if in_callable {
+            owner_hash
+        } else {
+            owner_scope(owner_hash, node, source)
+        };
         let declared = definition(node, caller.is_none());
         let declared_node = declared.map(|(n, _)| n);
         let mut next_caller = caller;
@@ -539,6 +589,7 @@ impl Facts {
                         callable,
                         nested: in_callable,
                         test_only,
+                        owner_hash,
                         body_hash: if callable && !in_callable {
                             let hash_node = if kind == "function_definition" {
                                 node.parent()
@@ -547,7 +598,7 @@ impl Facts {
                             } else {
                                 node
                             };
-                            callable_hash(hash_node, source)
+                            syntax_hash(hash_node, source)
                         } else {
                             0
                         },
@@ -569,6 +620,7 @@ impl Facts {
                     "line_comment" | "block_comment" => {}
                     _ => {
                         let child_scope = Scope {
+                            owner_hash,
                             caller: next_caller,
                             in_callable: next_in_callable,
                             test_only: scope_test || pending_test,
@@ -606,6 +658,22 @@ mod tests {
             .filter(|r| r.call)
             .map(|r| (r.name.as_str(), r.line, r.caller.as_deref()))
             .collect()
+    }
+
+    #[test]
+    fn callable_owners_distinguish_named_scopes_and_receivers() {
+        for (path, source) in [
+            ("client.js", "const live = { connect() {} }; const sandbox = { connect() {} };"),
+            ("client.ts", "namespace Live { class Client { connect() {} } } namespace Sandbox { class Client { connect() {} } }"),
+            ("client.rs", "impl Live { fn connect() {} } impl Sandbox { fn connect() {} }"),
+            ("client.go", "package client\nfunc (x *Live) connect() {}\nfunc (x *Sandbox) connect() {}"),
+            ("client.py", "class Live:\n    def connect(self): pass\nclass Sandbox:\n    def connect(self): pass\n"),
+        ] {
+            let facts = parse(path, source.as_bytes()).unwrap();
+            let owners: Vec<_> = facts.definitions.iter().filter(|d| d.name == "connect").map(|d| d.owner_hash).collect();
+            assert_eq!(owners.len(), 2, "{path}");
+            assert_ne!(owners[0], owners[1], "{path}");
+        }
     }
 
     #[test]

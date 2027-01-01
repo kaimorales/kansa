@@ -2,7 +2,7 @@
 //! object can be correct when the receiving code assumes ownership.
 use super::Repo;
 use crate::diff::DiffMap;
-use crate::investigations::code_only;
+use crate::investigations::CodeMask;
 use std::time::{Duration, Instant};
 
 fn constructor(line: &str) -> Option<&str> {
@@ -97,6 +97,14 @@ fn precedent(lines: &[String], edits: &[u32], name: &str) -> Option<Vec<(usize, 
     (sites.len() >= 3).then_some(sites)
 }
 
+fn code_lines(source: &str, path: &str) -> Vec<String> {
+    let mut mask = CodeMask::new(path);
+    source
+        .lines()
+        .map(|line| mask.line(line.trim()).1)
+        .collect()
+}
+
 pub(super) fn inspect(git: &Repo<'_>, patch: &DiffMap) -> Option<String> {
     let start = Instant::now();
     let mut budget = 4;
@@ -139,10 +147,7 @@ pub(super) fn inspect(git: &Repo<'_>, patch: &DiffMap) -> Option<String> {
         if source.contains('\0') || source.lines().any(|line| line.len() > 2048) {
             continue;
         }
-        let lines: Vec<_> = source
-            .lines()
-            .map(|line| code_only(line.trim(), path.ends_with(".py")).1)
-            .collect();
+        let lines = code_lines(&source, path);
         for (line, name) in candidates {
             if lines
                 .get(line.saturating_sub(1) as usize)
@@ -178,8 +183,21 @@ mod tests {
     use super::*;
 
     fn check(text: &str, edits: &[u32]) -> Option<Vec<(usize, usize)>> {
-        let lines: Vec<_> = text.lines().map(|s| code_only(s.trim(), false).1).collect();
+        let lines = code_lines(text, "main.dart");
         precedent(&lines, edits, "Channel")
+    }
+
+    #[test]
+    fn nested_dart_comments_are_not_cleanup_sites() {
+        let source =
+            "a = Channel();\na.close();\nb = Channel();\nb.close();\nc = Channel();\nc.close();";
+        assert!(check(source, &[]).is_some());
+        for comment in [
+            "/* outer /* inner */ b.close(); */",
+            "/* outer\n/* inner */ b.close();\n*/",
+        ] {
+            assert!(check(&source.replace("b.close();", comment), &[]).is_none());
+        }
     }
 
     #[test]

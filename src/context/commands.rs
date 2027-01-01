@@ -1,7 +1,7 @@
 //! A command example that gains an option can leave callers behind in another
 //! language. Look for exact, bare invocations, never execute the command.
 use super::Repo;
-use crate::investigations::code_only;
+use crate::investigations::code_only_for;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
@@ -102,7 +102,7 @@ pub(super) fn find(git: &Repo<'_>, diff: &str, paths: &[String]) -> Option<Strin
         let matched = if shell {
             text == bare
         } else {
-            let (statement, code) = code_only(text, path.ends_with(".py"));
+            let (statement, code) = code_only_for(text, path);
             let call = wrappers.iter().any(|w| {
                 statement
                     .strip_suffix(';')

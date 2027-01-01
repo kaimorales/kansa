@@ -185,7 +185,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v12:{}:{}", self.grammar, self.oid)
+        format!("v13:{}:{}", self.grammar, self.oid)
     }
 }
 pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, usize)>>;
@@ -447,7 +447,7 @@ fn file_basename(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, f)| f)
 }
 
-fn is_non_runtime(path: &str) -> bool {
+pub(crate) fn is_non_runtime(path: &str) -> bool {
     if contracts::is_test(path)
         || !crate::investigations::production(path)
         || path
@@ -500,11 +500,16 @@ fn runtime_callable(d: &syntax::Definition) -> bool {
     d.callable && !d.nested && !d.test_only && d.name.len() >= 4 && !is_generic_symbol(&d.name)
 }
 
-fn callable_hashes(facts: &Facts) -> BTreeMap<&str, Vec<u64>> {
-    let mut map = BTreeMap::<&str, Vec<u64>>::new();
+// Compare revisions within each owner, but match siblings by bare name.
+type CallableHashes<'a> = BTreeMap<&'a str, Vec<(u64, u64)>>;
+
+fn callable_hashes(facts: &Facts) -> CallableHashes<'_> {
+    let mut map = CallableHashes::new();
     for d in &facts.definitions {
         if runtime_callable(d) {
-            map.entry(d.name.as_str()).or_default().push(d.body_hash);
+            map.entry(d.name.as_str())
+                .or_default()
+                .push((d.owner_hash, d.body_hash));
         }
     }
     for hashes in map.values_mut() {
@@ -513,10 +518,7 @@ fn callable_hashes(facts: &Facts) -> BTreeMap<&str, Vec<u64>> {
     map
 }
 
-fn changed_names<'a>(
-    side: &BTreeMap<&'a str, Vec<u64>>,
-    other: &BTreeMap<&str, Vec<u64>>,
-) -> BTreeSet<&'a str> {
+fn changed_names<'a>(side: &CallableHashes<'a>, other: &CallableHashes<'_>) -> BTreeSet<&'a str> {
     side.iter()
         .filter_map(|(&name, hashes)| {
             // Consume matches one at a time in sorted order. An extra copy
@@ -837,38 +839,53 @@ fn base_paths<'a>(
     heads: &[File],
     compare_base: bool,
 ) -> Vec<&'a str> {
-    let runtime_heads: BTreeSet<_> = heads
+    let runtime_heads: BTreeMap<_, _> = heads
         .iter()
-        .map(|f| f.path.as_str())
-        .filter(|path| !is_non_runtime(path))
+        .filter(|f| !is_non_runtime(&f.path))
+        .map(|f| (f.path.as_str(), f.grammar))
         .collect();
-    let mut seen = BTreeSet::new();
-    let mut selected = Vec::new();
-    // Preserve removal priority and patch order within each runtime tier.
-    // Only compare_base needs insertion sites without a usable HEAD file.
-    for runtime in [true, false] {
-        let removals = paths
+
+    // Removed definitions and their callers take precedence over every
+    // insertion. Include the base side of renames into runtime paths.
+    let removals = paths
+        .iter()
+        .map(String::as_str)
+        .filter(|&path| diff.removed.contains_key(path));
+    let runtime_removals = removals.clone().filter(|path| !is_non_runtime(path)).chain(
+        paths
             .iter()
-            .map(String::as_str)
-            .filter(|path| diff.removed.contains_key(*path) && is_non_runtime(path) != runtime);
-        let mapped = paths
-            .iter()
-            .filter(|path| runtime_heads.contains(path.as_str()) == runtime)
+            .filter(|path| runtime_heads.contains_key(path.as_str()))
             .map(|path| diff.previous_path(path))
-            .filter(|prev| {
-                diff.removed.contains_key(*prev)
-                    || (runtime || compare_base) && diff.insertion_sites.contains_key(*prev)
-            });
-        for prev in removals.chain(mapped) {
-            if indexable_path(prev) && syntax::language(prev).is_some() && seen.insert(prev) {
-                selected.push(prev);
-                if selected.len() == 64 {
-                    return selected;
-                }
-            }
-        }
-    }
-    selected
+            .filter(|&prev| diff.removed.contains_key(prev)),
+    );
+    let production_removals = removals
+        .clone()
+        .filter(|path| crate::investigations::production(path));
+
+    // Parity requires a comparable HEAD grammar. Prior-source evidence
+    // can still use the other base blobs, even for oversized HEAD files.
+    let parity = paths.iter().filter_map(|path| {
+        let grammar = runtime_heads.get(path.as_str())?;
+        let prev = diff.previous_path(path);
+        (diff.insertion_sites.contains_key(prev) && syntax::language(prev) == Some(*grammar))
+            .then_some(prev)
+    });
+    let prior = paths
+        .iter()
+        .map(String::as_str)
+        .filter(|&prev| compare_base && diff.insertion_sites.contains_key(prev));
+
+    let mut seen = BTreeSet::new();
+    runtime_removals
+        .chain(production_removals)
+        .chain(removals)
+        .chain(parity)
+        .chain(prior)
+        .filter(|&prev| {
+            seen.insert(prev) && indexable_path(prev) && syntax::language(prev).is_some()
+        })
+        .take(64)
+        .collect()
 }
 
 pub fn inspect(
@@ -1164,18 +1181,31 @@ pub fn inspect(
     if let Some((diff, _)) = patch {
         stats.siblings = find_siblings(&files, &facts, heads, base_end, &changed, diff, git.start);
     }
-    for lead in &stats.siblings {
-        text.push(format!(
-            "HEAD {}:{}  parallel definitions ({}) also edited in {}",
-            lead.path,
-            lead.line,
-            lead.shared.join(", "),
-            lead.source
-        ));
-    }
-    if !text.is_empty() {
-        stats.text=format!("Tree-sitter symbol leads (possible matches only, verify scope and guards). {} files analyzed, {} skipped by budget or parser.\n{}",
-            stats.parsed+stats.reused,stats.skipped,text.join("\n").chars().take(3400).collect::<String>());
+    if !text.is_empty() || !stats.siblings.is_empty() {
+        stats.text = format!(
+            "Tree-sitter symbol leads (possible matches only, verify scope and guards). {} files analyzed, {} skipped by budget or parser.",
+            stats.parsed + stats.reused, stats.skipped
+        );
+        // At most two sibling rows (two 400-byte paths and four 128-byte
+        // names each) fit in full before the lower-priority symbol rows.
+        let siblings = stats.siblings.iter().map(|lead| {
+            format!(
+                "HEAD {}:{}  parallel definitions ({}) also edited in {}",
+                lead.path,
+                lead.line,
+                lead.shared.join(", "),
+                lead.source
+            )
+        });
+        let mut remaining = 3400 - stats.text.chars().count();
+        for row in siblings.chain(text) {
+            let len = 1 + row.chars().count();
+            if len <= remaining {
+                stats.text.push('\n');
+                stats.text.push_str(&row);
+                remaining -= len;
+            }
+        }
     }
     if let Some((revision, diff)) = ancestor {
         match prior_source(
@@ -1515,6 +1545,118 @@ mod tests {
         );
     }
 
+    fn inspect_last_commit(dir: &Path, diff: &DiffMap) -> Evidence {
+        let cache = tempfile::tempdir().unwrap();
+        inspect(
+            "git",
+            dir,
+            cache.path(),
+            diff.changed_files(),
+            Some((diff, "HEAD^")),
+            false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn production_removals_survive_a_full_budget_of_runtime_insertions() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        git(dir, &["init", "-b", "main"]);
+        fs::create_dir(dir.join("billing")).unwrap();
+        let types = dir.join("billing/types.py");
+        fs::write(&types, "def as_cents(n): return n * 100\n").unwrap();
+        fs::write(
+            dir.join("billing/cart.py"),
+            "def total(n): return as_cents(n)\n",
+        )
+        .unwrap();
+        for i in 0..64 {
+            fs::write(dir.join(format!("a{i}.py")), "run()\n").unwrap();
+        }
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "Initial billing"]);
+        fs::remove_file(types).unwrap();
+        for i in 0..64 {
+            fs::write(dir.join(format!("a{i}.py")), "run()\ntrace()\n").unwrap();
+        }
+        git(dir, &["commit", "-am", "Remove conversion and add tracing"]);
+        let diff = DiffMap::parse(&git(dir, &["diff", "HEAD^", "HEAD"]));
+        assert_eq!(diff.insertion_sites.len(), 64);
+        let text = inspect_last_commit(dir, &diff).text;
+        assert!(text.contains("base billing/types.py:1 as_cents"), "{text}");
+        assert!(text.contains("total → as_cents"), "{text}");
+    }
+
+    #[test]
+    fn cross_grammar_renames_do_not_consume_parity_lookups() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        git(dir, &["init", "-b", "main"]);
+        fs::create_dir_all(dir.join("z/native")).unwrap();
+        let client = "function connect() {\n}\nfunction query() {\n}\n";
+        for path in ["z/client.js", "z/native/client.js"] {
+            fs::write(dir.join(path), client).unwrap();
+        }
+        let original = |i| format!("export const originalValue = {i};\n");
+        for i in 0..64 {
+            fs::write(dir.join(format!("a{i}.js")), original(i)).unwrap();
+        }
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "Initial clients"]);
+        for i in 0..64 {
+            fs::remove_file(dir.join(format!("a{i}.js"))).unwrap();
+            fs::write(dir.join(format!("a{i}.ts")), original(i) + "trace();\n").unwrap();
+        }
+        fs::write(
+            dir.join("z/client.js"),
+            client.replace("{\n", "{\n  trace();\n"),
+        )
+        .unwrap();
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-m", "Migrate and trace"]);
+        let diff = DiffMap::parse(&git(dir, &["diff", "-M", "HEAD^", "HEAD"]));
+        assert!(diff.removed.is_empty());
+        assert_eq!(diff.insertion_sites.len(), 65);
+        for i in 0..64 {
+            assert_eq!(diff.previous_path(&format!("a{i}.ts")), format!("a{i}.js"));
+        }
+        let ev = inspect_last_commit(dir, &diff);
+        assert_eq!(ev.parsed + ev.reused, 67); // 65 heads, one base and one sibling.
+        assert_eq!(ev.siblings[0].path, "z/native/client.js");
+        assert_eq!(ev.siblings[0].shared, ["connect", "query"]);
+    }
+
+    #[test]
+    fn long_anchors_cannot_clip_sibling_locations_or_names() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        git(dir, &["init", "-b", "main"]);
+        let parent = format!("{}/{}", "a".repeat(135), "b".repeat(138));
+        fs::create_dir_all(dir.join(&parent).join("native")).unwrap();
+        let src = dir.join(&parent).join("client.js");
+        let sibling = format!("{parent}/native/client.js");
+        let shared = "function connect() {}\nfunction query() {}\n";
+        let client = (0..10).fold(shared.to_owned(), |s, i| {
+            s + &format!("function method{i}() {{}}\n")
+        });
+        fs::write(&src, &client).unwrap();
+        fs::write(dir.join(&sibling), shared).unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "Initial clients"]);
+        fs::write(src, client.replace("{}", "{ trace(); }")).unwrap();
+        git(dir, &["commit", "-am", "Trace twelve methods"]);
+        let diff = DiffMap::parse(&git(dir, &["diff", "HEAD^", "HEAD"]));
+        let text = inspect_last_commit(dir, &diff).text;
+        assert!(text.chars().count() <= 3400, "{text}");
+        assert!(
+            text.contains(&format!(
+                "HEAD {sibling}:1  parallel definitions (connect, query)"
+            )),
+            "{text}"
+        );
+    }
+
     #[test]
     fn ignored_insertions_leave_room_for_eligible_base_files() {
         check_base_budget("dist", true, "src/client.js", "src/native/client.js");
@@ -1628,7 +1770,7 @@ mod tests {
         diff: &DiffMap,
     ) -> Vec<SiblingLead> {
         let src = format!("client.{ext}");
-        let sib = format!("native.{ext}");
+        let sib = format!("native/client.{ext}");
         let file = |path: &str, text: &str| File {
             path: path.into(),
             oid: String::new(),
@@ -1694,18 +1836,33 @@ mod tests {
 
     #[test]
     fn changed_names_consumes_each_matching_hash_once() {
-        let before = BTreeMap::from([("fetchUser", vec![1, 2, 2, 3])]);
-        let after = BTreeMap::from([("fetchUser", vec![2, 3])]);
+        let before = BTreeMap::from([("fetchUser", vec![(0, 1), (0, 2), (0, 2), (0, 3)])]);
+        let after = BTreeMap::from([("fetchUser", vec![(0, 2), (0, 3)])]);
         assert_eq!(
             changed_names(&before, &after),
             BTreeSet::from(["fetchUser"])
         );
         assert!(changed_names(&after, &before).is_empty());
-        let fewer = BTreeMap::from([("fetchUser", vec![1, 2, 3])]);
+        let fewer = BTreeMap::from([("fetchUser", vec![(0, 1), (0, 2), (0, 3)])]);
         assert_eq!(
             changed_names(&before, &fewer),
             BTreeSet::from(["fetchUser"])
         );
+    }
+
+    #[test]
+    fn swapping_method_bodies_between_owners_counts_as_two_edits() {
+        let source = |live, sandbox| {
+            format!(
+                "class Live {{ connect() {{ return {live}; }} query() {{ return {live}; }} }}
+             class Sandbox {{ connect() {{ return {sandbox}; }} query() {{ return {sandbox}; }} }}"
+            )
+        };
+        let old = source(1, 2);
+        let head = source(2, 1);
+        let sibling = "class Native { connect() {} query() {} }";
+        let leads = sibling_leads("js", Some(&old), &head, sibling, &DiffMap::default());
+        assert_eq!(leads[0].shared, ["connect", "query"]);
     }
 
     #[test]

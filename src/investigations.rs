@@ -24,6 +24,9 @@ pub fn plan(diff: &str, calls: &DirectCalls, siblings: &[SiblingLead]) -> Vec<In
         } else if let Some(mut hunk) = Hunk::parse(line) {
             let path = new.as_deref().or(old.as_deref()).filter(|p| production(p));
             let mut rows = Vec::new();
+            let old_path = old.as_deref().or(path).unwrap_or_default();
+            let mut old_mask = CodeMask::new(old_path);
+            let mut new_mask = CodeMask::new(path.unwrap_or_default());
             while !hunk.done() {
                 let Some(raw) = lines.next() else { break };
                 if raw.starts_with(r"\ No newline") {
@@ -37,24 +40,25 @@ pub fn plan(diff: &str, calls: &DirectCalls, siblings: &[SiblingLead]) -> Vec<In
                 let Some(source) = raw.get(1..) else {
                     continue;
                 };
-                let text = source.trim();
-                if text.is_empty() || text.len() > 1000 {
-                    continue;
-                }
-                let path = if removed {
-                    old.as_deref().unwrap_or(path)
+                let input = source.trim();
+                let added = raw.starts_with('+');
+                // Context advances both revisions, even across a language rename.
+                let (path, (text, code)) = if removed {
+                    (old_path, old_mask.line(input))
                 } else {
-                    path
+                    if !added {
+                        old_mask.line(input);
+                    }
+                    (path, new_mask.line(input))
                 };
-                let (text, code) = code_only_for(text, path);
-                if !code.is_empty() {
+                if !code.is_empty() && input.len() <= 1000 {
                     rows.push(Row {
                         // The returned slice can start after indentation and a block comment.
                         column: text.as_ptr().addr() - source.as_ptr().addr(),
                         path,
                         number,
                         removed,
-                        changed: removed || raw.starts_with('+'),
+                        changed: removed || added,
                         text,
                         words: words(&code),
                         code,
@@ -66,10 +70,9 @@ pub fn plan(diff: &str, calls: &DirectCalls, siblings: &[SiblingLead]) -> Vec<In
             }
         }
     }
-    if let Some(lead) = siblings
-        .iter()
-        .find(|lead| production(&lead.path) && production(&lead.source))
-    {
+    if let Some(lead) = siblings.iter().find(|lead| {
+        !crate::index::is_non_runtime(&lead.path) && !crate::index::is_non_runtime(&lead.source)
+    }) {
         leads.ask_location(
             &lead.path,
             lead.line,
@@ -106,7 +109,6 @@ pub(crate) fn production(path: &str) -> bool {
         "hpp", "dart", "sql", "ex", "scala",
     ];
     SOURCE.contains(&ext)
-        && !(matches!(ext, "ts" | "mts" | "cts") && name.ends_with(".d"))
         && !name
             .split('/')
             .any(|part| IGNORE.contains(&part) || part.starts_with("test_"))
@@ -128,127 +130,178 @@ enum BlockComments {
 }
 
 fn comment_style(path: &str) -> (HashComments, bool, BlockComments) {
-    let ext = path
-        .rsplit_once('.')
-        .map_or("", |(_, e)| e)
-        .to_ascii_lowercase();
-    let hash = match ext.as_str() {
-        "py" | "pyw" | "rb" | "ex" | "php" => HashComments::Always,
+    let base = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let ext = base.rsplit_once('.').map_or("", |(_, e)| e);
+    if matches!(
+        ext,
+        "py" | "pyi"
+            | "pyw"
+            | "rb"
+            | "ex"
+            | "exs"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "yaml"
+            | "yml"
+            | "mk"
+            | "dockerfile"
+    ) || matches!(base.split('.').next(), Some("makefile" | "dockerfile"))
+    {
+        return (HashComments::Always, false, BlockComments::None);
+    }
+    let hash = match ext {
+        "php" => HashComments::Always,
         "sql" => HashComments::Sql,
+        _ if path.is_empty() => HashComments::Always, // Mixed-language patch without a path.
         _ => HashComments::Never,
     };
-    let line_slash = !matches!(ext.as_str(), "py" | "pyw" | "rb" | "ex" | "sql" | "html");
-    let blocks = match ext.as_str() {
-        "py" | "pyw" | "rb" | "ex" | "html" => BlockComments::None,
+    let line_slash = !matches!(ext, "sql" | "html");
+    let blocks = match ext {
+        "html" => BlockComments::None,
         "rs" | "kt" | "swift" | "scala" | "dart" => BlockComments::Nested,
         _ => BlockComments::Flat,
     };
     (hash, line_slash, blocks)
 }
 
-// Mask literal contents and comments before matching. No patch text except a
-// bounded, plain relative location goes into the specialist's instructions.
-pub(crate) fn code_only(text: &str, python: bool) -> (&str, String) {
-    let blocks = if python {
-        BlockComments::None
-    } else {
-        BlockComments::Flat
-    };
-    code_only_styled(text, HashComments::Always, !python, blocks)
+pub(crate) fn code_only_for<'a>(text: &'a str, path: &str) -> (&'a str, String) {
+    CodeMask::new(path).line(text)
 }
 
-fn code_only_for<'a>(text: &'a str, path: &str) -> (&'a str, String) {
-    let (hash, line_slash, blocks) = comment_style(path);
-    code_only_styled(text, hash, line_slash, blocks)
-}
-
-// A leading '*' may continue a comment that started before this patch line.
-// Return a slice of the original line so call columns remain byte-accurate.
-fn after_block_comment<'a>(text: &'a str, blocks: &BlockComments) -> Option<&'a str> {
-    let body = text.strip_prefix("/*").unwrap_or(text);
-    if !matches!(blocks, BlockComments::Nested) {
-        return body.split_once("*/").map(|(_, rest)| rest);
+// MySQL comments may start with a word. Only preserve SQL Server temp
+// tables in identifier positions, and PostgreSQL JSON operators.
+fn sql_hash_comment(prefix: &str, suffix: &str) -> bool {
+    if suffix.starts_with(['>', '-']) {
+        return false;
     }
-    let mut depth = 1;
-    let mut i = 0;
-    while let Some(pair) = body.as_bytes().get(i..i + 2) {
-        match pair {
-            b"/*" => depth += 1,
-            b"*/" => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&body[i + 2..]);
+    let name = suffix.strip_prefix('#').unwrap_or(suffix);
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        || name
+            .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            .starts_with(':')
+    {
+        return true;
+    }
+    let prefix = prefix.trim_end();
+    let keyword = prefix
+        .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or_default();
+    !prefix.ends_with([',', '('])
+        && !matches!(
+            keyword.to_ascii_lowercase().as_str(),
+            "table"
+                | "from"
+                | "join"
+                | "into"
+                | "update"
+                | "delete"
+                | "truncate"
+                | "merge"
+                | "exists"
+                | "on"
+                | "as"
+                | "drop"
+                | "alter"
+                | "create"
+        )
+}
+
+pub(crate) struct CodeMask {
+    style: (HashComments, bool, BlockComments),
+    depth: usize,
+}
+
+impl CodeMask {
+    pub(crate) fn new(path: &str) -> Self {
+        Self {
+            style: comment_style(path),
+            depth: 0,
+        }
+    }
+
+    // Keep the source slice for byte-accurate call columns. Only real block
+    // openers persist across lines, not a guessed continuation at a hunk edge.
+    pub(crate) fn line<'a>(&mut self, text: &'a str) -> (&'a str, String) {
+        let (hash, line_slash, blocks) = &self.style;
+        let block_slash = !matches!(blocks, BlockComments::None);
+        let text = text.trim_start();
+        let mut continuation = block_slash
+            && self.depth == 0
+            && (text == "*" || text.starts_with("* ") || text.starts_with("*/"));
+        if continuation {
+            self.depth = 1;
+        }
+        let mut code = String::new();
+        let mut chars = text.char_indices().peekable();
+        let mut start = None;
+        let mut end = 0;
+        while let Some((i, c)) = chars.next() {
+            let rest = &text[i..];
+            if self.depth > 0 {
+                if rest.starts_with("*/") {
+                    self.depth -= 1;
+                    continuation &= self.depth > 0;
+                    chars.next();
+                } else if matches!(blocks, BlockComments::Nested) && rest.starts_with("/*") {
+                    self.depth += 1;
+                    chars.next();
                 }
-            }
-            _ => {
-                i += 1;
                 continue;
             }
-        }
-        i += 2;
-    }
-    None
-}
-
-fn code_only_styled(
-    text: &str,
-    hash: HashComments,
-    line_slash: bool,
-    blocks: BlockComments,
-) -> (&str, String) {
-    let block_slash = !matches!(blocks, BlockComments::None);
-    let mut text = text.trim_start();
-    while block_slash && (text == "*" || ["* ", "*/", "/*"].iter().any(|s| text.starts_with(s))) {
-        let Some(rest) = after_block_comment(text, &blocks) else {
-            return ("", String::new());
-        };
-        text = rest.trim_start();
-    }
-    if ["-- ", "<!--"].iter().any(|s| text.starts_with(s)) {
-        return ("", String::new());
-    }
-    let mut code = String::new();
-    let mut chars = text.char_indices().peekable();
-    let mut end = text.len();
-    while let Some((i, c)) = chars.next() {
-        // MySQL hash comments coexist with SQL Server identifiers like #temp.
-        let hash_comment = c == '#'
-            && match hash {
-                HashComments::Always => true,
-                HashComments::Sql => {
-                    let prefix = text[..i].trim_end();
-                    prefix.is_empty()
-                        || prefix.ends_with(';')
-                        || chars
-                            .peek()
-                            .is_none_or(|(_, next)| next.is_whitespace() || *next == '!')
+            if block_slash && rest.starts_with("/*") {
+                self.depth = 1;
+                chars.next();
+                if !code.is_empty() {
+                    code.push(' ');
                 }
-                HashComments::Never => false,
-            };
-        if hash_comment
-            || (c == '/'
-                && ((line_slash && matches!(chars.peek(), Some((_, '/'))))
-                    || (block_slash && matches!(chars.peek(), Some((_, '*'))))))
-        {
-            end = i;
-            break;
-        }
-        match c {
-            '"' | '\'' | '`' => {
-                code.push('_');
-                while let Some((_, next)) = chars.next() {
-                    if next == c {
-                        break;
-                    }
-                    if next == '\\' {
-                        chars.next();
-                    }
+                continue;
+            }
+            if start.is_none() {
+                if c.is_whitespace() {
+                    continue;
+                }
+                if rest.starts_with("-- ") || rest.starts_with("<!--") {
+                    break;
                 }
             }
-            _ => code.push(c),
+            if *line_slash && rest.starts_with("//") {
+                break;
+            }
+            if c == '#' {
+                match hash {
+                    HashComments::Always => break,
+                    HashComments::Sql if sql_hash_comment(&text[..i], &rest[1..]) => break,
+                    HashComments::Sql if rest.starts_with("##") => {
+                        chars.next();
+                        code.push('#');
+                    }
+                    _ => {}
+                }
+            }
+            start.get_or_insert(i);
+            match c {
+                '"' | '\'' | '`' => {
+                    code.push('_');
+                    while let Some((_, next)) = chars.next() {
+                        if next == c {
+                            break;
+                        }
+                        if next == '\\' {
+                            chars.next();
+                        }
+                    }
+                }
+                _ => code.push(c),
+            }
+            end = chars.peek().map_or(text.len(), |&(pos, _)| pos);
         }
+        if continuation {
+            self.depth = 0;
+        }
+        (text[start.unwrap_or(end)..end].trim_end(), code)
     }
-    (text[..end].trim_end(), code)
 }
 
 // Match whole words across camelCase and snake_case spellings.
@@ -591,7 +644,7 @@ mod tests {
         ] {
             let line = format!("{prefix}await parcel('pack');");
             assert_eq!(
-                code_only(&line, false),
+                code_only_for(&line, "main.ts"),
                 ("await parcel('pack');", "await parcel(_);".into())
             );
             let diff = format!("+++ b/main.ts\n@@ -0,0 +1 @@\n+{prefix}retry(parse(data));");
@@ -617,6 +670,60 @@ mod tests {
 
     #[test]
     fn nested_comments_hide_examples_and_preserve_executable_byte_columns() {
+        let hidden =
+            "+++ b/main.rs\n@@ -0,0 +1,3 @@\n+/* outer\n+/* inner */ retry(parse(value))\n+*/";
+        assert!(plan(hidden).is_empty());
+        let visible = "+++ b/main.rs\n@@ -0,0 +1,2 @@\n+/* outer\n+*/ retry(parse(value))";
+        assert!(names(visible).contains(&"recovery"));
+        let mut mask = CodeMask::new("main.rs");
+        mask.line("/* outer");
+        let line = "  café */ retry(parse(value))";
+        let (text, code) = mask.line(line);
+        assert_eq!(text, "retry(parse(value))");
+        assert_eq!(code, text);
+        assert_eq!(
+            text.as_ptr().addr() - line.as_ptr().addr(),
+            "  café */ ".len()
+        );
+
+        for (patch, side) in [
+            ("-/* outer\n+retry(parse(value))", "head"),
+            ("-retry(parse(value))\n+/* outer", "base"),
+        ] {
+            let diff = format!("--- a/main.rs\n+++ b/main.rs\n@@ -1 +1 @@\n{patch}");
+            let tasks = plan(&diff);
+            assert!(tasks
+                .iter()
+                .any(|t| t.name == "recovery" && t.brief.contains(side)));
+        }
+        for patch in [
+            " /* outer\n-/* inner */ retry(parse(value))\n+/* inner */ example()",
+            "-/* outer\n+run();\n /* inner */\n-retry(parse(value))\n+run();",
+            "-run();\n+/* outer\n /* inner */\n-run();\n+retry(parse(value))",
+        ] {
+            let count = if patch.starts_with(' ') { 2 } else { 3 };
+            let diff =
+                format!("--- a/main.rs\n+++ b/main.rs\n@@ -1,{count} +1,{count} @@\n{patch}");
+            assert!(plan(&diff).is_empty(), "{patch}");
+        }
+        let context = "--- a/main.rs\n+++ b/main.rs\n@@ -1,3 +1,3 @@\n /* outer\n-*/\n+/* inner */\n retry(parse(value))\n@@ -9,0 +10 @@\n+retry(parse(value))";
+        assert!(plan(context).iter().any(|t| t.brief.contains("main.rs:10")));
+        for prefix in [
+            "let s = \"/*\";",
+            "let c = '/'; // /*",
+            "// /*",
+            "run(); /* done */",
+        ] {
+            let diff = format!("+++ b/main.rs\n@@ -0,0 +1,2 @@\n+{prefix}\n+retry(parse(value))");
+            assert!(names(&diff).contains(&"recovery"), "{prefix}");
+        }
+        let flat = "+++ b/main.js\n@@ -0,0 +1,2 @@\n+/* outer\n+/* inner */ retry(parse(value))";
+        assert!(names(flat).contains(&"recovery"));
+        let reopened = "+++ b/main.rs\n@@ -0,0 +1,2 @@\n+*/ /* new\n+retry(parse(value))";
+        assert!(plan(reopened).is_empty());
+        let inline = "+++ b/main.rs\n@@ -0,0 +1,3 @@\n+run(); /* outer\n+/* inner */ retry(parse(value))\n+*/";
+        assert!(plan(inline).is_empty());
+
         for path in [
             "main.rs",
             "main.kt",
@@ -650,7 +757,41 @@ mod tests {
     }
 
     #[test]
+    fn declaration_files_keep_contract_checks_but_do_not_participate_in_parity() {
+        for path in ["api.d.ts", "api.d.mts", "api.d.cts"] {
+            let patch = format!("--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-export declare function fetchUser(id: string): User\n+export declare function fetchUser(id: number): User");
+            assert!(names(&patch).contains(&"contracts"), "{path}");
+            assert!(crate::index::is_non_runtime(path));
+        }
+    }
+
+    #[test]
+    fn script_and_configuration_hash_comments_are_masked() {
+        for path in [
+            "run.sh",
+            "run.bash",
+            "run.zsh",
+            "ci.yml",
+            "ci.yaml",
+            "ci/Dockerfile",
+            "Makefile",
+            "main.py",
+            "main.rb",
+        ] {
+            assert_eq!(code_only_for("run #retry()", path).0, "run", "{path}");
+        }
+    }
+
+    #[test]
     fn inline_mysql_comments_do_not_trigger_investigations() {
+        for suffix in [" #TODO: retry(parse(value))", " #retry(parse(value))"] {
+            let diff = format!(
+                "--- a/query.sql\n+++ b/query.sql\n@@ -1 +1 @@\n-SELECT 1\n+SELECT 1{suffix}"
+            );
+            assert!(plan(&diff).is_empty(), "{suffix}");
+        }
+        assert_eq!(code_only_for("FROM #TODO: retry()", "query.sql").0, "FROM");
+        assert_eq!(code_only_for("SELECT #temp", "query.sql").0, "SELECT");
         for suffix in ["# ", "#", "  #", "#!"] {
             let diff = format!("--- a/query.sql\n+++ b/query.sql\n@@ -1 +1 @@\n-SELECT 1;\n+SELECT 1;{suffix}retry(parse(value))");
             assert!(plan(&diff).is_empty(), "{suffix}");
@@ -665,6 +806,9 @@ mod tests {
         }
         for sql in [
             "CREATE TABLE #retry",
+            "INSERT INTO #temp",
+            "select * from #_cache, ##global_temp",
+            "SELECT data #- '{retry}'",
             "SELECT * FROM ##parse_cache",
             "SELECT data #> '{retry}'",
             "SELECT data #>> '{retry}'",
@@ -680,11 +824,11 @@ mod tests {
             assert!(plan(&diff).is_empty(), "{prefix}");
         }
         let (text, code) = code_only_for(
-            "SELECT #temp, ' # value' FROM ##table # comment",
+            "SELECT ' # value' FROM #temp JOIN ##table # comment",
             "query.sql",
         );
-        assert_eq!(text, "SELECT #temp, ' # value' FROM ##table");
-        assert_eq!(code.trim_end(), "SELECT #temp, _ FROM ##table");
+        assert_eq!(text, "SELECT ' # value' FROM #temp JOIN ##table");
+        assert_eq!(code.trim_end(), "SELECT _ FROM #temp JOIN ##table");
     }
 
     #[test]
@@ -901,7 +1045,7 @@ mod tests {
             "lib/client.pyi",
             "lib/generated/client.js",
         ] {
-            assert!(!super::production(non_runtime), "{non_runtime}");
+            assert!(crate::index::is_non_runtime(non_runtime), "{non_runtime}");
             let bad = SiblingLead {
                 path: non_runtime.into(),
                 line: 2,
@@ -923,6 +1067,8 @@ mod tests {
                 .0
                 .is_empty()
         );
-        assert!(super::code_only("# parcel('pack')", false).0.is_empty());
+        assert!(super::code_only_for("# parcel('pack')", "job.sh")
+            .0
+            .is_empty());
     }
 }
