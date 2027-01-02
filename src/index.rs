@@ -546,7 +546,9 @@ fn sibling_names<'a>(name: &'a str, aliases: &'a [String]) -> impl Iterator<Item
 // Compare revisions by local binding and owner. Expand only unmatched
 // definitions into names that an independent implementation may share.
 type CallableHashes<'a> = BTreeMap<(&'a str, u64, u64), (usize, &'a [String])>;
-type EditedNames<'a> = BTreeMap<&'a str, &'a str>;
+type Binding<'a> = (&'a str, u64);
+type EditedNames<'a> = BTreeMap<&'a str, BTreeSet<Binding<'a>>>;
+type SiblingNames<'a> = HashMap<&'a str, BTreeMap<Binding<'a>, u32>>;
 
 fn callable_hashes(facts: &Facts) -> CallableHashes<'_> {
     let mut map = CallableHashes::new();
@@ -566,17 +568,99 @@ fn changed_names<'a>(side: &CallableHashes<'a>, other: &CallableHashes<'_>) -> E
         if other.get(key).is_some_and(|&(copies, _)| copies >= count) {
             continue;
         }
-        let local = key.0;
+        let &(local, owner, _) = key;
         for name in sibling_names(local, aliases) {
-            // An explicit public alias wins over a same-spelled local.
-            if name == local {
-                edited.entry(name).or_insert(local);
-            } else {
-                edited.insert(name, local);
-            }
+            edited.entry(name).or_default().insert((local, owner));
         }
     }
     edited
+}
+
+// A match consumes one edited binding, one spelling and one sibling
+// binding. Reassign earlier choices along an augmenting path when aliases
+// overlap. Splitting the spelling into two vertices limits it to one use.
+fn shared_bindings<'a>(
+    edited: &EditedNames<'a>,
+    sibling: &SiblingNames<'a>,
+    started: Instant,
+) -> BTreeMap<&'a str, u32> {
+    use std::collections::{hash_map::Entry, VecDeque};
+
+    #[derive(Clone, Copy, Eq, Hash, PartialEq)]
+    enum Step<'a> {
+        Edited(Binding<'a>),
+        Enter(&'a str),
+        Exit(&'a str),
+        Sibling(Binding<'a>),
+    }
+    use Step::*;
+
+    let common: Vec<_> = edited
+        .iter()
+        .filter_map(|(&name, bindings)| Some((name, bindings, sibling.get(name)?)))
+        .collect();
+    if common.len() < 2 {
+        return BTreeMap::new();
+    }
+    // Without aliases, distinct spellings already imply distinct bindings.
+    if common.iter().all(|(name, left, right)| {
+        left.iter()
+            .chain(right.keys())
+            .all(|(local, _)| local == name)
+    }) {
+        return common
+            .into_iter()
+            .map(|(name, _, other)| (name, *other.values().min().unwrap()))
+            .collect();
+    }
+
+    let mut edges = HashMap::<Step, Vec<Step>>::new();
+    let mut starts = BTreeSet::new();
+    for (name, bindings, other) in common {
+        for &binding in bindings {
+            starts.insert(binding);
+            edges.entry(Edited(binding)).or_default().push(Enter(name));
+        }
+        edges.insert(Enter(name), vec![Exit(name)]);
+        let mut targets: Vec<_> = other.keys().copied().collect();
+        targets.sort_by_key(|binding| other[binding]);
+        edges.insert(Exit(name), targets.into_iter().map(Sibling).collect());
+    }
+    // One iterative search per edited binding, visiting each vertex at most once.
+    for binding in starts {
+        if started.elapsed() >= MAX_TIME {
+            break;
+        }
+        let start = Edited(binding);
+        let mut queue = VecDeque::from([start]);
+        let mut previous = HashMap::from([(start, start)]);
+        while let Some(step) = queue.pop_front() {
+            // Unused sibling bindings have no reverse edge yet.
+            let Some(next) = edges.get(&step) else {
+                let mut to = step;
+                while to != start {
+                    let from = previous[&to];
+                    edges.get_mut(&from).unwrap().retain(|&n| n != to);
+                    edges.entry(to).or_default().push(from);
+                    to = from;
+                }
+                break;
+            };
+            for &to in next {
+                if let Entry::Vacant(slot) = previous.entry(to) {
+                    slot.insert(step);
+                    queue.push_back(to);
+                }
+            }
+        }
+    }
+    let mut matched = BTreeMap::new();
+    for (step, next) in edges {
+        if let (Sibling(binding), [Exit(name)]) = (step, next.as_slice()) {
+            matched.insert(*name, sibling[name][&binding]);
+        }
+    }
+    matched
 }
 
 fn find_siblings(
@@ -679,16 +763,15 @@ fn find_siblings(
         {
             continue;
         }
-        let mut other_defs = HashMap::<&str, (&str, u32)>::new();
+        let mut other_defs = SiblingNames::new();
         for d in &other.definitions {
             if runtime_callable(d) {
                 for name in sibling_names(&d.name, other.aliases(d)) {
-                    let entry = other_defs.entry(name).or_insert((&d.name, d.start));
-                    if (entry.0 == name && name != d.name)
-                        || (entry.0 == d.name && d.start < entry.1)
-                    {
-                        *entry = (&d.name, d.start);
-                    }
+                    other_defs
+                        .entry(name)
+                        .or_default()
+                        .entry((&d.name, d.owner_hash))
+                        .or_insert(d.start);
                 }
             }
         }
@@ -703,26 +786,17 @@ fn find_siblings(
             if source.lang != lang || !nearby_sibling(source.path, sib) {
                 continue;
             }
-            let mut edited = BTreeSet::new();
-            let mut siblings = BTreeSet::new();
-            let mut line = u32::MAX;
-            let mut names = Vec::new();
-            for (&name, &local) in &source.edited {
-                if let Some(&(other_local, sib_line)) = other_defs.get(name) {
-                    // Several public names for one method cannot satisfy
-                    // the two-method threshold on either side.
-                    let new_local = edited.insert(local);
-                    let new_sibling = siblings.insert(other_local);
-                    if names.len() < 4 && (new_local || new_sibling) {
-                        line = line.min(sib_line);
-                        names.push(name.to_owned());
-                    }
-                }
-            }
-            let count = edited.len().min(siblings.len());
+            let shared = shared_bindings(&source.edited, &other_defs, start);
+            let count = shared.len();
             if count < 2 {
                 continue;
             }
+            let line = *shared.values().take(4).min().unwrap();
+            let names = shared
+                .keys()
+                .take(4)
+                .map(|name| (*name).to_owned())
+                .collect();
             let same_name = file_basename(source.path) == file_basename(sib);
             let replace = best
                 .as_ref()
@@ -2193,6 +2267,39 @@ mod tests {
     }
 
     #[test]
+    fn sibling_aliases_keep_same_spelled_methods_in_distinct_owners() {
+        let module = "function dial() {} export { dial as connect };";
+        let methods = format!("{module}\nclass Client {{ dial() {{}} }}");
+        let direct = "function connect() {}\nfunction dial() {}";
+        let leads = |source: &str, sibling| {
+            let edited = source.replace("{}", "{ trace(); }");
+            sibling_leads("ts", Some(source), &edited, sibling, &DiffMap::default())
+        };
+        for (source, sibling) in [(methods.as_str(), direct), (direct, methods.as_str())] {
+            let matched = leads(source, sibling);
+            assert_eq!(matched.len(), 1, "{source} -> {sibling}");
+            assert_eq!(matched[0].shared, ["connect", "dial"]);
+        }
+        // A repeated spelling cannot stand in for a second shared name,
+        // and one binding with two names still counts only once.
+        let same_name = "class A { dial() {} } class B { dial() {} }";
+        assert!(leads(same_name, &methods).is_empty());
+        assert!(leads(&methods, same_name).is_empty());
+        assert!(leads(module, &methods).is_empty());
+        assert!(leads(&methods, module).is_empty());
+    }
+
+    #[test]
+    fn sibling_aliases_can_reassign_a_shared_spelling() {
+        // Taking alpha first would leave neither bravo nor charlie available.
+        let source = "function left() {} function right() {} export { left as alpha, left as bravo, right as charlie };";
+        let sibling = "function first() {}\nfunction second() {}\nexport { first as alpha, second as bravo, first as charlie };";
+        let matched = sibling_leads("ts", Some(""), source, sibling, &DiffMap::default());
+        assert_eq!(matched[0].shared, ["bravo", "charlie"]);
+        assert_eq!(matched[0].line, 1);
+    }
+
+    #[test]
     fn sibling_threshold_requires_two_matched_edits_on_one_side() {
         let both = "function fetchUser() {} function getUser() {}";
         let one = "function fetchUser() {}";
@@ -2227,7 +2334,7 @@ mod tests {
         let after = hashes(1);
         assert_eq!(
             changed_names(&before, &after),
-            BTreeMap::from([("fetchUser", "fetchUser")])
+            BTreeMap::from([("fetchUser", BTreeSet::from([("fetchUser", 0)]))])
         );
         assert!(changed_names(&after, &before).is_empty());
         assert!(changed_names(&before, &before).is_empty());
