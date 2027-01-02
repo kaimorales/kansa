@@ -33,7 +33,7 @@ impl HunkMasks {
             .get_or_insert_with(|| (CodeMask::new(old), CodeMask::new(new)));
         if start > self.next.max(1) && !self.replay(new, Some(start), read_head, changed) {
             // The gap extends beyond the prefix. Use hunk-local evidence.
-            self.pair = Some((CodeMask::new(old), CodeMask::new(new)));
+            self.pair = Some((CodeMask::after_gap(old), CodeMask::after_gap(new)));
         }
         self.pair.as_mut().unwrap()
     }
@@ -1169,6 +1169,7 @@ pub(crate) struct CodeMask {
     return_scopes: Vec<bool>,
     pending_return_method: bool,
     multiline: Option<MultilineQuote>,
+    missing_template_opener: bool,
     js_after_value: bool,
     js_after_keyword: bool,
     // Each open parenthesis records whether it introduces a control condition.
@@ -1189,6 +1190,7 @@ impl CodeMask {
             return_scopes: Vec::new(),
             pending_return_method: false,
             multiline: None,
+            missing_template_opener: false,
             js_after_value: false,
             js_after_keyword: false,
             js_parens: Vec::new(),
@@ -1197,6 +1199,13 @@ impl CodeMask {
             tsx_delimiters: Vec::new(),
             tsx_type_depth: 0,
             interpolations: Vec::new(),
+        }
+    }
+
+    fn after_gap(path: &str) -> Self {
+        Self {
+            missing_template_opener: true,
+            ..Self::new(path)
         }
     }
 
@@ -1225,6 +1234,7 @@ impl CodeMask {
         };
         self.depth == other.depth
             && self.multiline == other.multiline
+            && self.missing_template_opener == other.missing_template_opener
             && self.js_after_value == other.js_after_value
             && self.js_after_keyword == other.js_after_keyword
             && self.js_parens == other.js_parens
@@ -1590,11 +1600,13 @@ impl CodeMask {
                     if width > 1 {
                         chars.nth(width - 2); // First quote was already consumed.
                     }
-                    // A hunk can start at a template terminator with no visible opener.
-                    if !matches!(literal, MultilineQuote::Template)
-                        || !clean.is_empty()
-                        || rest.trim_end() != "`;"
-                    {
+                    // Only the first backtick after an unavailable hunk
+                    // prefix can close an opener missing from our input.
+                    let terminator = matches!(literal, MultilineQuote::Template)
+                        && std::mem::take(&mut self.missing_template_opener)
+                        && clean.is_empty()
+                        && rest.trim_end() == "`;";
+                    if !terminator {
                         self.multiline = literal.scan(&mut chars, &mut self.interpolations);
                     }
                 } else {
@@ -2827,6 +2839,23 @@ mod tests {
 
         let tail = "+++ b/main.ts\n@@ -7 +7,2 @@\n `;\n+retry(parse(data))";
         assert!(names(tail).contains(&"recovery"));
+    }
+
+    #[test]
+    fn template_terminator_recovery_requires_a_missing_prefix() {
+        let patch = "+++ b/app.ts\n@@ -2,2 +2,3 @@\n `;\n+retry(parse(data));\n `;";
+        let source = "const example =\n`;\nretry(parse(data));\n`;";
+        let tasks =
+            super::plan_with_source(patch, &DirectCalls::new(), &[], |_| Some(source.into()));
+        assert!(tasks.is_empty(), "{tasks:?}");
+        let complete =
+            "+++ b/app.ts\n@@ -1,3 +1,4 @@\n const example =\n `;\n+retry(parse(data));\n `;";
+        assert!(plan(complete).is_empty());
+
+        // A missing opener can explain the first terminator only.
+        let partial =
+            "+++ b/app.ts\n@@ -7,4 +7,5 @@\n `;\n const example =\n `;\n+retry(parse(data));\n `;";
+        assert!(plan(partial).is_empty());
     }
 
     #[test]

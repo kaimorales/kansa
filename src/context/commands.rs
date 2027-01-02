@@ -958,6 +958,31 @@ mod tests {
     }
 
     #[test]
+    fn opening_backtick_with_semicolon_hides_examples_before_real_commands() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        for (path, source) in [
+            (
+                "a.js",
+                "const example =\n`;\nbook('list');\n`;\nbook('list');\n",
+            ),
+            ("b.ts", "`;\nrun(['book', 'list']);\n`;\n"),
+        ] {
+            std::fs::write(git.dir.join(path), source).unwrap();
+        }
+        commit_files(&git);
+        let output = find(&git, "-book list\n+book list --long", &[]).unwrap();
+        assert_eq!(
+            output.lines().skip(1).collect::<Vec<_>>(),
+            ["a.js:5:book('list');"]
+        );
+    }
+
+    #[test]
     fn multiline_js_regex_context_preserves_command_arrays_and_wrappers() {
         let temp = tempfile::tempdir().unwrap();
         let git = Repo {
