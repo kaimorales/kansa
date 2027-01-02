@@ -796,6 +796,31 @@ mod tests {
     }
 
     #[test]
+    fn php_markup_does_not_hide_or_invent_callers() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        for (path, source) in [
+            ("view.php", "<p>Don't forget</p>\n<?php\nCheckout();"),
+            (
+                "mixed.php",
+                "<?php setup(); ?>\n<p>Checkout();</p>\n<?= Checkout() ?>",
+            ),
+        ] {
+            std::fs::write(git.dir.join(path), source).unwrap();
+        }
+        commit_files(&git);
+        let names = BTreeSet::from(["Checkout".to_owned()]);
+        assert_eq!(
+            find(&git, &["model.php"], &names).unwrap(),
+            ["mixed.php:3:<?= Checkout() ?>", "view.php:3:Checkout();"]
+        );
+    }
+
+    #[test]
     fn php_multiline_strings_hide_examples_and_keep_following_callers() {
         let temp = tempfile::tempdir().unwrap();
         let git = Repo {

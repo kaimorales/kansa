@@ -288,6 +288,8 @@ enum StringStyle {
     Swift,
     Scala,
     Rust,
+    PhpStart,
+    PhpMarkup,
     Php,
     Sql,
     Other,
@@ -358,7 +360,7 @@ fn comment_style(path: &str) -> CommentStyle {
             "rs" => StringStyle::Rust,
             // Blade attributes can span an entire embedded JS handler.
             // Keep their existing line-based quote handling.
-            "php" if !base.ends_with(".blade.php") => StringStyle::Php,
+            "php" if !base.ends_with(".blade.php") => StringStyle::PhpStart,
             "sql" => StringStyle::Sql,
             _ => StringStyle::Other,
         },
@@ -991,6 +993,33 @@ fn rust_lifetime(after_quote: &str) -> bool {
     rest.len() != after_quote.len() && !rest.starts_with('\'')
 }
 
+fn php_starts_in_markup(text: &str) -> bool {
+    // A snippet can start in code. A tag or apostrophe embedded in
+    // leading prose identifies a template before the first PHP opener.
+    let rest = text.trim_start_matches(|c: char| c.is_alphabetic() || c.is_whitespace());
+    let prefix = &text[..text.len() - rest.len()];
+    (rest.starts_with('<') && !rest.starts_with("<<<"))
+        || (prefix.ends_with(char::is_alphabetic)
+            && rest
+                .strip_prefix('\'')
+                .is_some_and(|s| s.starts_with(char::is_alphabetic))
+            && !matches!(prefix, "echo" | "print" | "return" | "b" | "B"))
+}
+
+fn php_open_tag(text: &str) -> Option<usize> {
+    if text.starts_with("<?=") {
+        Some(3)
+    } else if text
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("<?php"))
+        && (text.len() == 5 || text[5..].starts_with(char::is_whitespace))
+    {
+        Some(5)
+    } else {
+        None
+    }
+}
+
 fn php_label_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii()
 }
@@ -1449,6 +1478,9 @@ impl CodeMask {
                     | ComponentScript
                     | ComponentStyle
                     | ComponentExpression { .. }
+                    | StringStyle::PhpStart
+                    | StringStyle::PhpMarkup
+                    | StringStyle::Php
             )
         };
         self.depth == other.depth
@@ -1574,6 +1606,13 @@ impl CodeMask {
         };
         let block_slash = self.has_block_comments();
         let trimmed = text.trim_start();
+        if self.style.strings == StringStyle::PhpStart && !trimmed.is_empty() {
+            self.style.strings = if php_starts_in_markup(trimmed) {
+                StringStyle::PhpMarkup
+            } else {
+                StringStyle::Php
+            };
+        }
         // Only real openers persist across lines, not a guessed continuation at a hunk edge.
         let mut continuation = block_slash
             // A leading '*' can be a CSS universal selector.
@@ -1589,6 +1628,7 @@ impl CodeMask {
                 Some(Jsx::Text | Jsx::Tag(_) | Jsx::PendingTag(_))
             )
             && self.multiline.is_none()
+            && self.style.strings != StringStyle::PhpMarkup
             && self.depth == 0
             && (trimmed == "*" || trimmed.starts_with("* ") || trimmed.starts_with("*/"));
         if continuation {
@@ -1639,6 +1679,29 @@ impl CodeMask {
                     chars.next();
                 }
                 continue;
+            }
+            if self.style.strings == StringStyle::PhpMarkup {
+                if c == '<' {
+                    if let Some(len) = php_open_tag(rest) {
+                        chars.nth(len - 2);
+                        self.style.strings = StringStyle::Php;
+                    }
+                }
+                continue;
+            }
+            if self.style.strings == StringStyle::Php {
+                // A closing tag ends a PHP line comment, but has no effect
+                // inside a block comment or literal consumed by the scanner.
+                if rest.starts_with("?>")
+                    || rest.starts_with("//")
+                    || (c == '#' && !rest.starts_with("#["))
+                {
+                    let Some(end) = rest.find("?>") else { break };
+                    while chars.next_if(|(pos, _)| *pos < i + end + 2).is_some() {}
+                    self.style.strings = StringStyle::PhpMarkup;
+                    gap = start.is_some();
+                    continue;
+                }
             }
             // HTML comments can contain entire tags and interpolations.
             // Resume markup on the very next byte, even on the same line.
@@ -1845,7 +1908,7 @@ impl CodeMask {
             }
             if c == '#' {
                 match self.style.hash {
-                    HashComments::Always => break,
+                    HashComments::Always if self.style.strings != StringStyle::Php => break,
                     HashComments::Sql if sql_hash_comment(&code, &rest[1..], &mut sql) => break,
                     HashComments::Sql if rest.starts_with("##") => {
                         chars.next();
@@ -3871,6 +3934,49 @@ mod tests {
  }">"#;
         let checks = names(patch);
         assert!(checks.contains(&"recovery") && checks.contains(&"boundaries"));
+    }
+
+    #[test]
+    fn php_tags_separate_markup_from_multiline_strings_and_comments() {
+        let patch =
+            "+++ b/view.php\n@@ -1,2 +1,3 @@\n <p>Don't forget</p>\n <?php\n+retry(parse($raw));";
+        let checks = names(patch);
+        assert!(checks.contains(&"recovery") && checks.contains(&"boundaries"));
+        let plain = patch.replace("<p>Don't forget</p>", "Don't forget");
+        assert!(names(&plain).contains(&"recovery"));
+
+        let mut mask = CodeMask::new("view.php");
+        assert!(mask
+            .line("<p>Don't retry(parse($raw)) /*</p>")
+            .code
+            .is_empty());
+        let mixed = r#"<a title="<?= real() ?>">fake()</a><?PHP next(); ?>"#;
+        let line = mask.line(mixed);
+        assert!(line.code.contains("real()") && !line.code.contains("fake"));
+        assert_eq!(
+            line.source_offset(line.code.find("next").unwrap()),
+            mixed.find("next").unwrap()
+        );
+        mask.line("<?php $glob = \"?>");
+        assert!(mask.line("assets/*.png <?php fake();").code.is_empty());
+        assert_eq!(mask.line("\"; live(); /* ?>").code, "; live();");
+        assert_eq!(mask.line("*/ live(); ?> Don't").code, "live();");
+        for comment in ["//", "#"] {
+            let text = format!("<?php {comment} café 界 ?> don't <?= live() ?>");
+            let line = mask.line(&text);
+            assert_eq!(line.code, "live()");
+            assert_eq!(line.source_offset(0), text.find("live").unwrap());
+        }
+        assert_eq!(
+            mask.line("<?php #[Test] function run() {} ?>").code,
+            "#[Test] function run() {}"
+        );
+        assert!(mask.line("<?phpExample fake() ?>").code.is_empty());
+        let patch = "+++ b/view.php\n@@ -3 +3,2 @@\n+retry(parse($raw));\n </p>";
+        let tasks = super::plan_with_source(patch, &DirectCalls::new(), &[], |_| {
+            Some("<?php setup(); ?>\n<p>\nretry(parse($raw));\n</p>".into())
+        });
+        assert!(tasks.is_empty());
     }
 
     #[test]
