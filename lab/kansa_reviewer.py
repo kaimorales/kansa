@@ -442,12 +442,18 @@ def _observed_sessions(sessions: list):
     depths = _parent_depths(sessions, parents, declared_depths)
 
     def session_group(row):
-        # Use the same key for named and anonymous copies. A fork can
-        # omit depth, while a spawn records it on the same parent edge.
         root, parent, kind = _session_role((row[0], row[5], *row[7:]))
         depth = row[8]
         if depth is None and parent is not None:
-            _, depth = _fork_depth(parent, parents, depths)
+            # A named fork can omit the depth a spawn declares on the
+            # same edge in another model. Child evidence is more specific
+            # than the parent's depth inferred from a different sibling.
+            declared = declared_depths.get(row[6], ())
+            if (kind is None and len(declared) == 1
+                    and declared_roles[row[6]] == {(root, parent, kind)}):
+                depth = next(iter(declared))
+            else:
+                _, depth = _fork_depth(parent, parents, depths)
         return row[0], root, parent, depth, kind
 
     # A damaged copy cannot erase provenance supplied by another file.
@@ -461,11 +467,26 @@ def _observed_sessions(sessions: list):
             unidentified.setdefault(row[0], []).append(row)
             continue
         if identity is None:
-            anonymous.setdefault(session_group(row), []).append(row)
             continue
         if row[5] is not None:
-            named.setdefault(session_group(row), set()).add(identity)
+            group = session_group(row)
+            named.setdefault(group, set()).add(identity)
+            model, root, parent, depth, kind = group
+            if parent is not None and kind is None:
+                # An anonymous fork has no depth to disambiguate siblings.
+                named.setdefault((model, root, parent, None, kind), set()).add(identity)
         snapshots.setdefault((identity, row[0]), []).append(row)
+
+    for row in sessions:
+        if row is None or row[6] is not None or row[5] is None:
+            continue
+        group = session_group(row)
+        if row[8] is None and row[7] is not None:
+            model, root, parent, _, kind = group
+            fork = (model, root, parent, None, kind)
+            if named.get(fork) and named[fork] != named.get(group):
+                group = fork
+        anonymous.setdefault(group, []).append(row)
 
     def parent_chain(parent, depth):
         """Validate the entire recorded chain before adding a new link."""
