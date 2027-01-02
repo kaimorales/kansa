@@ -1290,7 +1290,7 @@ impl MultilineQuote {
         }
         // A raw delimiter contains at most 16 basic source characters.
         let delimiter = rest[1..].bytes().take(17).position(|b| b == b'(')?;
-        let tag = rest.get(1..=delimiter)?;
+        let tag = rest.get(1..1 + delimiter)?;
         if !tag
             .bytes()
             .all(|b| b.is_ascii_graphic() && !matches!(b, b')' | b'\\'))
@@ -1385,6 +1385,7 @@ impl MultilineQuote {
     fn quote_width(&self) -> usize {
         match self {
             Self::CSharpRaw { quotes, .. } => *quotes,
+            Self::CppRaw(end) => 1 + end.len(),
             Self::Java
             | Self::Kotlin { triple: true }
             | Self::Dart { triple: true, .. }
@@ -4054,6 +4055,14 @@ mod tests {
             assert!(mask.line(r#")dat" retry(1); /*"#).code.is_empty());
             assert_eq!(mask.line(r#"))data"; run();"#).code, "; run();");
             assert_eq!(mask.line(r#"R"(x)"; next();"#).code, "R_; next();");
+            assert_eq!(mask.line(r#"R"(\")"; next();"#).code, "R_; next();");
+            mask.line(&format!(r#"auto note = {prefix}"("#));
+            assert!(mask.line(r#"/* note"#).code.is_empty());
+            assert_eq!(
+                mask.line(r#"// icons)"; Checkout();"#).code,
+                "; Checkout();"
+            );
+            assert_eq!(mask.line("after();").code, "after();");
             assert!(mask
                 .line(r#"labelR"(abc"; next();"#)
                 .code
