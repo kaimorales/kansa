@@ -1549,6 +1549,29 @@ pub(crate) struct CodeMask {
 }
 
 impl CodeMask {
+    fn svelte_directive(&self, code: &str) -> bool {
+        if !self.style.svelte
+            || !matches!(
+                self.style.strings,
+                StringStyle::ComponentExpression { depth: 1, .. }
+            )
+        {
+            return false;
+        }
+        let Some((_, directive)) = code.rsplit_once('{') else {
+            return false;
+        };
+        let mut words = directive.split_whitespace();
+        matches!(
+            (words.next(), words.next(), words.next()),
+            (
+                Some("#if" | "#each" | "#key" | "#await" | "@html" | "@render"),
+                None,
+                None
+            ) | (Some(":else"), Some("if"), None)
+        )
+    }
+
     pub(crate) fn new(path: &str) -> Self {
         Self {
             style: comment_style(path),
@@ -2112,7 +2135,10 @@ impl CodeMask {
                 && (!clean.is_empty() || !self.js_after_value)
                 // Only division leaves a slash in code. The closing slash
                 // of a regex is still in clean but masked as part of '_'.
-                && (statement_start || js_expression_start(&clean) || code.trim_end().ends_with('/'))
+                && (statement_start
+                    || js_expression_start(&clean)
+                    || self.svelte_directive(&code)
+                    || code.trim_end().ends_with('/'))
                 && !jsx_closing_tag(&clean, &rest[1..])
                 && !after_jsx
             {
@@ -2283,6 +2309,7 @@ impl CodeMask {
                 || after_jsx
                 || (!self.js_after_keyword
                     && !self.js_statement_start
+                    && !self.svelte_directive(&code)
                     && (code.ends_with('}') || js_ends_value(&code)));
         }
         MaskedLine {
@@ -2931,6 +2958,34 @@ mod tests {
             mask.line("{#if visible} hidden() {/if}").code,
             "{#if visible}"
         );
+    }
+
+    #[test]
+    fn svelte_directive_regexes_keep_expressions_and_mask_rendered_text() {
+        for intro in [
+            "#if", ":else if", "#each", "#key", "#await", "@html", "@render",
+        ] {
+            let mut mask = CodeMask::new("View.svelte");
+            mask.line(&format!("{{{intro} /[/*]/.test(path)}}"));
+            assert!(
+                mask.line("{retry(parse(raw))}")
+                    .code
+                    .contains("retry(parse(raw))"),
+                "{intro}"
+            );
+            assert!(mask.line("Use retry(parse(fake))").code.is_empty());
+        }
+        let mut mask = CodeMask::new("View.svelte");
+        let line = mask.line(r"{#if /https?:\/\//.test(url) && calculateCart()}");
+        assert!(line.code.contains("calculateCart()"));
+        assert!(mask.line("Use retry(parse(fake))").code.is_empty());
+        mask.line("{/if}");
+        assert!(mask.line("{key / 2 + total / 3}").code.contains("total"));
+        mask.line("{#each");
+        assert!(mask
+            .line("/[/*]/.exec(url) as part}")
+            .code
+            .contains(".exec(url)"));
     }
 
     #[test]
