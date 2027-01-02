@@ -65,9 +65,16 @@ async function usage(file) {
     // An untagged start resets the baseline, but the next tagged start
     // can still identify the provisional task until new work is observed.
     replayThrough = undefined;
-    pendingStart = fromTaskStart && id === undefined && provisionalId !== undefined
-      ? { id: provisionalId }
-      : undefined;
+    pendingStart = undefined;
+    if (fromTaskStart && id === undefined) {
+      if (provisionalId !== undefined) {
+        pendingStart = { id: provisionalId };
+      } else if (turnOpen && taskHasTurnId && taskCounted) {
+        // If an older turn later accounts for this whole increase, the
+        // untagged start was a repeat. Its tagged end is still required.
+        pendingStart = { id: turnId, at: prev, displaced: true };
+      }
+    }
     provisionalId = undefined;
     completedId = undefined;
     turnBase = prev || [0, 0, 0];
@@ -256,9 +263,16 @@ async function usage(file) {
       if (valid && replayThrough && typeof id === "string" && id === turnId &&
           covers(replayThrough, counts)) continue;
       const wasClosed = closedTurns.has(id);
-      if (pendingStart?.at && valid && wasClosed && covers(counts, pendingStart.at)) {
+      if (pendingStart?.at && valid && wasClosed && covers(counts, pendingStart.at) &&
+          !(pendingStart.displaced && id === pendingStart.id)) {
         complete = false;
         turnOpen = true;
+        // A counter tagged with the displaced ID looked historical while
+        // that ID was closed. Restore its credit only above the new floor.
+        if (pendingStart.displaced && prev && covers(prev, counts)) {
+          turnBase = counts;
+          taskCounted = !covers(counts, prev);
+        }
         replayThrough = counts;
         turnId = pendingStart.id;
         taskHasTurnId = true;
