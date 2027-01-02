@@ -110,6 +110,46 @@ fn success(out: Output) -> Value {
 }
 
 #[test]
+fn oversized_branch_reports_an_exact_working_limit_before_review() {
+    let temp = fixture(None);
+    let store = temp.path();
+    let cfg = store.join("config.toml");
+    let settings = fs::read_to_string(&cfg).unwrap();
+    let patch = Command::new("git")
+        .current_dir(store.join("repo"))
+        .args([
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "main...HEAD",
+            "--",
+        ])
+        .output()
+        .unwrap();
+    assert!(patch.status.success());
+    let size = patch.stdout.len();
+    let preview = |limit| {
+        let settings = settings.replace("[github]", &format!("[github]\nmax_diff_bytes = {limit}"));
+        fs::write(&cfg, settings).unwrap();
+        check(store, &["--explain"])
+    };
+    let out = preview(size - 1);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(error.contains(&format!("{size} bytes")), "{error}");
+    assert!(
+        error.contains(&format!("max_diff_bytes = {size} under [github]")),
+        "{error}"
+    );
+    success(preview(size));
+    success(preview(0));
+    assert!(!store.join("calls").exists());
+}
+
+#[test]
 fn custom_failure_capture_is_private_unique_and_opt_in() {
     use std::os::unix::fs::PermissionsExt;
     let temp = fixture(None);

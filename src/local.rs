@@ -138,7 +138,8 @@ pub fn check(
     let limit = engine.cfg.github.max_diff_bytes;
     ensure!(
         limit == 0 || diff.len() <= limit,
-        "Branch diff exceeds max_diff_bytes ({limit})"
+        "Branch diff exceeds max_diff_bytes ({limit}). The patch is {0} bytes. Split the branch or set max_diff_bytes = {0} under [github] in your config.",
+        diff.len()
     );
     let root = git(&["rev-parse", "--show-toplevel"])?;
     let tmp = tempfile::tempdir()?;

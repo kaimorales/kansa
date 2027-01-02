@@ -215,20 +215,13 @@ impl Session<'_> {
             "reviewer call finished"
         );
         let (mut out, raw) = response.map_err(|err| {
-            use crate::config::EXTENDED_TIMEOUT_SECS;
             let timeout = err
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut);
             if !timeout {
                 return err;
             }
-            let hint = if stage == "escalation" {
-                "Increase escalation.timeout_secs in your config.".to_owned()
-            } else if spec.timeout_secs < EXTENDED_TIMEOUT_SECS {
-                format!("Try lowering reasoning effort or setting timeout_secs = {EXTENDED_TIMEOUT_SECS} under [reviewer].")
-            } else {
-                "Try lowering reasoning effort or increasing reviewer.timeout_secs.".to_owned()
-            };
+            let hint = timeout_hint(stage, spec.timeout_secs);
             err.context(hint)
         })?;
         let invalid = |error| crate::runner::invalid_response(spec, &raw, error);
@@ -339,6 +332,32 @@ fn validate(out: &ReviewOutput, names: &[&str], cited: impl Fn(&str) -> bool) ->
         }
     }
     Ok(())
+}
+
+fn timeout_hint(stage: &str, seconds: u64) -> String {
+    use crate::config::EXTENDED_TIMEOUT_SECS;
+    if stage == "escalation" {
+        return "Increase escalation.timeout_secs in your config.".to_owned();
+    }
+    let next = if seconds < EXTENDED_TIMEOUT_SECS {
+        EXTENDED_TIMEOUT_SECS
+    } else {
+        seconds.saturating_mul(2)
+    };
+    if next > i64::MAX as u64 {
+        return "Try lowering reasoning effort or splitting the review.".to_owned();
+    }
+    format!("Try lowering reasoning effort or setting timeout_secs = {next} under [reviewer].")
+}
+
+#[test]
+fn timeout_suggestions_follow_the_effective_reviewer_limit() {
+    for (limit, next) in [(300, 900), (900, 1800), (1200, 2400)] {
+        assert!(timeout_hint("primary", limit)
+            .contains(&format!("timeout_secs = {next} under [reviewer]")));
+    }
+    assert!(timeout_hint("escalation", 900).contains("escalation.timeout_secs"));
+    assert!(!timeout_hint("primary", i64::MAX as u64).contains("timeout_secs ="));
 }
 
 // Keep the process deadline and output readers independent of progress reporting.
