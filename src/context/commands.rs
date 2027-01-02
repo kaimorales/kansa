@@ -254,8 +254,35 @@ fn matches_array(masked: &MaskedLine, pattern: &str) -> bool {
 }
 
 fn array_candidate(text: &str, path: &str, pattern: &str) -> bool {
-    text.match_indices(pattern)
-        .any(|(start, _)| !comment_only(path, text, start, pattern))
+    text.match_indices(pattern).any(|(start, _)| {
+        if comment_only(path, text, start, pattern) {
+            return false;
+        }
+        // Only discard a quoted example when the mask sees its opening
+        // quote and the line also has a closing delimiter. An actual array
+        // (including one in an interpolation) opens its own first argument.
+        let end = start + pattern.len();
+        let masked = code_only_for(&text[..end], path);
+        let Some(prefix) = masked.clean.strip_suffix(pattern) else {
+            return true;
+        };
+        if masked.starts_literal(prefix.len() + 1) {
+            return true;
+        }
+        let Some((open, quote)) = prefix.rmatch_indices(['\'', '"', '`']).next() else {
+            return true;
+        };
+        // A quote from a continued string can instead close it before an
+        // operator or statement separator. Defer uncertain cases to HEAD.
+        let body = &prefix[open + 1..];
+        !masked.starts_literal(open)
+            || !text[end..].contains(quote)
+            || body.contains("*/")
+            || may_resume(path, &prefix[..open], body)
+            || body
+                .trim_start()
+                .starts_with(|c: char| c.is_ascii_punctuation() && !matches!(c, '_' | '$'))
+    })
 }
 
 fn shell(path: &str) -> bool {
@@ -1047,6 +1074,18 @@ mod tests {
             )
             .unwrap();
         }
+        for (path, example) in [
+            ("ac.ts", r#"const help = "run(['parcel', 'pack'])";"#),
+            ("ad.js", r#"const help = 'run(["parcel", "pack"])';"#),
+            ("ae.ts", "const help = `run(['parcel', 'pack'])`;"),
+            ("af.dart", r#"final help = "run(['parcel', 'pack'])";"#),
+        ] {
+            std::fs::write(
+                git.dir.join(path),
+                format!("// {}\n{example}\n", "x".repeat(129 * 1024)),
+            )
+            .unwrap();
+        }
         for (path, source) in [
             ("b.ts", "// job\nparcel('pack');"),
             ("c.ts", "/* docs\n// */ run(['parcel', 'pack']);"),
@@ -1079,6 +1118,23 @@ mod tests {
                 "g.ts:2:/ run(['parcel', 'pack']) / 2;",
             ]
         );
+    }
+
+    #[test]
+    fn array_prefilter_preserves_ambiguous_closers_and_interpolations() {
+        let pattern = "['parcel', 'pack']";
+        for (path, text) in [
+            ("job.ts", r#"end"; run(['parcel', 'pack']); log("done");"#),
+            ("job.js", "end` && run(['parcel', 'pack']) && `done`;"),
+            (
+                "job.ts",
+                r#"text " */ run(['parcel', 'pack']); log("done");"#,
+            ),
+            ("job.js", r#"example " ${run(['parcel', 'pack'])} "`"#),
+            ("job.dart", r#"final s = "${run(['parcel', 'pack'])}";"#),
+        ] {
+            assert!(array_candidate(text, path, pattern), "{text}");
+        }
     }
 
     #[test]
