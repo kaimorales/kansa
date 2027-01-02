@@ -890,6 +890,10 @@ mod tests {
                 "spread.js",
                 "const parts = [.../[/*]/.exec(path)];\nCheckout();",
             ),
+            (
+                "operand.js",
+                "const ratio = total / /[/*]Checkout/.exec(path)[0].length;\nCheckout();",
+            ),
             ("example.js", "const found = [.../Checkout/.exec(path)];"),
         ] {
             std::fs::write(git.dir.join(path), source).unwrap();
@@ -903,6 +907,7 @@ mod tests {
                 "delimiter.ts:3:) /[*/][//]/.test(value) && Checkout();",
                 "division.tsx:2:/ count && /[//]/.test(value) && Checkout();",
                 r"escaped.mjs:2:enabled) /https?:\/\//.test(value) && Checkout();",
+                "operand.js:2:Checkout();",
                 "spread.js:2:Checkout();",
                 "wrapped.vue:3:(ready) /[/*]/.test(value) && Checkout();",
             ]

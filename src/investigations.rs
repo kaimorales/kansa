@@ -1939,7 +1939,9 @@ impl CodeMask {
                 && regex_possible
                 && !after_postfix
                 && (!clean.is_empty() || !self.js_after_value)
-                && (statement_start || js_expression_start(&clean))
+                // Only division leaves a slash in code. The closing slash
+                // of a regex is still in clean but masked as part of '_'.
+                && (statement_start || js_expression_start(&clean) || code.trim_end().ends_with('/'))
                 && !jsx_closing_tag(&clean, &rest[1..])
                 && !after_jsx
             {
@@ -4177,6 +4179,45 @@ mod tests {
         for value in ["options.default", "options?.default", "defaultLimit"] {
             let line = format!("{value} / Number(count) / 100;");
             assert_eq!(code_only_for(&line, "app.js").code, line);
+        }
+    }
+
+    #[test]
+    fn js_division_allows_regex_operands_without_reopening_closed_regexes() {
+        let ratio = "const ratio = total / /[/*]+/.exec(path)[0].length;";
+        let source = format!("function run(raw) {{\n{ratio}\nreturn retry(parse(raw));\n}}");
+        let patch = "+++ b/app.js\n@@ -2,0 +3 @@\n+return retry(parse(raw));";
+        let calls = crate::syntax::parse("app.js", source.as_bytes())
+            .unwrap()
+            .direct_calls();
+        let calls = DirectCalls::from([("app.js".into(), calls)]);
+        let tasks = super::plan_with_source(patch, &calls, &[], |_| Some(source.clone()));
+        let checks = tasks.iter().map(|t| t.name).collect::<Vec<_>>();
+        assert!(checks.contains(&"recovery") && checks.contains(&"boundaries"));
+
+        for prefix in [
+            "total / ",
+            "total/\t",
+            "total / /* note */ ",
+            "total\n / ",
+            "total /\n ",
+            "total / // denominator\n",
+        ] {
+            let mut mask = CodeMask::new("app.ts");
+            let source = format!("const ratio = {prefix}/[/*]retry(fake)/.test(path); real();");
+            let line = source.lines().map(|s| mask.line(s)).last().unwrap();
+            assert!(line.code.ends_with("_.test(path); real();"), "{source}");
+            assert_eq!(
+                line.source_offset(line.code.find("real").unwrap()),
+                source.lines().last().unwrap().find("real").unwrap()
+            );
+            assert_eq!(mask.line("next();").code, "next();");
+        }
+        for prefix in ["/a/", "/a/gi", "/a/ /* note */", "/a/\n", "total / /a/"] {
+            let mut mask = CodeMask::new("app.js");
+            let source = format!("const result = {prefix} / Number(count) / 100;");
+            let line = source.lines().map(|s| mask.line(s)).last().unwrap();
+            assert!(line.code.ends_with("/ Number(count) / 100;"), "{source}");
         }
     }
 
