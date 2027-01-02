@@ -180,7 +180,9 @@ async function usage(file) {
       // An untagged end after a context can be a replay from the
       // previous task. A first tagged start makes its own end mandatory.
       // Retain counters collected since that context, as for a late start.
-      if (id !== undefined && id === pendingStartId) {
+      // An untagged increase only resolves the pending start while its
+      // credit holds. A delayed tagged snapshot can revoke that credit.
+      if (id !== undefined && id === pendingStartId && !taskCounted) {
         closedTurns.delete(id);
         pendingStartId = undefined;
       }
@@ -253,12 +255,12 @@ async function usage(file) {
         corrupt = true;
         totals = undefined;
       } else {
-        if (counts.some((n, i) => n > turnBase[i])) pendingStartId = undefined;
         prev = counts;
         totals = counts;
         // An explicit counter ID can identify an untagged start. Never
         // credit another turn's increase, even if a later event repeats it.
         if (turnOpen && turnId === undefined && typeof id === "string" && !closedTurns.has(id)) {
+          pendingStartId = undefined;
           turnId = id;
         }
         // A closed turn still contributes observed totals, never new credit.
