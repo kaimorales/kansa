@@ -41,7 +41,7 @@ async function usage(file) {
   let taskHasTurnId = false;
   let taskCounted = false;
   let complete = false;
-  let provisional = false;
+  let provisionalId;
   let corrupt = false;
   let meta = null;
   let metaCorrupt = false;
@@ -51,16 +51,19 @@ async function usage(file) {
   const revokeUsage = () => {
     // Any counter that invalidates a closed turn requires a fresh start
     // or turn ID. A context refresh alone cannot certify the new usage.
-    if (complete) {
+    if (complete || provisionalId !== undefined) {
+      // Revoke the counters, but a first explicit start for this
+      // provisional turn can still establish a fresh baseline.
       turnId = null;
       completedId = undefined;
-      provisional = false;
     }
     complete = false;
     taskCounted = false;
   };
   const openNewTurn = (id, fromTaskStart) => {
     if (turnOpen && typeof turnId === "string") closedTurns.add(turnId);
+    provisionalId = undefined;
+    completedId = undefined;
     turnBase = prev || [0, 0, 0];
     complete = false;
     taskCounted = false;
@@ -77,9 +80,12 @@ async function usage(file) {
     }
   };
   const startTurn = (id, isContext) => {
-    // An untagged refresh cannot recover a rejected completion or
-    // displace a provisional one before its tagged start or end arrives.
-    if (isContext && !turnOpen && id === undefined && (turnId === null || provisional)) return;
+    // A refresh after an untagged end may begin another task. Withhold
+    // certification until a tagged event resolves the provisional turn.
+    if (isContext && !turnOpen && id === undefined && (turnId === null || provisionalId !== undefined)) {
+      complete = false;
+      return;
+    }
     // Context can precede task_started. An explicit start for the same
     // turn strengthens the completion requirement without resetting usage.
     if (turnOpen && typeof id === "string" && turnId === id) {
@@ -170,26 +176,31 @@ async function usage(file) {
       // An untagged end after a context can be a replay from the
       // previous task. A first tagged start makes its own end mandatory.
       // Retain counters collected since that context, as for a late start.
-      if (complete && provisional && id === completedId) {
+      if (id !== undefined && id === provisionalId) {
         closedTurns.delete(id);
-        turnId = id;
-        turnOpen = true;
-        completedId = undefined;
-        complete = false;
-        provisional = false;
+        provisionalId = undefined;
+        if (taskCounted) {
+          turnId = id;
+          turnOpen = true;
+          completedId = undefined;
+          complete = false;
+        }
       }
       if (!closedTurns.has(id)) startTurn(id, false);
     } else if (payload?.type === "task_complete") {
       const id = readTurnId(payload);
       // Ignore delayed completions from an already-closed turn, even after the last valid completion.
       if (typeof id === "string" && closedTurns.has(id) && id !== turnId) {
-        if (complete && id === completedId) provisional = false;
+        if (id === provisionalId) {
+          complete = taskCounted;
+          provisionalId = undefined;
+        }
         continue;
       }
       // A completion without an ID cannot finish or invalidate a tagged
       // task. A replay from a previous turn can arrive before its real end.
       const pendingContext = turnOpen && typeof turnId === "string" && !taskCounted;
-      if (id === undefined && (taskHasTurnId || pendingContext || (complete && !turnOpen))) continue;
+      if (id === undefined && (taskHasTurnId || pendingContext || complete || provisionalId !== undefined)) continue;
       const idMatches =
         id !== null &&
         turnId !== null &&
@@ -201,7 +212,7 @@ async function usage(file) {
       taskHasTurnId = false;
       if (typeof id === "string") closedTurns.add(id);
       if (typeof turnId === "string") closedTurns.add(turnId);
-      provisional = complete && id === undefined && typeof turnId === "string";
+      provisionalId = complete && id === undefined ? turnId : undefined;
       completedId = complete ? turnId ?? id : undefined;
       turnId = complete ? undefined : null;
     } else if (payload?.type === "token_count" && payload.info != null) {
@@ -214,13 +225,13 @@ async function usage(file) {
       const covers = (a, b) => a.every((n, i) => n >= b[i]) && a[0] - a[1] >= b[0] - b[1];
       // Replaying the completed turn can repeat its untagged counters.
       // Only an exact repeat is inert. New usage still needs a completion.
-      if (complete && !turnOpen && id === undefined && valid && prev &&
+      if ((complete || provisionalId !== undefined) && id === undefined && valid && prev &&
           counts.every((n, i) => n === prev[i])) continue;
       // A delayed snapshot from an earlier turn raises the baseline even
       // if its untagged copy arrived first. A replay of the completed
       // turn's own counters cannot revoke that turn's credit.
       if (valid && prev && closedTurns.has(id) && covers(prev, counts)) {
-        if ((turnOpen || complete) && !(complete && id === completedId) && covers(counts, turnBase)) {
+        if ((turnOpen || complete || provisionalId !== undefined) && id !== completedId && covers(counts, turnBase)) {
           turnBase = counts;
           if (covers(counts, prev)) revokeUsage();
         }

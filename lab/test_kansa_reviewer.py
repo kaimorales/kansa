@@ -45,7 +45,7 @@ attempt = len((root_home / "calls").read_text().splitlines())
 result = os.environ["RESULT"]
 if result == "log_error" and attempt == 1:
     (root_home / "fail-mktemp").touch()
-if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "missing_final_total", "decreasing_counter", "decreasing_uncached", "child_only", "extra_root", "missing_meta", "malformed_child_meta", "malformed_child_str", "malformed_child_obj", "malformed_child_spawn", "valid_child_spawn", "copied_child", "orphaned_child_spawn", "duplicate_session", "unnamed_root_copy", "anonymous_copies", "bad_source_copy", "detached_fork", "zero_usage", "zero_then_nonzero", "interrupted_followup", "interrupted_turn_context", "stale_turn_complete", "late_model_change", "valid_then_stale_complete", "stale_then_valid_complete", "superseded_turn_complete", "rejected_zero_turn_complete", "repeated_turn_context", "repeated_start", "context_before_start", "untagged_refresh_context", "context_only_turn_id", "matching_followup_turns", "switched_model") or (
+if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_model", "malformed_final", "missing_final_total", "decreasing_counter", "decreasing_uncached", "child_only", "extra_root", "missing_meta", "malformed_child_meta", "malformed_child_str", "malformed_child_obj", "malformed_child_spawn", "valid_child_spawn", "copied_child", "orphaned_child_spawn", "duplicate_session", "unnamed_root_copy", "anonymous_copies", "bad_source_copy", "detached_fork", "zero_usage", "zero_then_nonzero", "interrupted_followup", "interrupted_turn_context", "interrupted_context_only", "stale_turn_complete", "late_model_change", "valid_then_stale_complete", "stale_then_valid_complete", "superseded_turn_complete", "rejected_zero_turn_complete", "repeated_turn_context", "repeated_start", "context_before_start", "untagged_refresh_context", "context_only_turn_id", "matching_followup_turns", "switched_model") or (
     result in ("repeat_partial", "repeat_double_first", "readonly_meter", "readonly_fail") and attempt == 1
 ) or (
     result == "partial" and model == "gpt-6.2-astra"
@@ -118,7 +118,7 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
                 print(json.dumps(dict(type="event_msg", payload=dict(type="token_count",
                                  info=dict(total_token_usage=dict(input_tokens=60, cached_input_tokens=2, output_tokens=4))))), file=log)
             turn_a = dict(turn_id="turn-a") if result in ("stale_turn_complete", "late_model_change", "valid_then_stale_complete", "stale_then_valid_complete", "superseded_turn_complete", "rejected_zero_turn_complete", "repeated_turn_context", "repeated_start", "context_before_start", "untagged_refresh_context", "matching_followup_turns") and model == "gpt-6.2-sol" else {}
-            if result == "context_only_turn_id" and model == "gpt-6.2-sol":
+            if result in ("context_only_turn_id", "interrupted_context_only") and model == "gpt-6.2-sol":
                 print(json.dumps(dict(type="event_msg", payload=dict(type="task_started"))), file=log)
                 print(json.dumps(dict(type="turn_context", payload=dict(model=reported_model, turn_id="turn-ctx"))), file=log)
             else:
@@ -176,7 +176,7 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
                         print(json.dumps(dict(type="event_msg", payload=dict(type="task_complete", turn_id="turn-a"))), file=log)
                     if result == "interrupted_followup" and model == "gpt-6.2-sol":
                         print(json.dumps(dict(type="event_msg", payload=dict(type="task_started"))), file=log)
-                    if result == "interrupted_turn_context" and model == "gpt-6.2-sol":
+                    if result in ("interrupted_turn_context", "interrupted_context_only") and model == "gpt-6.2-sol":
                         print(json.dumps(dict(type="turn_context", payload=dict(model=reported_model))), file=log)
                     if result in ("stale_turn_complete", "late_model_change", "valid_then_stale_complete", "stale_then_valid_complete", "matching_followup_turns") and model == "gpt-6.2-sol":
                         print(json.dumps(dict(type="event_msg", payload=dict(type="task_started", turn_id="turn-b"))), file=log)
@@ -785,6 +785,19 @@ class SessionTests(unittest.TestCase):
                 ([tokens(100), closed, begin_b, tokens(105, turn_id="b"), tokens(100, turn_id="a"), end_b], True),
                 ([tokens(100), closed, start, tokens(105, turn_id="a"), finish], False),
                 ([tokens(100), closed, start, tokens(105, turn_id="b"), event("task_complete", turn_id="c")], False),
+                ([tokens(12), finish, refresh], False),
+                ([tokens(12), finish, refresh, finish], False),
+                ([tokens(12), finish, refresh, closed], True),
+                ([tokens(100), closed, context_b, tokens(105), finish,
+                  tokens(105, turn_id="a"), begin_b, tokens(110), end_b], True),
+                ([tokens(100), closed, context_b, tokens(105), finish, refresh,
+                  tokens(105, turn_id="a"), refresh, begin_b, tokens(110), end_b], True),
+                ([tokens(100), closed, context_b, tokens(105), finish,
+                  tokens(105, turn_id="a"), begin_b, tokens(105), end_b], False),
+                ([tokens(100), closed, context_b, tokens(105), finish,
+                  tokens(105, turn_id="a"), begin_b, tokens(110), finish], False),
+                ([tokens(100), closed, context_b, tokens(105), finish,
+                  tokens(105, turn_id="a"), end_b, begin_b, tokens(110), end_b], False),
                 ([tokens(12), finish, context_b, tokens(15), finish, refresh, begin_b], False),
                 ([tokens(12), finish, context_b, tokens(15), finish, refresh, begin_b, tokens(16), finish], False),
                 ([tokens(12), finish, context_b, tokens(15), finish, refresh, begin_b, tokens(16), end_b], True),
@@ -1299,6 +1312,7 @@ class ReviewerTests(unittest.TestCase):
         for case, expected_sol in (
             ("interrupted_followup", 100),
             ("interrupted_turn_context", 100),
+            ("interrupted_context_only", 100),
             ("stale_turn_complete", 105),
             ("superseded_turn_complete", 105),
             ("rejected_zero_turn_complete", 105),
