@@ -71,6 +71,7 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
         files.append((sessions / f"rollout-valid-child-spawn-{attempt}.jsonl", "valid_child_spawn", "gpt-6.2-sol"))
     if result == "copied_child" and attempt == 1:
         files.append((sessions / "rollout-child-copy.jsonl", "child_copy", "gpt-6.2-sol"))
+        files.append((sessions / "rollout-fork-copy.jsonl", "fork_copy", "gpt-6.2-sol"))
     if result == "orphaned_child_spawn" and attempt == 1:
         files.append((sessions / f"rollout-orphaned-child-spawn-{attempt}.jsonl", "orphaned_child_spawn", "gpt-6.2-sol"))
     if result == "duplicate_session":
@@ -94,6 +95,8 @@ if result in ("clean", "truncated", "repeat", "log_error", "unfinished", "bad_mo
                 print(json.dumps(dict(type="session_meta", payload=dict(source=dict(subagent={"": None})))), file=log)
             elif is_root == "bad_child_spawn":
                 print(json.dumps(dict(type="session_meta", payload=dict(source=dict(subagent=dict(thread_spawn=dict(parent_thread_id="", depth=1)))))), file=log)
+            elif is_root == "fork_copy":
+                print(json.dumps(dict(type="session_meta", payload=dict(source="exec", forked_from_id="01a2-root"))), file=log)
             elif is_root == "child_copy":
                 print(json.dumps(dict(type="session_meta", payload=dict(source=dict(subagent=dict(thread_spawn=dict(parent_thread_id="01a2-root", depth=1)))))), file=log)
             elif is_root == "valid_child_spawn":
@@ -286,6 +289,24 @@ class SessionTests(unittest.TestCase):
             latest = ["model", 180, *copies[1][2:]]
             for rows in permutations([root, fork, newer, oldest, latest]):
                 self.assertEqual([r[1] for r in _observed_sessions(rows)], [180])
+
+    def test_fork_and_spawn_copies_match_only_compatible_children(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        root = ["judge", 80, 2, 4, True, True, "r", None, 0, "exec"]
+        spawn = ["model", 100, 2, 4, True, False, "s", "r", 1, "thread_spawn"]
+        fork = [*spawn[:8], None, "exec"]
+        for named, other in [(spawn, fork), (fork, spawn)]:
+            copy = ["model", 120, *other[2:6], None, *other[7:]]
+            for rows in permutations([root, named, copy]):
+                self.assertCountEqual(list(_observed_sessions(rows)), [root, copy])
+            sibling = [*named[:6], "t", *named[7:]]
+            exact = [*named[:6], None, *other[7:]]
+            self.assertCountEqual(list(_observed_sessions([root, named, sibling, exact])), [root, named, sibling])
+        wrong = [*spawn[:6], None, "r", 2, "thread_spawn"]
+        rows = [root, fork, wrong]
+        self.assertCountEqual(list(_observed_sessions(rows)), rows)
 
     def test_metadata_free_copies_do_not_add_same_model_usage(self):
         from lab.kansa_reviewer import _observed_sessions

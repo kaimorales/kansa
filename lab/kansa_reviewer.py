@@ -405,8 +405,18 @@ def _observed_sessions(sessions: list):
                 ancestors = parents.setdefault(row[6], set())
                 if row[7] is not None:
                     ancestors.add(row[7])
-                named.setdefault(group, set()).add(row[6])
                 known_roles.setdefault(row[0], set()).add(row[6])
+    depths = _parent_depths(sessions, parents, declared_depths)
+
+    def session_group(row):
+        # Use the same key for named and anonymous copies. A fork can
+        # omit depth, while a spawn records it on the same parent edge.
+        root, parent, kind = _session_role((row[0], row[5], *row[7:]))
+        depth = row[8]
+        if depth is None and parent is not None:
+            _, depth = _fork_depth(parent, parents, depths)
+        return row[0], root, parent, depth, kind
+
     # A damaged copy cannot erase provenance supplied by another file.
     for model, ids in unknown_roles.items():
         ids.difference_update(known_roles.get(model, ()))
@@ -418,15 +428,15 @@ def _observed_sessions(sessions: list):
             unidentified.setdefault(row[0], []).append(row)
             continue
         if identity is None:
-            group = (row[0], row[5], *row[7:])
-            anonymous.setdefault(group, []).append(row)
+            anonymous.setdefault(session_group(row), []).append(row)
             continue
+        if row[5] is not None:
+            named.setdefault(session_group(row), set()).add(identity)
         snapshots.setdefault((identity, row[0]), []).append(row)
 
     # Resolve anonymous groups together. An ID with damaged provenance
     # can account for at most one distinct role, even across several logs.
     candidates = {}
-    depths = _parent_depths(sessions, parents, declared_depths)
     for group in anonymous:
         model, root, parent, depth, *_ = group
         minimum = 0
