@@ -65,10 +65,15 @@ async function usage(file) {
     // An untagged start resets the baseline, but the next tagged start
     // can still identify the provisional task until new work is observed.
     replayThrough = undefined;
+    const prior = pendingStart;
     pendingStart = undefined;
     if (fromTaskStart && id === undefined) {
       if (provisionalId !== undefined) {
         pendingStart = { id: provisionalId, requiresId: true };
+      } else if (turnOpen && taskCounted && prior?.at && !prior.end) {
+        // Another anonymous start is also a replay if the earlier
+        // snapshot covers all work up to this newer boundary.
+        pendingStart = { ...prior, at: prev };
       } else if (turnOpen && typeof turnId === "string" && taskCounted) {
         // If the increase belongs to an older turn, the start was a
         // repeat. Preserve both the identity and how it was established.
@@ -98,8 +103,19 @@ async function usage(file) {
     if (isContext && id === undefined && pendingStart?.end) {
       // If the displaced turn really ended, this refresh starts a new
       // task. Keep both interpretations until a counter resolves it.
-      if (turnOpen) pendingStart.refresh ??= prev;
-      else pendingStart = undefined;
+      if (!turnOpen && complete) {
+        const prior = pendingStart;
+        // Keep the anonymous path live without losing a pending rejection
+        // or a follow-up that never advanced beyond its own start.
+        if (prior.refresh && !prev.some((n, i) => n > prior.refresh[i])) {
+          prior.end = "mismatch";
+        }
+        openNewTurn(undefined, false);
+        pendingStart = prior;
+        pendingStart.refresh = prev;
+      } else {
+        pendingStart.refresh ??= prev;
+      }
     }
     if (isContext && !turnOpen && id === undefined &&
         (turnId === null || provisionalId !== undefined || pendingStart?.at)) {
@@ -236,7 +252,11 @@ async function usage(file) {
       if (pendingStart?.at && id === pendingStart.id) {
         // An older counter may still prove this start was a replay.
         // Remember the end in that interpretation only.
-        if (pendingStart.end !== "mismatch") pendingStart.end = "matched";
+        if (pendingStart.refresh && pendingStart.end === "untagged") {
+          pendingStart.confirmed = true;
+        } else if (pendingStart.end !== "mismatch") {
+          pendingStart.end = "matched";
+        }
         continue;
       }
       if (pendingStart && id === pendingStart.id) pendingStart = undefined;
@@ -251,7 +271,10 @@ async function usage(file) {
       // A late counter may still resolve a seemingly anonymous task.
       // Keep its completion under both interpretations until then.
       if (pendingStart?.at) {
-        if (id !== undefined) {
+        if (pendingStart.refresh && pendingStart.end === "matched" &&
+            !prev.some((n, i) => n > pendingStart.refresh[i])) {
+          pendingStart.end = "mismatch";
+        } else if (id !== undefined) {
           if (!pendingStart.refresh) pendingStart.end = "mismatch";
         } else if (!pendingStart.end && !pendingStart.requiresId
                    && prev.some((n, i) => n > pendingStart.at[i])) {
@@ -308,7 +331,18 @@ async function usage(file) {
         pendingStart = undefined;
         const floor = pending.foreign ?? counts;
         const originalBase = covers(counts, floor) ? counts : floor;
-        if (pending.refresh) {
+        if (pending.refresh && pending.end === "untagged") {
+          // An anonymous context refresh cannot confirm a provisional
+          // end. Only its own tagged end can do so before usage advances.
+          turnBase = originalBase;
+          turnOpen = false;
+          taskCounted = covers(pending.refresh, prev) && covers(prev, turnBase) && !covers(turnBase, prev);
+          complete = taskCounted && pending.confirmed === true;
+          completedId = taskCounted ? pending.id : undefined;
+          provisionalId = complete ? undefined : completedId;
+          turnId = taskCounted ? undefined : null;
+          taskHasTurnId = false;
+        } else if (pending.refresh) {
           // The live state describes the anonymous follow-up. It can
           // only claim usage after the refresh, and only if the earlier
           // task had earned credit before its matching end.
@@ -363,7 +397,7 @@ async function usage(file) {
         if (turnOpen && turnId === undefined && typeof id === "string" && !closedTurns.has(id)) {
           // Identifying this counter does not settle whether a preceding
           // completion had already closed the task that earned it.
-          if (!pendingStart?.end) pendingStart = undefined;
+          if (!pendingStart?.at) pendingStart = undefined;
           turnId = id;
         }
         // A closed turn still contributes observed totals, never new credit.
