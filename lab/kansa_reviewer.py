@@ -445,13 +445,13 @@ def _observed_sessions(sessions: list):
         root, parent, kind = _session_role((row[0], row[5], *row[7:]))
         depth = row[8]
         if depth is None and parent is not None:
-            # A named fork can omit the depth a spawn declares on the
-            # same edge in another model. Child evidence is more specific
-            # than the parent's depth inferred from a different sibling.
-            declared = declared_depths.get(row[6], ())
-            if (kind is None and len(declared) == 1
+            # A spawn or descendant can resolve this fork's own depth
+            # even when sibling records disagree about its parent. A
+            # parented session cannot itself be at or below depth zero.
+            levels = depths.get(row[6], ())
+            if (kind is None and len(levels) == 1 and min(levels) > 0
                     and declared_roles[row[6]] == {(root, parent, kind)}):
-                depth = next(iter(declared))
+                depth = next(iter(levels))
             else:
                 _, depth = _fork_depth(parent, parents, depths)
         return row[0], root, parent, depth, kind

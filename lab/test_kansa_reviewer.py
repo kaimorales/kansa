@@ -343,16 +343,18 @@ class SessionTests(unittest.TestCase):
         rows = [root, fork, wrong]
         self.assertCountEqual(list(_observed_sessions(rows)), rows)
 
-        # Another child can make the absent parent's inferred depth
-        # ambiguous without changing this session's own declared depth.
+        # A sibling can make the parent's depth ambiguous even when a
+        # spawn or a descendant resolves the named fork's own level.
         declared = ["judge", *spawn[1:]]
+        child = ["judge", *spawn[1:6], "leaf", "s", 2, "thread_spawn"]
         conflict = ["judge", *spawn[1:6], "other", "r", 2, "thread_spawn"]
         for named, alias in ((fork, spawn), (spawn, fork), (fork, fork)):
             for amount in (100, 120):
                 copy = ["model", amount, *alias[2:6], None, *alias[7:]]
-                for rows in permutations([named, declared, conflict, copy]):
-                    observed = [r[1] for r in _observed_sessions(rows) if r[0] == "model"]
-                    self.assertEqual(observed, [amount])
+                for evidence in (declared, child):
+                    for rows in permutations([named, evidence, conflict, copy]):
+                        observed = [r[1] for r in _observed_sessions(rows) if r[0] == "model"]
+                        self.assertEqual(observed, [amount])
         # Even a parent's own conflicting depth cannot relabel the
         # session, nor can it make an incompatible spawn a copy.
         parent = ["judge", 80, 2, 4, True, False, "r", "x", 1, "thread_spawn"]
@@ -362,8 +364,16 @@ class SessionTests(unittest.TestCase):
                 observed = [r[1] for r in _observed_sessions(rows) if r[0] == "model"]
                 self.assertEqual(observed, expected)
         # A different depth or parent still describes a distinct child.
-        for extra in (wrong, [*wrong[:7], "other", 1, "thread_spawn"]):
-            rows = [fork, declared, conflict, extra]
+        for evidence in (declared, child):
+            for extra in (wrong, [*wrong[:7], "other", 1, "thread_spawn"]):
+                rows = [fork, evidence, conflict, extra]
+                self.assertCountEqual(list(_observed_sessions(rows)), rows)
+
+        # Conflicting roles or descendants do not establish a unique level.
+        copy = [*spawn[:6], None, *spawn[7:]]
+        for extra in (["judge", *fork[1:7], "q", None, "exec"],
+                      [*child[:6], "leaf2", "s", 3, "thread_spawn"]):
+            rows = [fork, child, conflict, copy, extra]
             self.assertCountEqual(list(_observed_sessions(rows)), rows)
 
     def test_metadata_free_copies_do_not_add_same_model_usage(self):
