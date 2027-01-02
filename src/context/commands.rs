@@ -1027,6 +1027,10 @@ mod tests {
         git.read(&["init", "-q"]).unwrap();
         for (path, source) in [
             (
+                "block.js",
+                "if (ready) { setup(); } /[/*]/.test(path);\nparcel('pack');",
+            ),
+            (
                 "condition.ts",
                 "if (\n  enabled\n) /[/*]/.test(value) && parcel('pack');",
             ),
@@ -1050,6 +1054,7 @@ mod tests {
         assert_eq!(
             output.lines().skip(1).collect::<Vec<_>>(),
             [
+                "block.js:2:parcel('pack');",
                 "condition.ts:3:) /[/*]/.test(value) && parcel('pack');",
                 "division.js:2:/ count && /[/*]/.test(value) && run(['parcel', 'pack']);",
                 "nested.ts:2:check(value)) /[//]/.test(value) && parcel('pack');",

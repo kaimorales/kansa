@@ -487,13 +487,38 @@ fn js_expression_start(prefix: &str) -> bool {
         )
 }
 
+// A declaration ends in a statement block. An expression such as
+// "const f = function () {}" ends in a value instead.
+fn js_declaration(head: &str, word: &str, keyword: &str) -> bool {
+    let mut before = if word == keyword {
+        head
+    } else if let Some(prefix) = head.strip_suffix(keyword) {
+        prefix.trim_end()
+    } else {
+        return false;
+    };
+    for modifier in ["async", "default", "export"] {
+        let (prefix, last) = js_last_word(before);
+        if last == modifier {
+            before = prefix;
+        }
+    }
+    before.is_empty() || before.ends_with([';', '{', '}'])
+}
+
 fn js_control_keyword(prefix: &str) -> bool {
     let (head, word) = js_last_word(prefix);
     match word {
-        "if" | "while" | "for" | "with" => !head.ends_with('.'),
+        "if" | "while" | "for" | "with" | "switch" | "catch" => !head.ends_with('.'),
         "await" => head.ends_with("for"),
-        _ => false,
+        _ => js_declaration(head.trim_end_matches('*').trim_end(), word, "function"),
     }
+}
+
+fn js_block_keyword(prefix: &str) -> bool {
+    let (head, word) = js_last_word(prefix);
+    (!head.ends_with('.') && matches!(word, "else" | "do" | "try" | "catch" | "finally"))
+        || js_declaration(head, word, "class")
 }
 
 // A line break alone does not end a JS expression.
@@ -1208,7 +1233,10 @@ pub(crate) struct CodeMask {
     missing_template_opener: bool,
     js_after_value: bool,
     js_after_keyword: bool,
+    // Track whether closing delimiters permit a new statement or finish a value.
+    js_statement_start: bool,
     js_parens: Vec<bool>,
+    js_blocks: Vec<bool>,
     jsx: Vec<Jsx>,
     tsx_pending: TsxContinuation,
     tsx_delimiters: Vec<char>,
@@ -1229,7 +1257,9 @@ impl CodeMask {
             missing_template_opener: false,
             js_after_value: false,
             js_after_keyword: false,
+            js_statement_start: true,
             js_parens: Vec::new(),
+            js_blocks: Vec::new(),
             jsx: Vec::new(),
             tsx_pending: TsxContinuation::None,
             tsx_delimiters: Vec::new(),
@@ -1274,7 +1304,9 @@ impl CodeMask {
             && self.missing_template_opener == other.missing_template_opener
             && self.js_after_value == other.js_after_value
             && self.js_after_keyword == other.js_after_keyword
+            && self.js_statement_start == other.js_statement_start
             && self.js_parens == other.js_parens
+            && self.js_blocks == other.js_blocks
             && self.jsx == other.jsx
             && self.tsx_pending == other.tsx_pending
             && self.tsx_delimiters == other.tsx_delimiters
@@ -1420,7 +1452,7 @@ impl CodeMask {
         let mut gap = false;
         let mut javascript = self.style.strings.javascript();
         let mut regex_possible = javascript;
-        let mut after_condition = false;
+        let mut statement_start = self.js_statement_start;
         let mut after_postfix = false;
         let mut after_jsx = false;
         while let Some((i, c)) = chars.next() {
@@ -1469,9 +1501,11 @@ impl CodeMask {
                     self.js_after_keyword = false;
                     self.js_after_value = false;
                     self.js_parens.clear();
+                    self.js_blocks.clear();
                     javascript = self.style.strings.javascript();
                     regex_possible = javascript;
-                    after_condition = false;
+                    statement_start = self.style.strings == StringStyle::ComponentScript;
+                    self.js_statement_start = statement_start;
                     after_postfix = false;
                 }
                 if let Some(len) = tag {
@@ -1614,7 +1648,7 @@ impl CodeMask {
             let update = javascript && (rest.starts_with("++") || rest.starts_with("--"));
             let postfix = javascript
                 && (c == '!' || update)
-                && !after_condition
+                && !statement_start
                 && (after_postfix || js_ends_value(code.trim_end()));
             if markup {
                 code.push(c);
@@ -1623,7 +1657,7 @@ impl CodeMask {
                 && regex_possible
                 && !after_postfix
                 && (!clean.is_empty() || !self.js_after_value)
-                && (after_condition || js_expression_start(&clean))
+                && (statement_start || js_expression_start(&clean))
                 && !jsx_closing_tag(&clean, &rest[1..])
                 && !after_jsx
             {
@@ -1706,7 +1740,17 @@ impl CodeMask {
                         js_control_keyword(&clean)
                     });
                 }
-                after_condition = c == ')' && self.js_parens.pop().unwrap_or(false);
+                statement_start = match c {
+                    ')' => self.js_parens.pop().unwrap_or(false),
+                    '{' => {
+                        let block = statement_start || js_block_keyword(&clean);
+                        self.js_blocks.push(block);
+                        block
+                    }
+                    '}' => self.js_blocks.pop().unwrap_or(true),
+                    ';' => true,
+                    _ => false,
+                };
             }
             let end = chars.peek().map_or(text.len(), |&(pos, _)| pos);
             clean.push_str(&text[i..end]);
@@ -1737,9 +1781,12 @@ impl CodeMask {
                 };
             }
             self.js_after_keyword = js_control_keyword(&code);
+            self.js_statement_start = statement_start || js_block_keyword(&code);
             self.js_after_value = after_postfix
                 || after_jsx
-                || (!self.js_after_keyword && !after_condition && js_ends_value(&code));
+                || (!self.js_after_keyword
+                    && !self.js_statement_start
+                    && (code.ends_with('}') || js_ends_value(&code)));
         }
         MaskedLine {
             in_return: self.return_shape(&code),
@@ -3554,6 +3601,45 @@ mod tests {
         mask.line("fn(... /*");
         assert!(mask.line("retry(parse(fake))").code.is_empty());
         assert_eq!(mask.line("*/ values);").code, "values);");
+    }
+
+    #[test]
+    fn js_statement_blocks_allow_regexes_but_objects_allow_division() {
+        for block in [
+            "if (ready) { setup(); }",
+            "if (ready)\n{\n  setup({ nested: {} });\n} /* done */",
+            "if (ready) {} else { run(); }",
+            "while (ready) { if (done) break; }",
+            "for (const x of xs) {}",
+            "switch (kind) { default: break; }",
+            "try {} catch (error) {}",
+            "try {} finally {}",
+            "function init() { return {}; }",
+            "export async function init() {}",
+            "function* entries() {}",
+            "class Store {}",
+            "{ setup(); }",
+        ] {
+            let mut mask = CodeMask::new("app.js");
+            let source = format!("{block} /[/*]retry(fake)/.test(path);");
+            let last = source.lines().map(|line| mask.line(line)).last().unwrap();
+            assert!(last.code.ends_with("_.test(path);"), "{block}");
+            assert_eq!(mask.line("run();").code, "run();", "{block}");
+        }
+        for value in [
+            "const result = {}",
+            "const result =\n{ value: { n: 1 } }",
+            "return { valueOf() { return 4; } }",
+            "const result = function () {}",
+            "const result = class Store {}",
+        ] {
+            for gap in [" ", "\n"] {
+                let mut mask = CodeMask::new("app.js");
+                let source = format!("{value}{gap}/ Number(count) / 100;");
+                let last = source.lines().map(|line| mask.line(line)).last().unwrap();
+                assert!(last.code.ends_with("/ Number(count) / 100;"), "{source}");
+            }
+        }
     }
 
     #[test]
