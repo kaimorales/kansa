@@ -472,6 +472,53 @@ class SessionTests(unittest.TestCase):
                 self.assertCountEqual(list(_observed_sessions(order)), [fork, damaged, copy])
             self.assertEqual(list(_observed_sessions([damaged, copy])), [copy])
 
+        # A recorded standalone role also rules out inferring a root or child.
+        review = ["judge", 20, 0, 1, True, False, "a", None, None, "review"]
+        for root, parent, depth, kind in [
+            (True, None, 0, "exec"), (False, "root", None, "exec"), (False, "root", 1, "thread_spawn")
+        ]:
+            copy = ["model", 120, 0, 1, True, root, None, parent, depth, kind]
+            for order in permutations([review, damaged, copy]):
+                self.assertCountEqual(list(_observed_sessions(order)), [review, damaged, copy])
+        same = ["model", 120, 0, 1, True, False, None, None, None, "review"]
+        self.assertCountEqual(list(_observed_sessions([review, damaged, same])), [review, same])
+
+    def test_inferred_standalone_and_tree_roles_cannot_share_an_id(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        a, b = [[model, 50, 0, 1, True, None, "x", None, None, None] for model in ("a", "b")]
+        review = ["b", 200, 0, 1, True, False, None, None, None, "review"]
+        for root, parent, depth, kind in [
+            (True, None, 0, "exec"), (False, "p", None, "exec"), (False, "p", 1, "thread_spawn")
+        ]:
+            for tokens in (100, 300):
+                other = ["a", tokens, 0, 1, True, root, None, parent, depth, kind]
+                for order in permutations([a, b, review, other]):
+                    self.assertCountEqual(list(_observed_sessions(order)), [a, b, other if tokens == 100 else review])
+        same = ["a", *review[1:]]
+        self.assertCountEqual(list(_observed_sessions([a, b, review, same])), [review, same])
+
+    def test_declared_depth_takes_priority_over_child_depth(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        root = ["judge", 80, 0, 1, True, True, "r", None, 0, "exec"]
+        child = ["judge", 20, 0, 1, True, False, "c", "r", 2, "thread_spawn"]
+        damaged = ["model", 50, 0, 1, True, None, "r", None, None, None]
+        copy = ["model", 100, 0, 1, True, True, None, None, 0, "exec"]
+        for rows in permutations([root, child, damaged, copy]):
+            self.assertCountEqual(list(_observed_sessions(rows)), [root, child, copy])
+        # Without the parent's declaration the child's depth still constrains it.
+        rows = [child, damaged, copy]
+        self.assertCountEqual(list(_observed_sessions(rows)), rows)
+
+        # A bad grandchild depth must stop at the declared parent.
+        parent = [*child[:8], 1, "thread_spawn"]
+        leaf = [*child[:6], "leaf", "c", 3, "thread_spawn"]
+        rows = [parent, leaf, damaged, copy]
+        self.assertCountEqual(list(_observed_sessions(rows)), [parent, leaf, copy])
+
     def test_shared_id_cannot_have_two_inferred_depths(self):
         from itertools import permutations
         from lab.kansa_reviewer import _observed_sessions

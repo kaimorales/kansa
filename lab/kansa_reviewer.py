@@ -117,6 +117,10 @@ def _ancestors(parent, parents):
     return seen
 
 
+def _standalone(group):
+    return not group[1] and group[2] is None
+
+
 def _assignment_conflict(owners, parents, depths):
     """Find a set of inferred links that cannot all be true together."""
     if parents is None:
@@ -141,8 +145,15 @@ def _assignment_conflict(owners, parents, depths):
     # so a shared depth cannot cancel a different constraint on one path.
     proposals = {(k[0], g[2]): (g, k) for g, k in inferred}
     levels = {name: (next(iter(ds)), ()) for name, ds in depths.items() if len(ds) == 1}
+    roles = {}
     for key, group in owners.items():
         identity, depth = key[0], group[3]
+        # Candidate filtering already honors named roles. Two models may
+        # still infer incompatible roles for an entirely unclassified ID.
+        if identity not in parents and identity not in depths:
+            previous, other = roles.setdefault(identity, (group, key))
+            if _standalone(previous) != _standalone(group):
+                return [(previous, other), (group, key)]
         if depth is None or depth in depths.get(identity, ()):
             continue
         if identity in levels:
@@ -313,18 +324,18 @@ def _match_sessions(candidates: dict, parents=None, depths=None) -> tuple[set, d
     return matched, forced
 
 
-def _parent_depths(sessions, parents):
+def _parent_depths(sessions, parents, declared_depths):
     """Infer parent roles across models, including intervening forks without depth."""
-    depths = {}
+    depths = dict(declared_depths)
     for row in sessions:
         if row is None or row[7] is None:
             continue
         parent, depth = row[7:9]
         depths.setdefault(parent, set())
-        # Every edge to the launch root consumes one level. Follow only
-        # unambiguous ancestry and stop on repeated evidence or a cycle.
+        # Follow unambiguous forks one level at a time. Stop at a declared
+        # depth so a corrupt child cannot change the parent or its ancestors.
         seen = set()
-        while depth and parent not in seen:
+        while depth and parent not in seen and parent not in declared_depths:
             seen.add(parent)
             depth -= 1
             known = depths.setdefault(parent, set())
@@ -335,11 +346,6 @@ def _parent_depths(sessions, parents):
             if len(ancestors) != 1:
                 break
             parent = next(iter(ancestors))
-    # A fork has no explicit depth, but each known edge from a named
-    # ancestor supplies one level, even when the ancestor used another model.
-    for row in sessions:
-        if row is not None and row[6] is not None and row[8] is not None:
-            depths.setdefault(row[6], set()).add(row[8])
     return depths
 
 
@@ -375,9 +381,10 @@ def _observed_sessions(sessions: list):
     # Resolve missing IDs in a separate pass so file order cannot affect
     # attribution. Role, parent, depth and subagent kind distinguish child groups.
     named = {}
-    recorded = {}
     parents = {}
     declared_depths = {}
+    standalone = set()
+    recorded = {}
     anonymous = {}
     known_roles = {}
     unknown_roles = {}
@@ -391,6 +398,8 @@ def _observed_sessions(sessions: list):
                 unknown_roles.setdefault(row[0], set()).add(row[6])
             else:
                 group = (row[0], row[5], *row[7:])
+                if _standalone(group):
+                    standalone.add(row[6])
                 recorded.setdefault(group, []).append(_token_counters(row))
                 named.setdefault(group, set()).add(row[6])
                 known_roles.setdefault(row[0], set()).add(row[6])
@@ -413,7 +422,8 @@ def _observed_sessions(sessions: list):
     # Resolve anonymous groups together. An ID with damaged provenance
     # can account for at most one distinct role, even across several logs.
     candidates = {}
-    depths = _parent_depths(sessions, parents)
+    depths = _parent_depths(sessions, parents, declared_depths)
+    standalone.difference_update(parents, declared_depths)
     for group in anonymous:
         model, root, parent, depth, *_ = group
         minimum = 0
@@ -425,6 +435,7 @@ def _observed_sessions(sessions: list):
         matches = named.get(group, set()) | {
             identity for identity in unknown_roles.get(model, ())
             if identity not in ancestors
+            and (identity not in standalone or _standalone(group))
             # A named fork has a parent even if its depth is unknown.
             and (parent is not None or identity not in parents)
             and (identity not in depths or _compatible_parent(depths[identity], root, parent, minimum, depth))
@@ -453,8 +464,7 @@ def _observed_sessions(sessions: list):
         (g for g, row in measured.items() if row is not None and not covered(g, row)),
         key=evidence, reverse=True,
     )
-    # A child's claimed depth cannot erase the parent's own recorded depth.
-    matched, forced = _match_sessions({g: candidates[g] for g in groups}, parents, depths | declared_depths)
+    matched, forced = _match_sessions({g: candidates[g] for g in groups}, parents, depths)
     for group in groups:
         if group not in matched:
             snapshots[group, group[0]] = anonymous[group]
