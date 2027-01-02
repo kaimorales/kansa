@@ -375,6 +375,7 @@ def _observed_sessions(sessions: list):
     # Resolve missing IDs in a separate pass so file order cannot affect
     # attribution. Role, parent, depth and subagent kind distinguish child groups.
     named = {}
+    recorded = {}
     parents = {}
     declared_depths = {}
     anonymous = {}
@@ -390,6 +391,7 @@ def _observed_sessions(sessions: list):
                 unknown_roles.setdefault(row[0], set()).add(row[6])
             else:
                 group = (row[0], row[5], *row[7:])
+                recorded.setdefault(group, []).append(_token_counters(row))
                 named.setdefault(group, set()).add(row[6])
                 known_roles.setdefault(row[0], set()).add(row[6])
     # A damaged copy cannot erase provenance supplied by another file.
@@ -441,14 +443,14 @@ def _observed_sessions(sessions: list):
         # A stable final key makes tied groups independent of file order.
         return exact, row[1] + row[3], row[1], row[2], repr(group)
 
-    # An identical copy of an explicitly recorded role needs no inference.
-    # One damaged session can have copies both with and without a parent.
-    recorded = {
-        (r[0], r[5], *r[7:], *r[1:4])
-        for copies in snapshots.values() for r in copies if r[5] is not None
-    }
+    def covered(group, row):
+        # An older or identical copy of a recorded role needs no inference.
+        # One real snapshot must cover every counter independently.
+        counts = _token_counters(row)
+        return any(all(a <= b for a, b in zip(counts, known)) for known in recorded.get(group, ()))
+
     groups = sorted(
-        (g for g, row in measured.items() if row is not None and (*g, *row[1:4]) not in recorded),
+        (g for g, row in measured.items() if row is not None and not covered(g, row)),
         key=evidence, reverse=True,
     )
     # A child's claimed depth cannot erase the parent's own recorded depth.
@@ -497,11 +499,15 @@ def _observed_sessions(sessions: list):
             yield measured
 
 
+def _token_counters(row):
+    return row[1] - row[2], row[2], row[3]
+
+
 def _cumulative_snapshot(copies: list):
     """Only report a real snapshot covering cached, uncached and output tokens."""
     if not copies:
         return None
-    counters = {(r[1] - r[2], r[2], r[3]): r for r in copies}
+    counters = {_token_counters(r): r for r in copies}
     return counters.get(tuple(map(max, zip(*counters))))
 
 

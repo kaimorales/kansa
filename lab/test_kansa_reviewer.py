@@ -264,8 +264,16 @@ class SessionTests(unittest.TestCase):
         root = ["model", 100, 2, 4, True, True, "session", None, 0, "exec"]
         fork = [*root[:5], False, "session", "parent", None, "exec"]
         copies = [[*row[:6], None, *row[7:]] for row in (root, fork)]
-        for rows in permutations([root, fork, *copies]):
-            self.assertEqual([r[1] for r in _observed_sessions(rows)], [100])
+        for counters, expected in [
+            ((100, 2, 4), [100]),
+            ((90, 1, 3), [100]),
+            ((90, 3, 3), [90, 100]),  # more cached tokens
+            ((99, 0, 3), [99, 100]),  # more uncached tokens
+            ((90, 1, 5), [90, 100]),  # more output tokens
+        ]:
+            anon = [[row[0], *counters, *row[4:]] for row in copies]
+            for rows in permutations([root, fork, *anon]):
+                self.assertEqual(sorted(r[1] for r in _observed_sessions(rows)), expected)
         later = ["model", 120, 2, 4, *copies[1][4:]]
         for rows in permutations([root, fork, copies[0], later]):
             self.assertEqual([r[1] for r in _observed_sessions(rows)], [120])
