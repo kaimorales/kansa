@@ -820,6 +820,11 @@ mod tests {
                 "inert.js",
                 "if (\n  enabled\n) /[/*]Checkout/.test(value); // Checkout();",
             ),
+            (
+                "spread.js",
+                "const parts = [.../[/*]/.exec(path)];\nCheckout();",
+            ),
+            ("example.js", "const found = [.../Checkout/.exec(path)];"),
         ] {
             std::fs::write(git.dir.join(path), source).unwrap();
         }
@@ -832,6 +837,7 @@ mod tests {
                 "delimiter.ts:3:) /[*/][//]/.test(value) && Checkout();",
                 "division.tsx:2:/ count && /[//]/.test(value) && Checkout();",
                 r"escaped.mjs:2:enabled) /https?:\/\//.test(value) && Checkout();",
+                "spread.js:2:Checkout();",
                 "wrapped.vue:3:(ready) /[/*]/.test(value) && Checkout();",
             ]
         );

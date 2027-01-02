@@ -458,7 +458,10 @@ fn js_last_word(prefix: &str) -> (&str, &str) {
 
 fn js_expression_start(prefix: &str) -> bool {
     let prefix = prefix.trim_end();
-    if prefix.is_empty() || prefix.ends_with(|c: char| "([{,;:?!=+-*%&|^~<>".contains(c)) {
+    if prefix.is_empty()
+        || prefix.ends_with("...")
+        || prefix.ends_with(|c: char| "([{,;:?!=+-*%&|^~<>".contains(c))
+    {
         return true;
     }
     // The export keyword may be on an earlier line. In options.default,
@@ -3475,6 +3478,31 @@ mod tests {
             let line = "/ Number(count) / 100;";
             assert_eq!(mask.line(&format!(" */ {line}")).code, line, "{value}");
         }
+    }
+
+    #[test]
+    fn js_spread_accepts_regex_literals_without_hiding_later_calls() {
+        let patch = "+++ b/app.js\n@@ -1 +1,2 @@\n const parts = [.../[/*]/.exec(path)];\n+return retry(parse(raw));";
+        let checks = names(patch);
+        assert!(checks.contains(&"recovery") && checks.contains(&"boundaries"));
+
+        for prefix in ["fn(...", "fn(... ", "fn(... /* note */ ", "fn(...\n"] {
+            let mut mask = CodeMask::new("app.ts");
+            let source = format!("{prefix}/[/*]retry(fake)/g.exec(path));");
+            let line = source.lines().map(|s| mask.line(s)).last().unwrap();
+            assert!(line.code.ends_with("_.exec(path));"), "{prefix}");
+            assert_eq!(mask.line("run();").code, "run();");
+        }
+        for line in [
+            "const ratio = 1. / Number(count) / 100;",
+            "fn(...items, a.b / n / 2);",
+        ] {
+            assert_eq!(code_only_for(line, "app.js").code, line);
+        }
+        let mut mask = CodeMask::new("app.js");
+        mask.line("fn(... /*");
+        assert!(mask.line("retry(parse(fake))").code.is_empty());
+        assert_eq!(mask.line("*/ values);").code, "values);");
     }
 
     #[test]
