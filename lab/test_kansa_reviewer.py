@@ -676,8 +676,11 @@ class SessionTests(unittest.TestCase):
 
         damaged = ["model", 50, 0, 1, True, None, "e", None, None, None]
         fork = ["model", 100, 0, 1, True, False, None, "p", None, "exec"]
-        for anchor in (child("c", "d", 1), child("d", None, 0)):
-            records = [anchor, child("d", "e", None)]
+        for records in (
+            [child("c", "d", 1), child("d", "e", None)],
+            [child("d", None, 0), child("d", "e", None)],
+            [child("c", "d", 1), child("d", "e", None), child("d", "f", None)],
+        ):
             for identity, parent in (("e", "p"), ("p", "e")):
                 partial = [*damaged[:6], identity, *damaged[7:]]
                 copy = [*fork[:7], parent, *fork[8:]]

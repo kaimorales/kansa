@@ -195,9 +195,11 @@ def _assignment_conflict(owners, parents, depths):
         for neighbor, delta, edge in adjacent.get(name, ()):
             path = (*reason, edge) if edge else reason
             level = depth + delta
-            if level < 0:
-                conflict = path
-            elif neighbor in levels:
+            # Propagate even impossible recorded depths. Dropping one
+            # would let it be seeded again as an unanchored component.
+            if path and min(depth, level) < 0:
+                return list(dict.fromkeys(proposals[c] for c in path))
+            if neighbor in levels:
                 known, other = levels[neighbor]
                 if level == known:
                     continue
