@@ -30,12 +30,21 @@ struct Pair {
 
 pub(super) fn is_test(path: &str) -> bool {
     path.split('/').any(|s| {
-        matches!(s, "tests" | "test" | "__tests__" | "__mocks__" | "fixtures" | "mocks")
-            || s.starts_with("test_")
+        matches!(
+            s,
+            "tests" | "test" | "__tests__" | "__mocks__" | "fixtures" | "mocks"
+        ) || s.starts_with("test_")
             || s.ends_with("_test.go")
             || s.contains(".test.")
             || s.contains(".spec.")
     })
+}
+
+#[test]
+fn jest_mock_directory_requires_an_exact_path_component() {
+    assert!(is_test("lib/__mocks__/client.js"));
+    assert!(!is_test("lib/__mocks__helper/client.js"));
+    assert!(!is_test("lib/native/client.js"));
 }
 
 #[derive(Default)]
