@@ -59,17 +59,26 @@ fn may_resume(path: &str, prefix: &str) -> bool {
             .split('\\')
             .skip(1)
             .any(|rest| rest.trim_start_matches('#').starts_with('(')),
-        Some("js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts" | "vue" | "svelte") => {
+        Some("cs") => prefix.contains(['"', '{']),
+        Some("ts" | "mts" | "cts") => prefix.contains(['\'', '"']),
+        // JSX and component markup can enter an expression at a bare brace.
+        Some("js" | "mjs" | "cjs" | "jsx" | "tsx" | "vue" | "svelte") => {
             prefix.contains(['\'', '"', '{'])
         }
         _ => false,
     }
 }
 
-pub(super) fn comment_only(path: &str, prefix: &str) -> bool {
-    prefix.trim_start().starts_with("//")
-        && !may_resume(path, prefix)
-        && CodeMask::new(path).has_block_comments()
+pub(super) fn comment_only(path: &str, text: &str, start: usize, hit: &str) -> bool {
+    let prefix = &text[..start];
+    if !(prefix.contains("//") || prefix.contains("/*")) || may_resume(path, prefix) {
+        return false;
+    }
+    // Include this occurrence but no later ones. The clean text retains
+    // literals and regexes, whose interpretation can depend on earlier lines.
+    !code_only_for(&text[..start + hit.len()], path)
+        .clean
+        .ends_with(hit)
 }
 
 // Scan the committed lines once, until the visitor has enough evidence or
@@ -159,7 +168,7 @@ fn without_semicolon(statement: &str) -> &str {
 fn wrapper_candidate(text: &str, path: &str, pattern: &str) -> bool {
     text.match_indices(pattern).any(|(start, _)| {
         let prefix = &text[..start];
-        if comment_only(path, prefix)
+        if comment_only(path, text, start, pattern)
             || (!wrapper_prefix(prefix) && !prefix.trim_end().ends_with("*/"))
         {
             return false;
@@ -179,13 +188,8 @@ fn matches_array(masked: &MaskedLine, pattern: &str) -> bool {
 }
 
 fn array_candidate(text: &str, path: &str, pattern: &str) -> bool {
-    // A fresh mask can mistake division for a regex at the start of a line.
-    // Only discard comments here. Verify the quotes against HEAD later.
-    text.contains(pattern)
-        && (code_only_for(text, path).clean.contains(pattern)
-            || text
-                .match_indices(pattern)
-                .any(|(start, _)| may_resume(path, &text[..start])))
+    text.match_indices(pattern)
+        .any(|(start, _)| !comment_only(path, text, start, pattern))
 }
 
 fn shell(path: &str) -> bool {
@@ -533,6 +537,14 @@ mod tests {
         std::fs::write(
             git.dir.join("a.ts"),
             format!("// {}\n/* ['parcel', 'pack'] */\n", "x".repeat(129 * 1024)),
+        )
+        .unwrap();
+        std::fs::write(
+            git.dir.join("ab.ts"),
+            format!(
+                "// {}\nfunction help() {{ /* ['parcel', 'pack'] */ }}\n",
+                "x".repeat(129 * 1024)
+            ),
         )
         .unwrap();
         for (path, source) in [

@@ -323,11 +323,8 @@ pub(super) fn find(
             if !words(text)
                 .take_while(|(_, tail)| text.len() - tail.len() <= end)
                 .any(|(word, tail)| {
-                    names.contains(word)
-                        && !super::commands::comment_only(
-                            path,
-                            &text[..text.len() - tail.len() - word.len()],
-                        )
+                    let start = text.len() - tail.len() - word.len();
+                    names.contains(word) && !super::commands::comment_only(path, text, start, word)
                 })
             {
                 continue;
@@ -710,6 +707,30 @@ mod tests {
     }
 
     #[test]
+    fn csharp_verbatim_strings_can_resume_after_comment_markers() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        std::fs::write(
+            git.dir.join("View.cs"),
+            "var note = $@\"example\n// {Checkout()}\n/* text\"; Checkout();\n// Checkout();\n",
+        )
+        .unwrap();
+        commit_files(&git);
+        let names = BTreeSet::from(["Checkout".to_owned()]);
+        assert_eq!(
+            find(&git, &["Model.cs"], &names).unwrap(),
+            [
+                "View.cs:2:// {Checkout()}",
+                "View.cs:3:/* text\"; Checkout();",
+            ]
+        );
+    }
+
+    #[test]
     fn swift_interpolations_survive_the_line_comment_filter() {
         let temp = tempfile::tempdir().unwrap();
         let git = Repo {
@@ -823,7 +844,7 @@ mod tests {
             std::fs::write(
                 git.dir.join(format!("src/{i:02}.ts")),
                 format!(
-                    "// Checkout();\n  // Checkout();\n{}Checkout();\n",
+                    "// Checkout();\n/* Checkout() */\n  // Checkout();\nfunction help() {{ /* Checkout() */ }}\n{}Checkout();\n",
                     "x ".repeat(100)
                 ),
             )
@@ -845,6 +866,11 @@ mod tests {
         )
         .unwrap();
         std::fs::write(git.dir.join("apps/z.ts"), "Checkout();\nCheckout();\n").unwrap();
+        std::fs::write(
+            git.dir.join("src/widget.tsx"),
+            "const label = <div>\n/* {Checkout()} */\n</div>;",
+        )
+        .unwrap();
         commit_files(&git);
         let names = BTreeSet::from(["Checkout".to_owned()]);
         assert_eq!(
@@ -854,6 +880,7 @@ mod tests {
                 "src/terminator.ts:2:// */ Checkout();",
                 "src/view.ts:2:Checkout();",
                 "src/view.ts:3:Checkout();",
+                "src/widget.tsx:2:/* {Checkout()} */",
                 "apps/z.ts:1:Checkout();",
             ]
         );
