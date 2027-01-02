@@ -425,6 +425,18 @@ class SessionTests(unittest.TestCase):
         deeper = [*leaf[:8], 3, "thread_spawn"]
         self.assertEqual(len(list(_observed_sessions([root, a, b, deeper, fork_b, fork_root]))), 4)
 
+    def test_named_cycle_does_not_duplicate_anonymous_copies(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _launch_complete, _observed_sessions
+
+        a = ["model", 100, 0, 1, True, False, "a", "b", None, "exec"]
+        b = ["model", 200, 0, 1, True, False, "b", "a", None, "exec"]
+        copies = [[*row[:6], None, *row[7:]] for row in (a, b)]
+        for extra in (copies[:1], copies, [[*copies[0][:1], 120, *copies[0][2:]], copies[1]]):
+            for rows in permutations([a, b, *extra]):
+                self.assertEqual(sorted(r[1] for r in _observed_sessions(rows)), [extra[0][1], 200])
+                self.assertFalse(_launch_complete(dict(model="model", sessions=rows)))
+
     def test_anonymous_forks_cannot_make_each_other_ancestors(self):
         from itertools import permutations
         from lab.kansa_reviewer import _observed_sessions

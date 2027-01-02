@@ -169,7 +169,12 @@ def _overlaps(candidates, parents, depths, excluded=(), target=None):
     if parents is not None:
         keys = {key for options in candidates.values() for key in options}
         ids = {key[0] for key in keys}
-        if keys and all(group[2] in ids for group in candidates):
+        # A pre-existing cycle can cover every ID without inferring any
+        # new edge. Its copies still refer to the same named sessions.
+        if keys and all(group[2] in ids for group in candidates) and not any(
+            group[2] in parents.get(key[0], ())
+            for group, options in candidates.items() for key in options
+        ):
             limit = min(limit, len(keys) - 1)
     if target is not None and target > limit:
         return {}
@@ -375,11 +380,15 @@ def _observed_sessions(sessions: list):
         minimum = 0
         if depth is None and parent is not None:
             minimum, depth = _fork_depth(parent, parents, depths)
+        # Only inferred identities can introduce a new ancestry cycle.
+        # Preserve roles already recorded even in an invalid launch.
+        ancestors = _ancestors(parent, parents)
         matches = named.get(group, set()) | {
             identity for identity in unknown_roles.get(model, ())
-            if identity not in depths or _compatible_parent(depths[identity], root, parent, minimum, depth)
+            if identity not in ancestors and (
+                identity not in depths or _compatible_parent(depths[identity], root, parent, minimum, depth)
+            )
         }
-        matches.difference_update(_ancestors(parent, parents))
         candidates[group] = sorted((identity, model) for identity in matches)
 
     # Conflicting snapshots without a cumulative measurement provide no
