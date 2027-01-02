@@ -41,12 +41,24 @@ async function usage(file) {
   let taskHasTurnId = false;
   let taskCounted = false;
   let complete = false;
+  let provisional = false;
   let corrupt = false;
   let meta = null;
   let metaCorrupt = false;
   // A bad source prevents certification but a consistent ID still identifies copies.
   const sessionIds = new Set();
   const closedTurns = new Set();
+  const revokeUsage = () => {
+    // Any counter that invalidates a closed turn requires a fresh start
+    // or turn ID. A context refresh alone cannot certify the new usage.
+    if (complete) {
+      turnId = null;
+      completedId = undefined;
+      provisional = false;
+    }
+    complete = false;
+    taskCounted = false;
+  };
   const openNewTurn = (id, fromTaskStart) => {
     if (turnOpen && typeof turnId === "string") closedTurns.add(turnId);
     turnBase = prev || [0, 0, 0];
@@ -155,11 +167,23 @@ async function usage(file) {
     if (type !== "event_msg") continue;
     if (payload?.type === "task_started") {
       const id = readTurnId(payload);
+      // An untagged end after a context can be a replay from the
+      // previous task. A first tagged start makes its own end mandatory.
+      // Retain counters collected since that context, as for a late start.
+      if (complete && provisional && id === completedId) {
+        closedTurns.delete(id);
+        turnId = id;
+        turnOpen = true;
+        completedId = undefined;
+        complete = false;
+        provisional = false;
+      }
       if (!closedTurns.has(id)) startTurn(id, false);
     } else if (payload?.type === "task_complete") {
       const id = readTurnId(payload);
       // Ignore delayed completions from an already-closed turn, even after the last valid completion.
       if (typeof id === "string" && closedTurns.has(id) && id !== turnId) {
+        if (complete && id === completedId) provisional = false;
         continue;
       }
       // A completion without an ID cannot finish or invalidate a tagged
@@ -177,6 +201,7 @@ async function usage(file) {
       taskHasTurnId = false;
       if (typeof id === "string") closedTurns.add(id);
       if (typeof turnId === "string") closedTurns.add(turnId);
+      provisional = complete && id === undefined && typeof turnId === "string";
       completedId = complete ? turnId ?? id : undefined;
       turnId = complete ? undefined : null;
     } else if (payload?.type === "token_count" && payload.info != null) {
@@ -197,21 +222,11 @@ async function usage(file) {
       if (valid && prev && closedTurns.has(id) && covers(prev, counts)) {
         if ((turnOpen || complete) && !(complete && id === completedId) && covers(counts, turnBase)) {
           turnBase = counts;
-          if (covers(counts, prev)) {
-            // Treat late revocation like a rejected completion. A context
-            // refresh alone cannot open another untagged turn.
-            if (complete) {
-              turnId = null;
-              completedId = undefined;
-            }
-            taskCounted = false;
-            complete = false;
-          }
+          if (covers(counts, prev)) revokeUsage();
         }
         continue;
       }
-      complete = false;
-      taskCounted = false;
+      revokeUsage();
       if (!valid || (prev && !covers(counts, prev))) {
         corrupt = true;
         totals = undefined;
