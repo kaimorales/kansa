@@ -117,8 +117,13 @@ def _ancestors(parent, parents):
     return seen
 
 
-def _standalone(group):
-    return not group[1] and group[2] is None
+def _session_role(group):
+    """Match parent identity and subagent kind across models."""
+    root, parent = group[1:3]
+    # A fork and a thread spawn can describe the same edge with or
+    # without a depth. Preserve specific subagent labels even on forks.
+    kind = group[4] if len(group) > 4 else None
+    return root, parent, None if kind in ("exec", "thread_spawn") else kind
 
 
 def _assignment_conflict(owners, parents, depths):
@@ -127,8 +132,15 @@ def _assignment_conflict(owners, parents, depths):
         return []
     links = {key: set(ids) for key, ids in parents.items()}
     inferred = []
+    roles = {}
     for key, group in owners.items():
         identity, parent = key[0], group[2]
+        # Recorded roles were checked before matching. All models must
+        # agree on any newly inferred role, even when depths are unknown.
+        if identity not in parents:
+            previous, other = roles.setdefault(identity, (group, key))
+            if _session_role(previous) != _session_role(group):
+                return [(previous, other), (group, key)]
         if parent is None or parent in links.get(identity, ()):
             continue
         inferred.append((group, key))
@@ -145,15 +157,8 @@ def _assignment_conflict(owners, parents, depths):
     # so a shared depth cannot cancel a different constraint on one path.
     proposals = {(k[0], g[2]): (g, k) for g, k in inferred}
     levels = {name: (next(iter(ds)), ()) for name, ds in depths.items() if len(ds) == 1}
-    roles = {}
     for key, group in owners.items():
         identity, depth = key[0], group[3]
-        # Candidate filtering already honors named roles. Two models may
-        # still infer incompatible roles for an entirely unclassified ID.
-        if identity not in parents and identity not in depths:
-            previous, other = roles.setdefault(identity, (group, key))
-            if _standalone(previous) != _standalone(group):
-                return [(previous, other), (group, key)]
         if depth is None or depth in depths.get(identity, ()):
             continue
         if identity in levels:
@@ -383,23 +388,24 @@ def _observed_sessions(sessions: list):
     named = {}
     parents = {}
     declared_depths = {}
-    standalone = set()
+    declared_roles = {}
     recorded = {}
     anonymous = {}
     known_roles = {}
     unknown_roles = {}
     for row in sessions:
         if row is not None and row[6] is not None:
-            if row[7] is not None:
-                parents.setdefault(row[6], set()).add(row[7])
             if row[8] is not None:
                 declared_depths.setdefault(row[6], set()).add(row[8])
             if row[5] is None:
                 unknown_roles.setdefault(row[0], set()).add(row[6])
             else:
                 group = (row[0], row[5], *row[7:])
-                if _standalone(group):
-                    standalone.add(row[6])
+                declared_roles.setdefault(row[6], set()).add(_session_role(group))
+                # Keep a key even for a recorded root or standalone role.
+                ancestors = parents.setdefault(row[6], set())
+                if row[7] is not None:
+                    ancestors.add(row[7])
                 recorded.setdefault(group, []).append(_token_counters(row))
                 named.setdefault(group, set()).add(row[6])
                 known_roles.setdefault(row[0], set()).add(row[6])
@@ -423,7 +429,6 @@ def _observed_sessions(sessions: list):
     # can account for at most one distinct role, even across several logs.
     candidates = {}
     depths = _parent_depths(sessions, parents, declared_depths)
-    standalone.difference_update(parents, declared_depths)
     for group in anonymous:
         model, root, parent, depth, *_ = group
         minimum = 0
@@ -432,12 +437,11 @@ def _observed_sessions(sessions: list):
         # Only inferred identities can introduce a new ancestry cycle.
         # Preserve roles already recorded even in an invalid launch.
         ancestors = _ancestors(parent, parents)
+        role = _session_role(group)
         matches = named.get(group, set()) | {
             identity for identity in unknown_roles.get(model, ())
             if identity not in ancestors
-            and (identity not in standalone or _standalone(group))
-            # A named fork has a parent even if its depth is unknown.
-            and (parent is not None or identity not in parents)
+            and (identity not in declared_roles or declared_roles[identity] == {role})
             and (identity not in depths or _compatible_parent(depths[identity], root, parent, minimum, depth))
         }
         candidates[group] = sorted((identity, model) for identity in matches)

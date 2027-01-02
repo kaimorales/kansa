@@ -483,6 +483,49 @@ class SessionTests(unittest.TestCase):
         same = ["model", 120, 0, 1, True, False, None, None, None, "review"]
         self.assertCountEqual(list(_observed_sessions([review, damaged, same])), [review, same])
 
+    def test_subagent_kind_is_consistent_across_models(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        a, b = [[model, 50, 0, 1, True, None, "x", None, None, None] for model in ("a", "b")]
+        for kind, other in [("review", "compact"), ("other:alpha", "other:beta")]:
+            first = ["a", 100, 0, 1, True, False, None, None, None, kind]
+            second = ["b", 200, 0, 1, True, False, None, None, None, other]
+            named = [*first[:6], "x", *first[7:]]
+            for rows in permutations([named, b, second]):
+                self.assertCountEqual(list(_observed_sessions(rows)), rows)
+            for rows in permutations([a, b, first, second]):
+                self.assertCountEqual(list(_observed_sessions(rows)), [a, b, first])
+            same = [*second[:-1], kind]
+            self.assertCountEqual(list(_observed_sessions([named, b, same])), [named, same])
+            self.assertCountEqual(list(_observed_sessions([a, b, first, same])), [first, same])
+
+            # Two agreeing assignments can both advance, leaving the lone
+            # conflicting kind as a separate session even with more tokens.
+            c = ["c", *a[1:]]
+            third = ["c", *first[1:]]
+            rows = [a, b, c, first, second, third]
+            self.assertCountEqual(list(_observed_sessions(rows)), [first, b, second, third])
+
+    def test_conflicting_recorded_roles_preserve_only_their_own_copies(self):
+        from lab.kansa_reviewer import _observed_sessions
+
+        for one, two in [
+            ((None, "review"), (None, "compact")),
+            (("p", "exec"), ("q", "exec")),
+            (("p", "other:alpha"), ("p", "other:beta")),
+        ]:
+            named = [[model, 50, 0, 1, True, False, "x", parent, None, kind]
+                     for model, (parent, kind) in zip(("a", "b"), (one, two))]
+            copies = [[row[0], 100, *row[2:6], None, *row[7:]] for row in named]
+            exact = [[row[0], 50, *row[2:]] for row in copies]
+            self.assertCountEqual(list(_observed_sessions([*named, *exact])), named)
+            self.assertCountEqual(list(_observed_sessions([*named, *copies])), copies)
+            damaged = ["c", 50, 0, 1, True, None, "x", None, None, None]
+            extra = ["c", *copies[0][1:]]
+            rows = [*named, damaged, extra]
+            self.assertCountEqual(list(_observed_sessions(rows)), rows)
+
     def test_inferred_standalone_and_tree_roles_cannot_share_an_id(self):
         from itertools import permutations
         from lab.kansa_reviewer import _observed_sessions
@@ -559,6 +602,21 @@ class SessionTests(unittest.TestCase):
         rows = [root, parent, named, b, second]
         self.assertCountEqual(list(_observed_sessions(rows)), rows)
 
+        # Equal depths do not make sibling parents interchangeable.
+        sibling = [*parent[:6], "q", *parent[7:]]
+        for depth, kind in [(None, "exec"), (2, "thread_spawn")]:
+            other = [*second[:7], "q", depth, kind]
+            family = [root, parent, sibling]
+            rows = [*family, named, b, other]
+            self.assertCountEqual(list(_observed_sessions(rows)), rows)
+            for order in (family, []):
+                rows = [*order, a, b, first, other]
+                self.assertCountEqual(list(_observed_sessions(rows)), [*order, a, b, first])
+        # A named descendant need not determine the ID's parent.
+        leaf = ["judge", 20, 0, 1, True, False, "leaf", "x", 3, "thread_spawn"]
+        rows = [*family, leaf, a, b, first, other]
+        self.assertCountEqual(list(_observed_sessions(rows)), rows[:-1])
+
     def test_fixed_depth_and_inferred_parent_are_distinct_constraints(self):
         from lab.kansa_reviewer import _assignment_conflict
 
@@ -567,10 +625,14 @@ class SessionTests(unittest.TestCase):
             ("p", "b"): ("b", False, "r", None),
             ("x", "c"): ("c", False, "r", 2),
         }
-        # The direct edge from x to r conflicts with the two-hop path.
-        # Dropping any one of the three assignments resolves the conflict.
+        # Two different parents for x already conflict, regardless of p's role.
         conflict = _assignment_conflict(owners, {}, {})
-        self.assertCountEqual(conflict, [(group, key) for key, group in owners.items()])
+        self.assertCountEqual(conflict, [(group, key) for key, group in owners.items() if key[0] == "x"])
+        # If named records make x and r peers, the same proposed assignment
+        # supplies both x's depth and the incompatible x -> r edge.
+        key = ("x", "c")
+        conflict = _assignment_conflict({key: owners[key]}, {"p": {"x", "r"}}, {})
+        self.assertEqual(conflict, [(owners[key], key)])
 
     def test_named_cycle_does_not_duplicate_anonymous_copies(self):
         from itertools import permutations
