@@ -1022,6 +1022,31 @@ class SessionTests(unittest.TestCase):
                 ([tokens(100), closed, tokens(101)], False),
                 ([tokens(100), closed, begin_b, tokens(100), end_b], False),
                 ([tokens(12), finish, finish], True),
+                # A new start after a matching end is a separate task.
+                ([tokens(100), closed, begin_b, tokens(105), start, tokens(110, turn_id="b"),
+                  end_b, start, tokens(105, turn_id="a")], False),
+                ([tokens(100), closed, begin_b, tokens(105), start, tokens(110, turn_id="b"),
+                  end_b, start, tokens(105, turn_id="a"), tokens(115), finish], True),
+                # A context identifies its turn without requiring a tagged end.
+                ([tokens(100), closed, context_b, tokens(105), start, tokens(105, turn_id="a"),
+                  tokens(110), end_b], True),
+                ([tokens(100), closed, context_b, tokens(105), start, tokens(105, turn_id="a"),
+                  tokens(110), event("task_complete", turn_id="c")], False),
+                ([tokens(100), closed, context_b, tokens(105), start, tokens(105, turn_id="a"),
+                  tokens(110), finish], True),
+                ([tokens(100), closed, context_b, tokens(105), start, tokens(110), finish,
+                  tokens(105, turn_id="a")], True),
+                ([tokens(100), closed, context_b, tokens(105), start, tokens(110),
+                  event("task_complete", turn_id="c"), tokens(105, turn_id="a")], False),
+                # Delayed evidence must also revalidate an apparently valid tagged end.
+                ([tokens(12), finish, start, tokens(15), event("task_started", turn_id="a"),
+                  tokens(20), end_b, tokens(15, turn_id="a")], False),
+                ([tokens(12), finish, start, tokens(15), event("task_started", turn_id="a"),
+                  tokens(20), end_b, tokens(14, turn_id="a")], True),
+                ([tokens(12), finish, start, tokens(15), event("task_started", turn_id="a"),
+                  tokens(20), end_b, tokens(20, turn_id="b")], True),
+                ([tokens(12), finish, start, tokens(15), event("task_started", turn_id="a"),
+                  tokens(20), end_b, tokens(20, turn_id="b"), tokens(15, turn_id="a")], False),
                 # An untagged start can only displace B if B really
                 # earned the increase before that start.
                 ([tokens(100), closed, begin_b, tokens(105), tokens(105, turn_id="a"),
