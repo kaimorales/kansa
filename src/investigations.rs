@@ -1760,7 +1760,13 @@ impl CodeMask {
                 }
                 continue;
             }
+            // A continued template can consume the leading '$' before
+            // any code is emitted. Its opening brace and comparisons
+            // inside the expression still belong to JavaScript.
+            let continued_script = self.style.strings == StringStyle::Component
+                && (literal_prefix.is_some() || !self.interpolations.is_empty());
             if rest.starts_with("<!--")
+                && !continued_script
                 && matches!(
                     self.style.strings,
                     StringStyle::Component | StringStyle::ComponentText
@@ -1774,6 +1780,7 @@ impl CodeMask {
             // so its expression returns to text, even for a lone {/if}.
             if self.style.svelte
                 && start.is_none()
+                && !continued_script
                 && self.style.strings == StringStyle::Component
                 && c == '{'
                 && (rest[1..].starts_with(['#', ':', '@']) || svelte_closing_directive(rest))
@@ -1781,7 +1788,7 @@ impl CodeMask {
                 self.style.strings = StringStyle::ComponentText;
             }
             let component_text = self.style.strings == StringStyle::ComponentText;
-            if matches!(c, '<' | '{' | '}') {
+            if !continued_script && matches!(c, '<' | '{' | '}') {
                 let tag = if c == '<' {
                     self.style.strings.component_tag(rest, start.is_none())
                 } else {
@@ -2072,7 +2079,7 @@ impl CodeMask {
                     if c == open {
                         *depth += 1;
                     } else if c == close {
-                        *depth -= 1;
+                        *depth = depth.saturating_sub(1);
                         if *depth == 0 {
                             let (literal, _) = self.interpolations.pop().unwrap();
                             self.multiline = literal.scan(&mut chars, &mut self.interpolations);
@@ -2752,6 +2759,46 @@ mod tests {
         let attr = "onclick={() => retry(parse(raw))}>";
         let line = format!("{attr}retry(parse(fake))</button>");
         assert_eq!(mask.line(&line).code, format!("{attr}</button>"));
+    }
+
+    #[test]
+    fn continued_svelte_templates_keep_interpolation_braces_in_script() {
+        let mut mask = CodeMask::new("Banner.svelte");
+        mask.line("const s = `");
+        // A malformed source fragment must not underflow the brace counter.
+        mask.line("${/if}<script>}</script>");
+
+        let mut mask = CodeMask::new("Banner.svelte");
+        mask.line("const s = `");
+        let line = mask.line("${/if}/.test(value)} hidden()`; live();");
+        assert_eq!(line.code, "{_.test(value)}; live();");
+        assert!(mask.interpolations.is_empty());
+
+        for (prefix, tail) in [
+            ("const ok = `", "end`<limit && limit>0 && live();"),
+            ("const ok = `", "end`<script && script>0 && live();"),
+            (
+                "const s = `${value",
+                "<limit && limit>0 && live()} hidden()`;",
+            ),
+        ] {
+            let mut mask = CodeMask::new("Banner.svelte");
+            mask.line(prefix);
+            let line = mask.line(tail);
+            assert!(
+                line.code.contains("live()") && !line.code.contains("hidden"),
+                "{tail}"
+            );
+            assert!(mask.interpolations.is_empty());
+        }
+
+        let mut mask = CodeMask::new("Banner.svelte");
+        mask.line("<script>const s = `");
+        mask.line("end`;</script>");
+        assert_eq!(
+            mask.line("{#if visible} hidden() {/if}").code,
+            "{#if visible}"
+        );
     }
 
     #[test]
