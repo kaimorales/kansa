@@ -551,8 +551,8 @@ fn tsx_function_type(code: &str, tail: &str) -> bool {
             return true;
         }
     }
-    // Otherwise require a complete parameter list and arrow. JSX text
-    // can also start with '(', and parameter types can nest functions.
+    // A call signature in an interface or object type uses a return-type
+    // colon instead of an arrow. Bare parentheses can also be JSX text.
     let Some(params) = rest.trim_start().strip_prefix('(') else {
         return false;
     };
@@ -560,7 +560,14 @@ fn tsx_function_type(code: &str, tail: &str) -> bool {
     for (pos, c) in params.char_indices().take(1000) {
         match c {
             '(' => depth += 1,
-            ')' if depth == 0 => return params[pos + 1..].trim_start().starts_with("=>"),
+            ')' if depth == 0 => {
+                let result = params[pos + 1..].trim_start();
+                let before = code.trim_end();
+                return result.starts_with("=>")
+                    || (result.starts_with(':')
+                        && (before.is_empty() || before.ends_with(['{', ';', ',']))
+                        && !result[..result.floor_char_boundary(1000)].contains("</"));
+            }
             ')' => depth -= 1,
             _ => {}
         }
@@ -1692,6 +1699,8 @@ mod tests {
             "export type Mapper = <Item> (\n  value: Item\n) => Item;",
             "type Mapper =\n  <T>(fn: (x: T) => T) => T;",
             "declare const map: <T>(value: T) => T;",
+            "interface Mapper {\n  <T>(value: T): T;\n}",
+            "type Mapper = { <T>(fn: (value: T) => T): T };",
         ] {
             let source = format!("{declaration}\n  worker('pause');\n  worker('resume');");
             let calls = crate::syntax::parse("job.tsx", source.as_bytes())
@@ -1714,6 +1723,9 @@ mod tests {
         let line = "const view = <T>(retry(parse(data))){render()}</T>;";
         let masked = code_only_for(line, "job.tsx");
         assert_eq!(masked.code, "const view = <T>{render()}</T>;");
+        let label = "const label = <T>(item): retry(fake){render()}</T>;";
+        let masked = code_only_for(label, "job.tsx");
+        assert_eq!(masked.code, "const label = <T>{render()}</T>;");
     }
 
     #[test]
