@@ -804,9 +804,19 @@ mod tests {
         };
         git.read(&["init", "-q"]).unwrap();
         for (path, source) in [
+            ("glob.php", "<p>\nSee src/*.php <?php Checkout(); ?>\n</p>"),
+            (
+                "url.php",
+                "<p>\nSee https://docs.example <?= Checkout() ?>\n</p>",
+            ),
             ("view.php", "<p>Don't forget</p>\n<?php\nCheckout();"),
             ("welcome.php", "Welcome, don't forget\n<?php\nCheckout();"),
             ("example.php", "Checkout();\nCheckout();"),
+            ("comments.php", "<?php\n// Checkout();\n/* Checkout(); */"),
+            (
+                "literals.php",
+                "<?php\n$url = 'https://example'; Checkout();\n$glob = \"src/*.php\"; Checkout();",
+            ),
             (
                 "mixed.php",
                 "<?php setup(); ?>\n<p>Checkout();</p>\n<?= Checkout() ?>",
@@ -819,7 +829,11 @@ mod tests {
         assert_eq!(
             find(&git, &["model.php"], &names).unwrap(),
             [
+                "glob.php:2:See src/*.php <?php Checkout(); ?>",
+                "literals.php:2:$url = 'https://example'; Checkout();",
+                "literals.php:3:$glob = \"src/*.php\"; Checkout();",
                 "mixed.php:3:<?= Checkout() ?>",
+                "url.php:2:See https://docs.example <?= Checkout() ?>",
                 "view.php:3:Checkout();",
                 "welcome.php:3:Checkout();",
             ]
