@@ -834,6 +834,9 @@ pub(crate) struct MaskedLine {
     // Byte offsets in clean of opening quotes scanned as code. Quotes in the
     // text of an enclosing literal or regular expression have no entry.
     literal_starts: Vec<usize>,
+    // Offsets in clean after inline block comments and any separator
+    // required to keep the surrounding tokens distinct.
+    comment_gaps: Vec<usize>,
     // (offset in code, source shift) only where a comment or literal
     // changed the distance between the two byte positions.
     shifts: Vec<(usize, usize)>,
@@ -1334,6 +1337,7 @@ impl CodeMask {
         let mut clean = String::new();
         let mut sql = SqlClause::default();
         let mut literal_starts = Vec::new();
+        let mut comment_gaps = Vec::new();
         let mut shifts = Vec::new();
         let mut chars = text.char_indices().peekable();
         if let Some(literal) = self.multiline.take() {
@@ -1476,6 +1480,7 @@ impl CodeMask {
                     clean.push(' ');
                     code.push(' ');
                 }
+                comment_gaps.push(clean.len());
                 gap = false;
             }
             let column = *start.get_or_insert(i);
@@ -1615,6 +1620,7 @@ impl CodeMask {
             clean,
             code,
             literal_starts,
+            comment_gaps,
             shifts,
         }
     }
@@ -1649,6 +1655,7 @@ struct Row<'a> {
     in_return: bool,
     changed: bool,
     text: String,
+    comment_gaps: Vec<usize>,
     code: String,
     words: String,
 }
@@ -1679,6 +1686,7 @@ fn record_lines<'a>(
                 in_return: masked.in_return,
                 changed,
                 text: masked.clean,
+                comment_gaps: masked.comment_gaps,
                 words: words(&masked.code),
                 code: masked.code,
             });
@@ -1693,6 +1701,44 @@ fn record_lines<'a>(
 }
 
 impl Row<'_> {
+    // The scanner trims whitespace on both sides of an inline comment.
+    // Ignore that whitespace only at the corresponding gap in the other
+    // revision. Compare literals, operators and all other spacing exactly.
+    fn same_statement(&self, other: &Self) -> bool {
+        if self.text == other.text {
+            return true;
+        }
+        // Whitespace distinguishes CSS selectors and Swift operator fixity.
+        if self.comment_gaps.is_empty() && other.comment_gaps.is_empty()
+            || matches!(self.path.rsplit('.').next(), Some("css" | "scss" | "swift"))
+        {
+            return false;
+        }
+        let mut left = self.text.char_indices().peekable();
+        let mut right = other.text.char_indices().peekable();
+        while let (Some(&(i, a)), Some(&(j, b))) = (left.peek(), right.peek()) {
+            if a == b
+                || a.is_whitespace()
+                    && b.is_whitespace()
+                    && (self.at_gap(i + a.len_utf8()) || other.at_gap(j + b.len_utf8()))
+            {
+                left.next();
+                right.next();
+            } else if a.is_whitespace() && other.at_gap(j) {
+                left.next();
+            } else if b.is_whitespace() && self.at_gap(i) {
+                right.next();
+            } else {
+                return false;
+            }
+        }
+        left.next().is_none() && right.next().is_none()
+    }
+
+    fn at_gap(&self, offset: usize) -> bool {
+        self.comment_gaps.binary_search(&offset).is_ok()
+    }
+
     // A pair of string commands can suggest a dispatch API. A plain function
     // mock may accept both even if the production callable has a different role.
     fn command_target(&self) -> Option<&str> {
@@ -1778,9 +1824,11 @@ impl Leads {
         let changed = |removed| {
             rows.iter()
                 .filter(move |r| r.changed && r.removed == removed)
-                .map(|r| r.text.as_str())
         };
-        if changed(true).eq(changed(false)) {
+        let mut removed = changed(true);
+        if changed(false).all(|new| removed.next().is_some_and(|old| old.same_statement(new)))
+            && removed.next().is_none()
+        {
             return;
         }
 
@@ -3277,6 +3325,19 @@ mod tests {
     #[test]
     fn comment_only_edits_leave_statements_unchanged() {
         for (old, new) in [
+            (
+                "/* public */ return { total: amount };",
+                "/* public */ return { total: /* cents */ amount };",
+            ),
+            (
+                "return { label: /* units */ '界:  cents', total: amount /* net */ + tax };",
+                "return { label: '界:  cents', total: amount + /* tax */ tax };",
+            ),
+            (
+                "return { total: typeof\tamount };",
+                "return { total: typeof /* units */ amount };",
+            ),
+            ("retry( parse(value));", "retry(/* note */ parse(value));"),
             ("retry(/* old */ value)", "retry(/* new */ value)"),
             (
                 "retry(/* old */parse(value))",
@@ -3309,6 +3370,26 @@ mod tests {
             code_only_for(line, "main.ts").clean,
             "return '  keep  spaces  ' + +value"
         );
+    }
+
+    #[test]
+    fn comment_gaps_preserve_real_return_edits() {
+        for (old, new) in [
+            ("amount", "balance"),
+            ("typeofvalue", "typeof/* kind */value"),
+            ("left++ + right", "left + /* unary */ ++right"),
+            ("'USD:  total'", "'USD: total'"),
+            ("'/* cents */'", "'/* dollars */'"),
+            ("/x:  y/", "/x: y/"),
+            ("`cost  ${amount}`", "`cost ${amount}`"),
+        ] {
+            let diff = format!(
+                "--- a/main.ts\n+++ b/main.ts\n@@ -1 +1 @@\n-return {{ total: {old} }};\n+return {{ total: /* units */ {new} }};"
+            );
+            assert!(names(&diff).contains(&"contracts"), "{diff}");
+        }
+        let css = "--- a/main.css\n+++ b/main.css\n@@ -1 +1 @@\n-.panel .item { position: fixed; }\n+.panel/* note */.item { position: fixed; }";
+        assert!(names(css).contains(&"navigation"));
     }
 
     #[test]
