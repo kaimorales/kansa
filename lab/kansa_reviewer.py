@@ -535,22 +535,19 @@ def _observed_sessions(sessions: list):
         (g for g, row in measured.items() if row is not None and not covered(g, row)),
         key=evidence, reverse=True,
     )
-    # Multiple roles can be recorded for one damaged ID. When every
-    # copy unambiguously names that same session, a single cumulative
-    # update can cover them all without competing for a second ID.
+    # Apply unambiguous recorded-role updates before assigning any
+    # shared copies. A later total can also cover a different role
+    # recorded for the same ID, even when several IDs share that role.
     updates = {}
     for group in groups:
         if named.get(group) and len(candidates[group]) == 1:
             updates.setdefault(candidates[group][0], []).append(group)
-    reconciled = set()
     for key, roles in updates.items():
-        if len(roles) < 2:
-            continue
         latest = _cumulative_snapshot([*snapshots[key], *(measured[g] for g in roles)])
         if latest is not None:
             snapshots[key].append(latest)
-            reconciled.update(roles)
-    groups = [g for g in groups if g not in reconciled]
+            counters[key].add(_token_counters(latest))
+    groups = [g for g in groups if not covered(g, measured[g])]
     matched, forced = _match_sessions({g: candidates[g] for g in groups}, parents, depths, named)
     for group in groups:
         if group not in matched:

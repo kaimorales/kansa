@@ -303,6 +303,21 @@ class SessionTests(unittest.TestCase):
             for rows in permutations([root, fork, newer, oldest, latest]):
                 self.assertEqual([r[1] for r in _observed_sessions(rows)], [180])
 
+    def test_unique_recorded_updates_cover_shared_child_snapshots(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        def child(identity, amount, role):
+            return ["model", amount, 2, 4, True, False, identity, "parent", None, role]
+
+        records = [child("a", 100, "exec"), child("b", 100, "exec"),
+                   child("a", 100, "review"), child("b", 100, "compact")]
+        updates = [child(None, 120, "review"), child(None, 130, "compact")]
+        for amount in (110, 125, 130):
+            for copies in permutations([*updates, child(None, amount, "exec")]):
+                for rows in ([*records, *copies], [*copies, *reversed(records)]):
+                    self.assertCountEqual([r[1] for r in _observed_sessions(rows)], [120, 130])
+
     def test_fork_and_spawn_copies_match_only_compatible_children(self):
         from itertools import permutations
         from lab.kansa_reviewer import _observed_sessions
