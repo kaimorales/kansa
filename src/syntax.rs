@@ -56,10 +56,114 @@ pub struct Definition {
     pub callable: bool,
     pub nested: bool,
     pub test_only: bool,
+    /// True when the starting source line fits inside the trace source reader's per-line limit.
+    pub line_verifiable: bool,
     /// Enclosing scopes for comparing this file with its base revision.
     pub owner_hash: u64,
     exported: bool,
     pub body_hash: u64,
+}
+
+fn line_verifiable(source: &str, start_byte: usize) -> bool {
+    let line_start = source[..start_byte].rfind('\n').map_or(0, |i| i + 1);
+    let rest = &source[line_start..];
+    let line_len = rest.find('\n').map_or(rest.len(), |i| i + 1);
+    line_len <= 128 * 1024
+}
+
+fn collect_pattern_names<'a>(node: Node<'a>, source: &'a str, out: &mut Vec<&'a str>) {
+    if let Some(name) = identifier(node, source) {
+        out.push(name);
+        return;
+    }
+    match node.kind() {
+        "pair_pattern" => {
+            if let Some(value) = node.child_by_field_name("value") {
+                collect_pattern_names(value, source, out);
+            }
+        }
+        "assignment_pattern" | "object_assignment_pattern" => {
+            if let Some(left) = node.child_by_field_name("left") {
+                collect_pattern_names(left, source, out);
+            }
+        }
+        "array_pattern"
+        | "object_pattern"
+        | "rest_pattern"
+        | "shorthand_property_identifier_pattern" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                collect_pattern_names(child, source, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn block_shadowed_names<'a>(node: Node<'a>, source: &'a str) -> Vec<&'a str> {
+    let mut names = Vec::new();
+    match node.kind() {
+        "statement_block" | "switch_body" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                match child.kind() {
+                    "lexical_declaration" => {
+                        let mut dc = child.walk();
+                        for decl in child.named_children(&mut dc) {
+                            if decl.kind() == "variable_declarator" {
+                                if let Some(name) = decl.child_by_field_name("name") {
+                                    collect_pattern_names(name, source, &mut names);
+                                }
+                            }
+                        }
+                    }
+                    "function_declaration"
+                    | "generator_function_declaration"
+                    | "class_declaration"
+                    | "abstract_class_declaration" => {
+                        if let Some(id) = child
+                            .child_by_field_name("name")
+                            .and_then(|n| identifier(n, source))
+                        {
+                            names.push(id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "catch_clause" => {
+            if let Some(param) = node.child_by_field_name("parameter") {
+                collect_pattern_names(param, source, &mut names);
+            }
+        }
+        "for_statement" => {
+            if let Some(init) = node
+                .child_by_field_name("initializer")
+                .filter(|n| n.kind() == "lexical_declaration")
+            {
+                let mut dc = init.walk();
+                for decl in init.named_children(&mut dc) {
+                    if decl.kind() == "variable_declarator" {
+                        if let Some(name) = decl.child_by_field_name("name") {
+                            collect_pattern_names(name, source, &mut names);
+                        }
+                    }
+                }
+            }
+        }
+        "for_in_statement"
+            if node
+                .children(&mut node.walk())
+                .any(|n| matches!(n.kind(), "let" | "const")) =>
+        {
+            if let Some(left) = node.child_by_field_name("left") {
+                collect_pattern_names(left, source, &mut names);
+            }
+        }
+        _ => {}
+    }
+    names
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -876,6 +980,7 @@ impl Facts {
                         nested: in_callable,
                         test_only: modifiers.test_only
                             || (kind == "function_item" && rust_inner_test(node, source)),
+                        line_verifiable: line_verifiable(source, node.start_byte()),
                         owner_hash,
                         body_hash: if callable && !in_callable {
                             let hash_node = if kind == "function_definition" {
@@ -897,16 +1002,54 @@ impl Facts {
             }
         }
         if cursor.goto_first_child() {
+            let filtered_exports;
             let exports = exports.filter(|_| {
-                matches!(
-                    kind,
-                    "program"
-                        | "export_statement"
-                        | "lexical_declaration"
-                        | "variable_declaration"
-                        | "expression_statement"
-                )
+                !next_in_callable
+                    && matches!(
+                        kind,
+                        "program"
+                            | "export_statement"
+                            | "lexical_declaration"
+                            | "variable_declaration"
+                            | "expression_statement"
+                            | "statement_block"
+                            | "if_statement"
+                            | "else_clause"
+                            | "switch_statement"
+                            | "switch_body"
+                            | "switch_case"
+                            | "switch_default"
+                            | "try_statement"
+                            | "catch_clause"
+                            | "finally_clause"
+                            | "for_statement"
+                            | "for_in_statement"
+                            | "while_statement"
+                            | "do_statement"
+                            | "labeled_statement"
+                            | "parenthesized_expression"
+                            | "sequence_expression"
+                            | "ternary_expression"
+                            | "binary_expression"
+                            | "logical_expression"
+                    )
             });
+            let exports = match exports {
+                Some(map) => {
+                    let shadowed = block_shadowed_names(node, source);
+                    if shadowed.iter().any(|name| map.contains_key(name)) {
+                        let mut reduced = map.clone();
+                        for name in shadowed {
+                            reduced.remove(name);
+                        }
+                        filtered_exports = Some(reduced);
+                        filtered_exports.as_ref().filter(|m| !m.is_empty())
+                    } else {
+                        Some(map)
+                    }
+                }
+                None => None,
+            };
             // Rust outer attributes are siblings of the declaration they govern.
             // Keep stacked attributes across comments, then consume them once.
             // Inner attributes precede the contents of their enclosing scope.

@@ -208,7 +208,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v27:{}:{}", self.grammar, self.oid)
+        format!("v28:{}:{}", self.grammar, self.oid)
     }
 }
 pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, usize)>>;
@@ -216,7 +216,7 @@ pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, usize)>>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SiblingLead {
     pub path: String,
-    pub line: u32,
+    pub line: Option<u32>,
     pub source: String,
     pub shared: Vec<String>,
 }
@@ -548,7 +548,7 @@ fn sibling_names<'a>(name: &'a str, aliases: &'a [String]) -> impl Iterator<Item
 type CallableHashes<'a> = BTreeMap<(&'a str, u64, u64), (usize, &'a [String])>;
 type Binding<'a> = (&'a str, u64);
 type EditedNames<'a> = BTreeMap<&'a str, BTreeSet<Binding<'a>>>;
-type SiblingNames<'a> = HashMap<&'a str, BTreeMap<Binding<'a>, u32>>;
+type SiblingNames<'a> = HashMap<&'a str, BTreeMap<Binding<'a>, (bool, u32)>>;
 
 fn callable_hashes(facts: &Facts) -> CallableHashes<'_> {
     let mut map = CallableHashes::new();
@@ -583,7 +583,7 @@ fn shared_bindings<'a>(
     edited: &EditedNames<'a>,
     sibling: &SiblingNames<'a>,
     started: Instant,
-) -> BTreeMap<&'a str, u32> {
+) -> BTreeMap<&'a str, (bool, u32)> {
     use std::collections::{hash_map::Entry, VecDeque};
 
     #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -766,19 +766,25 @@ fn find_siblings(
         let mut other_defs = SiblingNames::new();
         for d in &other.definitions {
             if runtime_callable(d) {
+                let candidate = (!d.line_verifiable, d.start);
                 for name in sibling_names(&d.name, other.aliases(d)) {
                     other_defs
                         .entry(name)
                         .or_default()
                         .entry((&d.name, d.owner_hash))
-                        .or_insert(d.start);
+                        .and_modify(|prev| {
+                            if candidate < *prev {
+                                *prev = candidate;
+                            }
+                        })
+                        .or_insert(candidate);
                 }
             }
         }
         if other_defs.len() < 2 {
             continue;
         }
-        let mut best: Option<(bool, usize, u32, &str, Vec<String>)> = None;
+        let mut best: Option<(bool, usize, SiblingLead)> = None;
         for source in &sources {
             if start.elapsed() >= MAX_TIME {
                 break;
@@ -791,35 +797,45 @@ fn find_siblings(
             if count < 2 {
                 continue;
             }
-            let line = *shared.values().take(4).min().unwrap();
+            let line = shared
+                .values()
+                .take(4)
+                .filter(|&&(unverifiable, _)| !unverifiable)
+                .map(|&(_, line)| line)
+                .min()
+                .or_else(|| {
+                    shared
+                        .values()
+                        .filter(|&&(unverifiable, _)| !unverifiable)
+                        .map(|&(_, line)| line)
+                        .min()
+                });
             let names = shared
                 .keys()
                 .take(4)
                 .map(|name| (*name).to_owned())
                 .collect();
             let same_name = file_basename(source.path) == file_basename(sib);
-            let replace = best
-                .as_ref()
-                .is_none_or(|(prev_same, prev_count, _, prev_src, _)| {
-                    (same_name, count) > (*prev_same, *prev_count)
-                        || ((same_name, count) == (*prev_same, *prev_count)
-                            && source.path < *prev_src)
-                });
+            let replace = best.as_ref().is_none_or(|(prev_same, prev_count, prev)| {
+                (same_name, count) > (*prev_same, *prev_count)
+                    || ((same_name, count) == (*prev_same, *prev_count)
+                        && source.path < prev.source.as_str())
+            });
             if replace {
-                best = Some((same_name, count, line, source.path, names));
+                best = Some((
+                    same_name,
+                    count,
+                    SiblingLead {
+                        path: sib.to_owned(),
+                        line,
+                        source: source.path.to_owned(),
+                        shared: names,
+                    },
+                ));
             }
         }
-        if let Some((same_name, count, line, source, shared)) = best {
-            ranked.push((
-                same_name,
-                count,
-                SiblingLead {
-                    path: sib.to_owned(),
-                    line,
-                    source: source.to_owned(),
-                    shared,
-                },
-            ));
+        if let Some(best) = best {
+            ranked.push(best);
         }
     }
     ranked.sort_by(|(sa, ca, a), (sb, cb, b)| {
@@ -1334,10 +1350,12 @@ pub fn inspect(
         // At most two sibling rows (two 400-byte paths and four 128-byte
         // names each) fit in full before the lower-priority symbol rows.
         let siblings = stats.siblings.iter().map(|lead| {
+            let location = match lead.line {
+                Some(line) => format!("{}:{line}", lead.path),
+                None => lead.path.clone(),
+            };
             format!(
-                "HEAD {}:{}  parallel definitions ({}) also edited in {}",
-                lead.path,
-                lead.line,
+                "HEAD {location}  parallel definitions ({}) also edited in {}",
                 lead.shared.join(", "),
                 lead.source
             )
@@ -2156,7 +2174,7 @@ mod tests {
         let leads = sibling_leads("js", Some(&old), &head, &old, &diff);
         assert_eq!(leads.len(), 1);
         assert_eq!(leads[0].shared, ["connect", "decode", "encode", "query"]);
-        assert_eq!(leads[0].line, 2);
+        assert_eq!(leads[0].line, Some(2));
     }
 
     #[test]
@@ -2241,7 +2259,7 @@ mod tests {
         }
         let matched = leads("", direct, &listed);
         assert_eq!(matched[0].shared, ["connect", "query"]);
-        assert_eq!(matched[0].line, 1);
+        assert_eq!(matched[0].line, Some(1));
         let swapped = format!("{direct} export {{ query as connect, connect as query }};");
         assert_eq!(leads("", &swapped, direct).len(), 1);
         assert_eq!(leads("", direct, &swapped).len(), 1);
@@ -2283,14 +2301,43 @@ mod tests {
             assert_eq!(leads("", direct, &listed)[0].shared, ["connect", "query"]);
             let reordered = format!("{exports} {local}");
             assert!(leads(&listed, &reordered, direct).is_empty());
+            let conditional =
+                "let dial, execute; if (native) { dial = () => 1; execute = () => 2; }";
+            let conditional_listed = format!("{conditional} {exports}");
+            assert_eq!(
+                leads(&conditional_listed, conditional, direct)[0].shared,
+                ["connect", "query"]
+            );
+            assert_eq!(
+                leads("", direct, &conditional_listed)[0].shared,
+                ["connect", "query"]
+            );
             for unrelated in [
                 "let dial, execute; api.dial = () => 1; api.execute = () => 2;",
                 "let dial, execute; { let dial, execute; dial = () => 1; execute = () => 2; }",
+                "let dial, execute; if (native) { let dial, execute; dial = () => 1; execute = () => 2; }",
             ] {
                 let before = format!("{unrelated} {exports}");
                 assert!(leads(&before, unrelated, direct).is_empty());
             }
         }
+    }
+
+    #[test]
+    fn parity_anchor_skips_unverifiable_long_lines() {
+        let old = "function connect() {}\nfunction query() {}\n";
+        let head = "function connect() { trace(); }\nfunction query() { trace(); }\n";
+        let long = "x".repeat(128 * 1024);
+        let mixed = format!("function connect() {{}} // {long}\nfunction query() {{}}\n");
+        let leads = sibling_leads("js", Some(old), head, &mixed, &DiffMap::default());
+        assert_eq!(leads[0].shared, ["connect", "query"]);
+        assert_eq!(leads[0].line, Some(2));
+
+        let both_long =
+            format!("function connect() {{}} // {long}\nfunction query() {{}} // {long}\n");
+        let leads = sibling_leads("js", Some(old), head, &both_long, &DiffMap::default());
+        assert_eq!(leads[0].shared, ["connect", "query"]);
+        assert_eq!(leads[0].line, None);
     }
 
     #[test]
@@ -2326,7 +2373,7 @@ mod tests {
         let sibling = "function first() {}\nfunction second() {}\nexport { first as alpha, second as bravo, first as charlie };";
         let matched = sibling_leads("ts", Some(""), source, sibling, &DiffMap::default());
         assert_eq!(matched[0].shared, ["bravo", "charlie"]);
-        assert_eq!(matched[0].line, 1);
+        assert_eq!(matched[0].line, Some(1));
     }
 
     #[test]
@@ -2620,7 +2667,7 @@ mod tests {
         .unwrap();
         assert_eq!(two_ev.siblings.len(), 1, "{:?}", two_ev.siblings);
         assert_eq!(two_ev.siblings[0].path, "lib/native/client.js");
-        assert_eq!(two_ev.siblings[0].line, 2);
+        assert_eq!(two_ev.siblings[0].line, Some(2));
         assert_eq!(two_ev.siblings[0].shared, vec!["connect", "query"]);
         assert!(
             two_ev
