@@ -593,14 +593,21 @@ fn js_before_generics(prefix: &str) -> &str {
     if !prefix.ends_with('>') || prefix.ends_with("=>") {
         return prefix;
     }
+    // Comparisons such as x>(0) can recur thousands of times on one line.
+    // Search only the trailing window, even when no '<' is present.
+    let start = prefix.ceil_char_boundary(prefix.len().saturating_sub(1000));
+    let tail = &prefix[start..];
+    if !tail.contains('<') {
+        return prefix;
+    }
     let mut depth = 0;
-    for (i, c) in prefix.char_indices().rev() {
+    for (i, c) in tail.char_indices().rev() {
         match c {
-            '>' if !prefix[..i].ends_with('=') => depth += 1,
+            '>' if !tail[..i].ends_with('=') => depth += 1,
             '<' => {
                 depth -= 1;
                 if depth == 0 {
-                    return &prefix[..i];
+                    return &prefix[..start + i];
                 }
             }
             _ => {}
@@ -4814,6 +4821,18 @@ mod tests {
         mask.line("fn(... /*");
         assert!(mask.line("retry(parse(fake))").code.is_empty());
         assert_eq!(mask.line("*/ values);").code, "values);");
+    }
+
+    #[test]
+    fn js_generic_lookbehind_is_bounded_on_long_comparison_chains() {
+        let comparison = format!("x < {} >", "y".repeat(1000));
+        assert!(super::js_before_generics(&comparison) == comparison);
+        let source = "x>(0);".repeat(40_000);
+        assert!(CodeMask::new("app.js").line(&source).code == source);
+        assert_eq!(
+            super::js_before_generics("f<T extends { x: T; y: U }>"),
+            "f"
+        );
     }
 
     #[test]
