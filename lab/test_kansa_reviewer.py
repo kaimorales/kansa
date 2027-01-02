@@ -268,6 +268,19 @@ class SessionTests(unittest.TestCase):
             self.assertEqual([r[1] for r in _observed_sessions(rows)], [100])
         self.assertCountEqual(list(_observed_sessions([root, copy, child, other])), [root, child, other])
 
+    def test_metadata_free_conflict_preserves_matched_usage(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        root = ["model", 100, 2, 4, True, True, "root", None, 0, "exec"]
+        later = ["model", 120, 10, 6, True, True, None, None, 0, "exec"]
+        stray = ["model", 20, 15, 1, True, None, None, None, None, None]
+        for rows in permutations([root, later, stray]):
+            self.assertEqual(list(_observed_sessions(rows)), [later])
+        damaged = [*root[:5], None, "root", None, None, None]
+        for rows in permutations([damaged, later, stray]):
+            self.assertEqual(list(_observed_sessions(rows)), [later])
+
     def test_incompatible_anonymous_counters_preserve_named_usage(self):
         from lab.kansa_reviewer import _launch_complete, _observed_sessions
 

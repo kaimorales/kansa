@@ -431,8 +431,11 @@ def _observed_sessions(sessions: list):
         # by picking one file according to traversal order.
         measured = _cumulative_snapshot(copies)
         if measured is None:
-            identified = [r for r in copies if r[6] is not None]
-            measured = _cumulative_snapshot(identified or [r for r in copies if r[5] is not None])
+            # Drop metadata-free copies before dropping uniquely matched
+            # roles. A named row can itself have damaged role metadata.
+            measured = _cumulative_snapshot([r for r in copies if r[6] is not None or r[5] is not None])
+        if measured is None:
+            measured = _cumulative_snapshot([r for r in copies if r[6] is not None])
         if measured is not None:
             yield measured
 
