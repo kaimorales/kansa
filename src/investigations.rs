@@ -607,6 +607,25 @@ enum TsxContinuation {
     Ternary,
 }
 
+// Both arrow and named functions can take a typed parameter. After a
+// comma, check the enclosing delimiter so an object in a default value
+// or a call argument keeps its JSX-valued properties.
+fn tsx_parameter_boundary(before: &str) -> bool {
+    if !before.ends_with(['(', ',']) {
+        return false;
+    }
+    let mut depth = 0;
+    for token in before.bytes().rev() {
+        match token {
+            b')' | b']' | b'}' => depth += 1,
+            b'(' | b'[' | b'{' if depth == 0 => return token == b'(',
+            b'(' | b'[' | b'{' => depth -= 1,
+            _ => {}
+        }
+    }
+    false
+}
+
 // Recognize type declarations by their introducer, before any generic
 // parameters. A colon by itself could be a JSX-valued property or ternary.
 fn tsx_type_start(code: &str, previous: &TsxContinuation) -> bool {
@@ -619,16 +638,9 @@ fn tsx_type_start(code: &str, previous: &TsxContinuation) -> bool {
         if !name.is_empty() && matches!(js_last_word(prefix).1, "const" | "let" | "var") {
             return true;
         }
-        // A generic callback type can wrap before its closing parenthesis.
-        // Require a parameter boundary to avoid JSX-valued defaults.
         let (before, param) = js_last_word(binding.trim_end().trim_end_matches('?'));
-        if !param.is_empty() && before.ends_with(['(', ',']) {
-            if let Some((signature, _)) = before.split_once('(') {
-                let (head, _) = js_last_word(signature.split('<').next().unwrap_or_default());
-                if js_last_word(head).1 == "function" {
-                    return true;
-                }
-            }
+        if !param.is_empty() && tsx_parameter_boundary(before) {
+            return true;
         }
         if binding.trim_end().ends_with(')') {
             if let Some((method, _)) = binding.split_once('(') {
@@ -2397,6 +2409,24 @@ mod tests {
     }
 
     #[test]
+    fn tsx_wrapped_callbacks_in_arrow_parameters_preserve_subsequent_calls() {
+        for declaration in [
+            "const run = (map: <T>(",
+            "const run = async (n = read(), map: <T>(",
+            "const run = <U,>(n: U, map: <T>(",
+        ] {
+            let patch = format!(
+                "+++ b/job.tsx\n@@ -1,3 +1,4 @@\n {declaration}\n   value: T\n ) => T) => map(1);\n+const result = retry(parse(raw));"
+            );
+            let checks = names(&patch);
+            assert!(
+                checks.contains(&"recovery") && checks.contains(&"boundaries"),
+                "{declaration}"
+            );
+        }
+    }
+
+    #[test]
     fn tsx_split_ternary_keeps_jsx_text_out_of_type_positions() {
         for otherwise in [
             "fallback() : <code>src/*.ts</code>;",
@@ -2450,6 +2480,10 @@ mod tests {
         for prefix in [
             "const options = {\n  label: <T>(",
             "const options = {label: <T>(",
+            "const run = (view = <T>(",
+            "const run = (view = ready ? item : <T>(",
+            "const run = (opts = {id: 1, label: <T>(",
+            "const view = render({id: 1, label: <T>(",
             "const label = ready ? make() : <T>(",
             "ready() ? make() : <T>(",
             "const label = <const title>(",
