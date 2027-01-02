@@ -331,6 +331,19 @@ class SessionTests(unittest.TestCase):
             for order in (rows, rows[::-1]):
                 self.assertEqual(len(list(_observed_sessions(order))), 3)
 
+        # Compatible recorded-role updates still share an ID beside one conflicting role.
+        memory = [*review[:-1], "memory_consolidation"]
+        compact_update = [*update[:-1], "compact"]
+        conflict = ["model", 110, 4, *update[3:-1], "memory_consolidation"]
+        rows = [review, compact, memory, update, compact_update, conflict]
+        for order in (rows, rows[::-1]):
+            observed = sorted(row[1] for row in _observed_sessions(order))
+            self.assertEqual(observed, [110, 120])
+        with_damaged = [*rows, damaged, root]
+        for order in (with_damaged, with_damaged[::-1]):
+            observed = sorted(row[1] for row in _observed_sessions(order))
+            self.assertEqual(observed, [50, 110, 120])
+
     def test_unique_recorded_updates_cover_shared_child_snapshots(self):
         from itertools import permutations
         from lab.kansa_reviewer import _observed_sessions
@@ -1099,6 +1112,12 @@ class SessionTests(unittest.TestCase):
                   refresh, tokens(105, turn_id="a"), end_b], True),
                 ([tokens(100), closed, context_b, tokens(105), start, tokens(110), finish,
                   refresh, end_b, tokens(105, turn_id="a")], True),
+                ([tokens(100), closed, begin_b, tokens(105), end_b, refresh,
+                  tokens(105, turn_id="a"), tokens(110), finish], False),
+                ([tokens(100), start, tokens(105, turn_id="b"), begin_b, start,
+                  tokens(110), closed, tokens(105, turn_id="b")], False),
+                ([tokens(100), closed, context_b, tokens(105), start, tokens(110), finish,
+                  refresh, end_b, tokens(115), finish, refresh, tokens(105, turn_id="a")], False),
                 ([tokens(100), closed, begin_b, tokens(105), start, tokens(110, turn_id="b"),
                   end_b, refresh, finish, refresh, tokens(115), finish, tokens(105, turn_id="a")], False),
                 # Naming the refreshed task does not earn the previous increase.

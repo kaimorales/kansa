@@ -41,7 +41,7 @@ async function usage(file) {
   let taskHasTurnId = false;
   let taskCounted = false;
   let complete = false;
-  let provisionalId, pendingStart, replayThrough;
+  let provisionalId, pendingStart, replayThrough, priorComplete;
   let corrupt = false;
   let meta = null;
   let metaCorrupt = false;
@@ -65,12 +65,13 @@ async function usage(file) {
     // An untagged start resets the baseline, but the next tagged start
     // can still identify the provisional task until new work is observed.
     replayThrough = undefined;
+    priorComplete = undefined;
     const prior = pendingStart;
     pendingStart = undefined;
     if (fromTaskStart && id === undefined) {
       if (provisionalId !== undefined) {
         pendingStart = { id: provisionalId, requiresId: true };
-      } else if (turnOpen && taskCounted && prior?.at && !prior.end) {
+      } else if (turnOpen && turnId === undefined && taskCounted && prior?.at && !prior.end) {
         // Another anonymous start is also a replay if the earlier
         // snapshot covers all work up to this newer boundary.
         pendingStart = { ...prior, at: prev };
@@ -107,12 +108,16 @@ async function usage(file) {
         const prior = pendingStart;
         // Keep the anonymous path live without losing a pending rejection
         // or a follow-up that never advanced beyond its own start.
-        if (prior.refresh && !prev.some((n, i) => n > prior.refresh[i])) {
-          prior.end = "mismatch";
+        if (prior.refresh) {
+          if (!prev.some((n, i) => n > prior.refresh[i])) {
+            prior.end = "mismatch";
+          } else {
+            prior.confirmed = false;
+          }
         }
         openNewTurn(undefined, false);
         pendingStart = prior;
-        pendingStart.refresh = prev;
+        pendingStart.refresh ??= prev;
       } else {
         pendingStart.refresh ??= prev;
       }
@@ -132,7 +137,12 @@ async function usage(file) {
     // evidence of a new turn. Preserve both ID and completion policy.
     if (!isContext && turnOpen && !taskCounted && id === undefined && !pendingStart?.end) return;
     if (!isContext || !turnOpen) {
+      const savedComplete =
+        isContext && !turnOpen && complete && id === undefined && !pendingStart
+          ? { id: completedId, base: turnBase, at: prev }
+          : undefined;
       openNewTurn(id, !isContext);
+      priorComplete = savedComplete;
       return;
     }
     if (id === undefined) {
@@ -253,7 +263,9 @@ async function usage(file) {
         // An older counter may still prove this start was a replay.
         // Remember the end in that interpretation only.
         if (pendingStart.refresh && pendingStart.end === "untagged") {
-          pendingStart.confirmed = true;
+          if (prev.every((n, i) => n === pendingStart.refresh[i])) {
+            pendingStart.confirmed = true;
+          }
         } else if (pendingStart.end !== "mismatch") {
           pendingStart.end = "matched";
         }
@@ -374,6 +386,18 @@ async function usage(file) {
       // if its untagged copy arrived first. A replay of the completed
       // turn's own counters cannot revoke that turn's credit.
       if (valid && prev && wasClosed && covers(prev, counts)) {
+        if (
+          priorComplete &&
+          id !== priorComplete.id &&
+          covers(counts, priorComplete.base) &&
+          covers(counts, priorComplete.at)
+        ) {
+          turnId = null;
+          complete = false;
+          taskCounted = false;
+          priorComplete = undefined;
+          continue;
+        }
         if ((turnOpen || complete || provisionalId !== undefined) && id !== completedId && covers(counts, turnBase)) {
           turnBase = counts;
           if (covers(counts, prev)) revokeUsage();

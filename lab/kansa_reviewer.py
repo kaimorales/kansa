@@ -598,34 +598,63 @@ def _observed_sessions(sessions: list):
         (g for g, row in measured.items() if row is not None and not covered(g, row)),
         key=evidence, reverse=True,
     )
+    def compatible_subset(key, roles):
+        best = []
+        best_score = None
+        for anchor in roles:
+            if _cumulative_snapshot([*snapshots[key], measured[anchor]]) is None:
+                continue
+            top = _token_counters(measured[anchor])
+            subset = [
+                g for g in roles
+                if all(a <= b for a, b in zip(_token_counters(measured[g]), top))
+            ]
+            if len(subset) > 1:
+                score = (len(subset), evidence(anchor))
+                if best_score is None or score > best_score:
+                    best, best_score = subset, score
+        return best
+
     # Apply unambiguous recorded-role updates before assigning any
     # shared copies. A later total can also cover a different role
     # recorded for the same ID, even when several IDs share that role.
     updates = {}
+    updated = set()
     for group in groups:
         if named.get(group) and len(candidates[group]) == 1:
             updates.setdefault(candidates[group][0], []).append(group)
     for key, roles in updates.items():
         latest = _cumulative_snapshot([*snapshots[key], *(measured[g] for g in roles)])
+        if latest is None and len(roles) > 1:
+            subset = compatible_subset(key, roles)
+            if subset:
+                latest = _cumulative_snapshot([*snapshots[key], *(measured[g] for g in subset)])
         if latest is not None:
             snapshots[key].append(latest)
             counters[key].add(_token_counters(latest))
+            updated.add(key)
     groups = [g for g in groups if not covered(g, measured[g])]
     # A damaged ID can explain only one inferred role. An ID already
-    # recorded in several roles can explain all their updates if one
-    # actual snapshot covers the combined counters. Give each such role
-    # a matching slot, but credit all of them to the same ID and model.
+    # recorded in several roles can explain compatible updates when one
+    # actual snapshot covers those counters, leaving incomparable updates
+    # separate. Give each compatible role a matching slot on that ID.
     recorded = {}
     for group in groups:
         for identity in named.get(group, ()):
             recorded.setdefault((identity, group[0]), []).append(group)
-    shared = {
-        key for key, roles in recorded.items()
-        if len(roles) > 1
-        and _cumulative_snapshot([*snapshots[key], *(measured[g] for g in roles)]) is not None
-    }
+    shared = {}
+    for key, roles in recorded.items():
+        if len(roles) > 1:
+            subset = compatible_subset(key, roles)
+            if subset:
+                shared[key] = set(subset)
     slots = {
-        g: [(*key, g) if key in shared else key for key in candidates[g]]
+        g: [
+            (*key, g) if key in shared and g in shared[key] else key
+            for key in candidates[g]
+            if (key not in shared or g in shared[key])
+            and (key not in updated or _cumulative_snapshot([*snapshots[key], measured[g]]) is not None)
+        ]
         for g in groups
     }
     matched, forced = _match_sessions(slots, parents, depths, named)
