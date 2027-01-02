@@ -733,6 +733,51 @@ mod tests {
     }
 
     #[test]
+    fn markup_after_urls_and_globs_can_resume_at_tags() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        for (path, source) in [
+            (
+                "call.js",
+                "const card = <p>\nSee https://docs.example</p> && Checkout();",
+            ),
+            (
+                "card.tsx",
+                "const card = <p>\nSee https://docs.example <Checkout />\n</p>;",
+            ),
+            (
+                "help.vue",
+                "<template>\nSee src/*.ts <Checkout />\n</template>",
+            ),
+            (
+                "link.svelte",
+                "<p>\nSee https://docs.example <Checkout />\n</p>",
+            ),
+            (
+                "notes.jsx",
+                "// notes\n// docs <Checkout />\n/* docs <Checkout /> */",
+            ),
+        ] {
+            std::fs::write(git.dir.join(path), source).unwrap();
+        }
+        commit_files(&git);
+        let names = BTreeSet::from(["Checkout".to_owned()]);
+        assert_eq!(
+            find(&git, &["index.tsx"], &names).unwrap(),
+            [
+                "call.js:2:See https://docs.example</p> && Checkout();",
+                "card.tsx:2:See https://docs.example <Checkout />",
+                "help.vue:2:See src/*.ts <Checkout />",
+                "link.svelte:2:See https://docs.example <Checkout />",
+            ]
+        );
+    }
+
+    #[test]
     fn continued_javascript_strings_can_end_after_leading_slashes() {
         let temp = tempfile::tempdir().unwrap();
         let git = Repo {

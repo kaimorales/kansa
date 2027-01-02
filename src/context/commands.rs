@@ -61,9 +61,10 @@ fn may_resume(path: &str, prefix: &str) -> bool {
             .any(|rest| rest.trim_start_matches('#').starts_with('(')),
         Some("cs") => prefix.contains(['"', '{']),
         Some("ts" | "mts" | "cts") => prefix.contains(['\'', '"']),
-        // JSX and component markup can enter an expression at a bare brace.
+        // In markup text, a URL or glob can precede a component tag,
+        // a closing tag that returns to code, or a braced expression.
         Some("js" | "mjs" | "cjs" | "jsx" | "tsx" | "vue" | "svelte") => {
-            prefix.contains(['\'', '"', '{'])
+            prefix.contains(['\'', '"', '{', '<'])
         }
         _ => false,
     }
@@ -652,6 +653,11 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
+            git.dir.join("link.js"),
+            "const doc = <p>\nSee https://docs.example <b>run(['parcel', 'pack'])</b>\nSee https://docs.example</p> && run(['parcel', 'pack']);\n",
+        )
+        .unwrap();
+        std::fs::write(
             git.dir.join("notes.ts"),
             "const help = `\n${run(['x', 'y'])} ['parcel', 'pack']`;\n",
         )
@@ -662,7 +668,8 @@ mod tests {
             output.lines().skip(1).collect::<Vec<_>>(),
             [
                 "example.ts:2:run(['parcel', 'pack']);",
-                "job.js:1:const help = `['parcel', 'pack'] ${run(['parcel', 'pack'])}`;"
+                "job.js:1:const help = `['parcel', 'pack'] ${run(['parcel', 'pack'])}`;",
+                "link.js:3:See https://docs.example</p> && run(['parcel', 'pack']);",
             ]
         );
     }
