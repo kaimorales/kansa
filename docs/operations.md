@@ -102,6 +102,16 @@ For CI, fetch the base and full history first, then run `kansa check --base orig
 | 1 | The command failed at runtime. |
 | 2 with a report | At least one eligible finding met the threshold. |
 
+### Check release sizes separately
+
+A clean review doesn't tell you whether a release fits its deployment limits. `github.max_diff_bytes` controls how much patch text Kansa accepts. Kansa doesn't build, upload, or install your release to measure it.
+
+In release CI, compare the bytes at each step with the limit the next consumer enforces. For example, a compressed bundle can fit the download limit while its encoded request exceeds the publisher's limit or its extracted files exceed the installer's budget.
+
+- Measure the final bundle, the complete serialized request, and the installed files separately. Use the same units and counting rules as each consumer.
+- Test retrieval through the same API and response format the installer uses. Verify the retrieved bytes against the published artifact. Treat missing content as a retrieval failure.
+- Report the measured size, the applicable limit, and the component that enforces it. Test the exact boundary and one byte above it when a limit changes.
+
 ## Review staged and uncommitted changes
 
 Use the [Kansa Review skill](../skills/kansa-review/SKILL.md) to check exactly what you staged with `--base HEAD --staged`, or all tracked edits with `--base HEAD --worktree`. The helper runs in a private checkout and leaves your index alone.
