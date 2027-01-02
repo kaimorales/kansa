@@ -288,6 +288,7 @@ enum StringStyle {
     Swift,
     Scala,
     Rust,
+    Sql,
     Other,
 }
 
@@ -346,6 +347,7 @@ fn comment_style(path: &str) -> CommentStyle {
             "swift" => StringStyle::Swift,
             "scala" => StringStyle::Scala,
             "rs" => StringStyle::Rust,
+            "sql" => StringStyle::Sql,
             _ => StringStyle::Other,
         },
     }
@@ -792,6 +794,7 @@ fn rust_lifetime(after_quote: &str) -> bool {
 enum MultilineQuote {
     Template,
     JsString(char),
+    Sql(char),
     CSharpVerbatim { interpolated: bool },
     CSharpRaw { quotes: usize, dollars: usize },
     CppRaw(String),
@@ -811,6 +814,7 @@ impl MultilineQuote {
         match style {
             style if style.javascript() && quote == '`' => Some(Self::Template),
             style if style.javascript() => Some(Self::JsString(quote)),
+            StringStyle::Sql => Some(Self::Sql(quote)),
             StringStyle::CSharp
                 if quote == '"' && (prefix.ends_with('@') || prefix.ends_with("@$")) =>
             {
@@ -884,6 +888,7 @@ impl MultilineQuote {
             self,
             Self::Template
                 | Self::JsString(_)
+                | Self::Sql(_)
                 | Self::Dart { raw: false, .. }
                 | Self::Rust
                 | Self::Java
@@ -905,7 +910,7 @@ impl MultilineQuote {
                 return Some(self);
             }
             Self::Template | Self::GoRaw => ('`', '`', 0),
-            Self::JsString(quote) => (quote, quote, 0),
+            Self::JsString(quote) | Self::Sql(quote) => (quote, quote, 0),
             Self::Dart { quote, .. } => (quote, quote, 2),
             Self::Java | Self::Kotlin | Self::Scala { .. } | Self::Swift { .. } => ('"', '"', 2),
             Self::Rust | Self::CSharpVerbatim { .. } => ('"', '"', 0),
@@ -972,8 +977,9 @@ impl MultilineQuote {
             } else if c == quote
                 && (0..count).all(|_| chars.next_if(|(_, x)| *x == suffix).is_some())
             {
-                if matches!(self, Self::CSharpVerbatim { .. })
-                    && chars.next_if(|(_, x)| *x == '"').is_some()
+                // Doubled delimiters stay inside the same literal.
+                if matches!(self, Self::Sql(_) | Self::CSharpVerbatim { .. })
+                    && chars.next_if(|(_, x)| *x == quote).is_some()
                 {
                     continue;
                 }
@@ -2496,6 +2502,34 @@ mod tests {
         assert!(!line.code.contains("fake"));
         assert!(mask.line("src/*.js").code.is_empty());
         assert_eq!(mask.line("`; run();").code, "; run();");
+    }
+
+    #[test]
+    fn sql_multiline_strings_keep_comment_delimiters_opaque() {
+        let patch = "+++ b/query.sql\n@@ -1,2 +1,3 @@\n INSERT INTO notes VALUES ('Allowed paths:\n assets/*.png');\n+SELECT ROUND(amount / 100) FROM totals;";
+        assert!(names(patch).contains(&"boundaries"));
+
+        let example = "+++ b/query.sql\n@@ -1,2 +1,3 @@\n SELECT 'Examples:\n+it''s retry(parse(fake)) -- /*\n end';";
+        assert!(plan(example).is_empty());
+    }
+
+    #[test]
+    fn sql_doubled_delimiters_resume_at_the_first_executable_byte() {
+        for quote in ['\'', '"', '`'] {
+            let mut mask = CodeMask::new("query.sql");
+            let inline = format!("SELECT {quote}x{quote}{quote}y{quote};");
+            assert_eq!(mask.line(&inline).code, "SELECT _;");
+            mask.line(&format!("SELECT {quote}first"));
+            let example = format!("{quote}{quote} retry(fake) /* -- #");
+            assert!(mask.line(&example).code.is_empty());
+            let source = format!("café{quote}; SELECT ROUND(value); /* comment");
+            let line = mask.line(&source);
+            assert_eq!(line.code, "; SELECT ROUND(value);");
+            let offset = line.code.find("ROUND").unwrap();
+            assert_eq!(line.source_offset(offset), source.find("ROUND").unwrap());
+            assert!(mask.line("SELECT retry(fake);").code.is_empty());
+            assert_eq!(mask.line("*/ SELECT real();").code, "SELECT real();");
+        }
     }
 
     #[test]
