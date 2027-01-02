@@ -35,7 +35,7 @@ const parseSubagent = v => {
 };
 
 async function usage(file) {
-  let model, totals, prev, turnId;
+  let model, totals, prev, turnId, completedId;
   let turnBase = [0, 0, 0];
   let turnOpen = false;
   let taskHasTurnId = false;
@@ -177,6 +177,7 @@ async function usage(file) {
       taskHasTurnId = false;
       if (typeof id === "string") closedTurns.add(id);
       if (typeof turnId === "string") closedTurns.add(turnId);
+      completedId = complete ? turnId ?? id : undefined;
       turnId = complete ? undefined : null;
     } else if (payload?.type === "token_count" && payload.info != null) {
       const id = readTurnId(payload);
@@ -186,8 +187,19 @@ async function usage(file) {
       const counts = raw ? [raw.input_tokens, raw.cached_input_tokens, raw.output_tokens] : null;
       const valid = counts && counts.every(n => Number.isSafeInteger(n) && n >= 0) && counts[1] <= counts[0];
       const covers = (a, b) => a.every((n, i) => n >= b[i]) && a[0] - a[1] >= b[0] - b[1];
-      // A delayed snapshot already covered by newer counters is a replay.
-      if (valid && prev && closedTurns.has(id) && covers(prev, counts)) continue;
+      // A delayed snapshot from an earlier turn raises the baseline even
+      // if its untagged copy arrived first. A replay of the completed
+      // turn's own counters cannot revoke that turn's credit.
+      if (valid && prev && closedTurns.has(id) && covers(prev, counts)) {
+        if ((turnOpen || complete) && !(complete && id === completedId) && covers(counts, turnBase)) {
+          turnBase = counts;
+          if (covers(counts, prev)) {
+            taskCounted = false;
+            complete = false;
+          }
+        }
+        continue;
+      }
       complete = false;
       taskCounted = false;
       if (!valid || (prev && !covers(counts, prev))) {
