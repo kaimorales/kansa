@@ -352,7 +352,9 @@ fn comment_style(path: &str) -> CommentStyle {
             "swift" => StringStyle::Swift,
             "scala" => StringStyle::Scala,
             "rs" => StringStyle::Rust,
-            "php" => StringStyle::Php,
+            // Blade attributes can span an entire embedded JS handler.
+            // Keep their existing line-based quote handling.
+            "php" if !base.ends_with(".blade.php") => StringStyle::Php,
             "sql" => StringStyle::Sql,
             _ => StringStyle::Other,
         },
@@ -3714,6 +3716,17 @@ mod tests {
         assert!(!line.code.contains("fake"));
         assert!(mask.line("src/*.js").code.is_empty());
         assert_eq!(mask.line("`; run();").code, "; run();");
+    }
+
+    #[test]
+    fn blade_directives_keep_embedded_handlers_visible() {
+        let patch = r#"+++ b/card.blade.php
+@@ -1,2 +1,3 @@
+ <div x-data="{
++    save() { retry(parse(raw)); }
+ }">"#;
+        let checks = names(patch);
+        assert!(checks.contains(&"recovery") && checks.contains(&"boundaries"));
     }
 
     #[test]
