@@ -620,7 +620,8 @@ fn jsx_closing_tag(prefix: &str, after_slash: &str) -> bool {
 
 #[derive(PartialEq)]
 enum Jsx {
-    Tag(usize), // Nested TSX type arguments still open.
+    PendingTag(usize), // Bytes left in an ambiguous TSX parameter or tag name.
+    Tag(usize),        // Nested TSX type arguments still open.
     Text,
     Closing,
     Expression(usize),
@@ -640,7 +641,16 @@ fn tsx_type_start(code: &str, previous: &TsxContinuation, in_params: bool) -> bo
     if code.len() > 1000 {
         return false;
     }
-    let code = code.trim_end();
+    // Grouping and union/intersection separators can precede a generic
+    // signature. Follow them back to the declaration, never through || or &&.
+    let ungroup = |c: char| c.is_whitespace() || c == '(';
+    let mut code = code.trim_end_matches(ungroup);
+    if code.ends_with(['|', '&']) && !code.ends_with("||") && !code.ends_with("&&") {
+        code = code.rfind([':', '=']).map_or("", |pos| &code[..=pos]);
+    }
+    if code.is_empty() {
+        return *previous == TsxContinuation::Type;
+    }
     if let Some(binding) = code.strip_suffix(':') {
         let (prefix, name) = js_last_word(binding);
         if !name.is_empty() && matches!(js_last_word(prefix).1, "const" | "let" | "var") {
@@ -658,13 +668,29 @@ fn tsx_type_start(code: &str, previous: &TsxContinuation, in_params: bool) -> bo
         }
         if binding.trim_end().ends_with(')') {
             if let Some((method, _)) = binding.split_once('(') {
+                let method = method.rsplit(['{', '}', ';']).next().unwrap_or_default();
                 let method = method.split('<').next().unwrap_or_default();
                 let (head, name) = js_last_word(method);
+                let modifier = |word: &str| {
+                    matches!(
+                        word,
+                        "public"
+                            | "private"
+                            | "protected"
+                            | "static"
+                            | "readonly"
+                            | "abstract"
+                            | "override"
+                            | "async"
+                            | "declare"
+                            | "get"
+                            | "set"
+                    )
+                };
                 return !name.is_empty()
                     && (js_last_word(head).1 == "function"
-                        || (head.is_empty()
-                            && *previous != TsxContinuation::Ternary
-                            && !binding.contains('?')));
+                        || (*previous != TsxContinuation::Ternary
+                            && head.split_whitespace().all(modifier)));
             }
         }
     }
@@ -710,24 +736,30 @@ fn tsx_function_type(code: &str, tail: &str) -> bool {
     false
 }
 
-fn jsx_opener(code: &str, tag: &str, tsx: bool) -> bool {
+fn tsx_constraint(text: &str) -> bool {
+    text.strip_prefix("extends").is_some_and(|rest| {
+        let tail = rest.trim_start();
+        !rest.starts_with(|c: char| c.is_alphanumeric() || "_$.-:".contains(c))
+            && !tail.starts_with(['=', '>'])
+            && !tail.starts_with("/>")
+    })
+}
+
+fn jsx_opener(code: &str, tag: &str, tsx: bool) -> Option<Jsx> {
     if !js_expression_start(code) {
-        return false;
+        return None;
     }
     if tag.starts_with('>') {
-        return true; // Fragment.
+        return Some(Jsx::Tag(0)); // Fragment.
     }
     if !tag.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '$')) {
-        return false;
+        return None;
     }
     let suffix = tag.trim_start_matches(|c: char| c.is_alphanumeric() || "_$.-:".contains(c));
     let tail = suffix.trim_start();
-    let constraint = |text: &str| {
-        text.strip_prefix("extends")
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-    };
+    let pending = |tail: &str| tail.is_empty() || tail.starts_with("/*") || tail.starts_with("//");
     if tsx && tsx_function_type(code, tail) {
-        return false;
+        return None;
     }
     if tsx && tag.strip_prefix("const") == Some(suffix) && suffix.starts_with(char::is_whitespace) {
         let end = tail.trim_start_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'));
@@ -739,16 +771,22 @@ fn jsx_opener(code: &str, tag: &str, tsx: bool) -> bool {
                 .is_some_and(|i| tsx_function_type(code, &rest[i..]));
         if end != tail
             && (rest.starts_with(',')
-                || constraint(rest)
+                || tsx_constraint(rest)
                 || default_type
                 || tsx_function_type(code, rest))
         {
-            return false;
+            return None;
         }
+        if end != tail && pending(rest) {
+            return Some(Jsx::PendingTag(tag.len() - end.len()));
+        }
+    }
+    if tsx && pending(tail) {
+        return Some(Jsx::PendingTag(tag.len() - suffix.len()));
     }
     // TSX generic arrows disambiguate their type parameters with a comma,
     // constraint or default. A comparison also cannot open a tag after a value.
-    suffix.is_empty()
+    (suffix.is_empty()
         || suffix.starts_with('>')
         || (tsx && suffix.starts_with('<'))
         || suffix.starts_with("/>")
@@ -756,14 +794,41 @@ fn jsx_opener(code: &str, tag: &str, tsx: bool) -> bool {
         || suffix.starts_with("//")
         || (suffix.starts_with(char::is_whitespace)
             && !tail.starts_with([',', '='])
-            && !(tsx && constraint(tail)))
+            && !(tsx && tsx_constraint(tail))))
+    .then_some(Jsx::Tag(0))
 }
 
 // Enter JS for balanced attribute and child expressions. In particular the
 // angle in an arrow function cannot end a tag, and child text cannot open a
 // comment, regex or template literal.
-fn jsx_markup(stack: &mut Vec<Jsx>, code: &str, rest: &str, c: char, tsx: bool) -> bool {
-    use Jsx::{Closing, Expression, Tag, Text};
+fn jsx_markup(
+    stack: &mut Vec<Jsx>,
+    code: &str,
+    rest: &str,
+    c: char,
+    tsx: bool,
+    after_value: bool,
+) -> bool {
+    use Jsx::{Closing, Expression, PendingTag, Tag, Text};
+    // After <T (or <const T), trivia can span lines. Let the first
+    // significant token decide whether this is a type parameter or JSX.
+    if let Some(PendingTag(left)) = stack.last_mut() {
+        if *left > 0 {
+            *left -= c.len_utf8();
+            return true;
+        }
+        if c.is_whitespace() {
+            return true;
+        }
+        if rest.starts_with("//") || rest.starts_with("/*") {
+            return false;
+        }
+        if matches!(c, ',' | '=') || tsx_constraint(rest) {
+            stack.pop();
+            return false;
+        }
+        *stack.last_mut().unwrap() = Tag(0);
+    }
     match stack.last_mut() {
         Some(Tag(0) | Text) if c == '{' => {
             stack.push(Expression(1));
@@ -804,8 +869,11 @@ fn jsx_markup(stack: &mut Vec<Jsx>, code: &str, rest: &str, c: char, tsx: bool) 
             }
             true
         }
-        _ if c == '<' && jsx_opener(code, &rest[1..], tsx) => {
-            stack.push(Tag(0));
+        _ if c == '<' && !after_value => {
+            let Some(opener) = jsx_opener(code, &rest[1..], tsx) else {
+                return false;
+            };
+            stack.push(opener);
             true
         }
         Some(Expression(depth)) => {
@@ -819,7 +887,7 @@ fn jsx_markup(stack: &mut Vec<Jsx>, code: &str, rest: &str, c: char, tsx: bool) 
             }
             false
         }
-        None => false,
+        None | Some(PendingTag(_)) => false,
     }
 }
 
@@ -1429,7 +1497,10 @@ impl CodeMask {
                     | StringStyle::ComponentTag
                     | StringStyle::ComponentComment
             )
-            && !matches!(self.jsx.last(), Some(Jsx::Text | Jsx::Tag(_)))
+            && !matches!(
+                self.jsx.last(),
+                Some(Jsx::Text | Jsx::Tag(_) | Jsx::PendingTag(_))
+            )
             && self.multiline.is_none()
             && self.depth == 0
             && (trimmed == "*" || trimmed.starts_with("* ") || trimmed.starts_with("*/"));
@@ -1542,8 +1613,28 @@ impl CodeMask {
                 if self.jsx.is_empty() {
                     match c {
                         '(' | '[' | '{' => self.tsx_delimiters.push(c),
-                        ')' | ']' | '}' => {
+                        // Keep the question mark at its own nesting level.
+                        // Colons inside calls and object values cannot close it.
+                        '?' if !rest.starts_with("??")
+                            && !rest.starts_with("?.")
+                            && !code.ends_with('?')
+                            && !rest[1..].trim_start().starts_with(':') =>
+                        {
+                            self.tsx_delimiters.push('?');
+                        }
+                        ':' if self.tsx_delimiters.last() == Some(&'?') => {
                             self.tsx_delimiters.pop();
+                            if !code.trim_end().ends_with('?') {
+                                self.tsx_pending = TsxContinuation::Ternary;
+                            }
+                        }
+                        ')' | ']' | '}' | ';' => {
+                            while self.tsx_delimiters.last() == Some(&'?') {
+                                self.tsx_delimiters.pop();
+                            }
+                            if c != ';' {
+                                self.tsx_delimiters.pop();
+                            }
                         }
                         _ => {}
                     }
@@ -1557,7 +1648,14 @@ impl CodeMask {
             let markup = self.style.jsx
                 && !type_start
                 && self.tsx_type_depth == 0
-                && jsx_markup(&mut self.jsx, &code, rest, c, self.style.tsx);
+                && jsx_markup(
+                    &mut self.jsx,
+                    &code,
+                    rest,
+                    c,
+                    self.style.tsx,
+                    code.is_empty() && self.js_after_value,
+                );
             let stylesheet = matches!(
                 self.style.strings,
                 StringStyle::Css | StringStyle::ComponentStyle
@@ -1764,18 +1862,14 @@ impl CodeMask {
         code.truncate(code.trim_end().len());
         if javascript && !code.is_empty() {
             if self.style.tsx {
-                // After a trailing question mark, "fallback() :" separates
-                // ternary branches even when the call starts a fresh line.
-                self.tsx_pending = if code.ends_with('?') && !code.ends_with("??") {
-                    TsxContinuation::Ternary
-                } else if code.ends_with(['(', ',']) && self.tsx_delimiters.last() == Some(&'(') {
-                    TsxContinuation::Parameter
-                } else if tsx_type_start(
+                self.tsx_pending = if tsx_type_start(
                     &code,
                     &self.tsx_pending,
                     self.tsx_delimiters.last() == Some(&'('),
                 ) {
                     TsxContinuation::Type
+                } else if code.ends_with(['(', ',']) && self.tsx_delimiters.last() == Some(&'(') {
+                    TsxContinuation::Parameter
                 } else {
                     TsxContinuation::None
                 };
@@ -2546,6 +2640,90 @@ mod tests {
     }
 
     #[test]
+    fn tsx_modified_methods_and_grouped_function_types_preserve_following_calls() {
+        for declaration in [
+            "class Factory {\n public map(): <T>(\n value: T\n) => T { return makeMapper(); }\n}",
+            "class Factory { public map(): <T>(\n value: T\n) => T { return makeMapper(); } }",
+            "class Factory {\n protected static get map(): <T>(\n value: T\n) => T { return makeMapper(); }\n}",
+            "type Mapper = (<T>(\n value: T\n) => T) | null;",
+            "type Mapper = null | (<T>(\n value: T\n) => T);",
+            "declare const map: (<T>(\n value: T\n) => T) | null;",
+            "declare let map: null | (<T>(\n value: T\n) => T);",
+            "type Mapper =\n  | (<T>(\n value: T\n) => T)\n  | null;",
+        ] {
+            let mut mask = CodeMask::new("job.tsx");
+            for line in declaration.lines() {
+                mask.line(line);
+            }
+            let call = "const result = retry(parse(raw));";
+            assert_eq!(mask.line(call).code, call, "{declaration}");
+        }
+    }
+
+    #[test]
+    fn wrapped_js_comparisons_do_not_open_jsx_tags() {
+        for path in ["job.js", "job.mjs", "job.cjs", "job.jsx", "job.tsx"] {
+            let mut mask = CodeMask::new(path);
+            mask.line("const ok = total");
+            mask.line("  /* upper bound */");
+            mask.line("  <limit && count > 0;");
+            assert_eq!(mask.line("Checkout();").code, "Checkout();", "{path}");
+            mask.line("const view =");
+            mask.line("  <div>");
+            assert!(mask.line("Checkout();").code.is_empty(), "{path}");
+            mask.line("  </div>;");
+            assert_eq!(mask.line("Checkout();").code, "Checkout();", "{path}");
+        }
+    }
+
+    #[test]
+    fn tsx_wrapped_generic_arrows_keep_executable_lines_visible() {
+        for parameter in [
+            "T\nextends unknown",
+            "T\n  extends// bound\n  unknown",
+            "T  \n  ,",
+            "T // default\n  = string",
+            "T\n\n  /* argument */ extends object",
+            "T/* type\n parameter */ ,",
+            "const T\n  extends unknown",
+        ] {
+            let declaration = format!("const id = <{parameter}>(value: T) => value;");
+            let count = declaration.lines().count();
+            let patch = format!(
+                "+++ b/job.tsx\n@@ -1,{count} +1,{} @@\n {}\n+const result = retry(parse(raw));",
+                count + 1,
+                declaration.replace('\n', "\n ")
+            );
+            let checks = names(&patch);
+            assert!(
+                checks.contains(&"recovery") && checks.contains(&"boundaries"),
+                "{declaration}"
+            );
+        }
+    }
+
+    #[test]
+    fn tsx_wrapped_component_names_keep_attributes_and_hide_display_text() {
+        for attribute in [
+            "",
+            "enabled",
+            "label = 'ok'",
+            "extends = {base}",
+            "extendsFoo",
+        ] {
+            let mut mask = CodeMask::new("view.tsx");
+            mask.line("const view = <T  ");
+            mask.line("  /* hidden > */");
+            let line = mask.line(&format!(
+                "  {attribute} onClick={{real()}}>retry(parse(raw))</T>;"
+            ));
+            assert!(line.code.contains("real()"), "{attribute}");
+            assert!(!line.code.contains("retry"), "{attribute}");
+            assert_eq!(mask.line("return Checkout();").code, "return Checkout();");
+        }
+    }
+
+    #[test]
     fn tsx_wrapped_callbacks_in_arrow_parameters_preserve_subsequent_calls() {
         for declaration in [
             "const run = (map: <T>(",
@@ -2573,6 +2751,7 @@ mod tests {
     fn tsx_split_ternary_keeps_jsx_text_out_of_type_positions() {
         for otherwise in [
             "fallback() : <code>src/*.ts</code>;",
+            "probe({ id: 1 }) &&\n  fallback() : <code>src/*.ts</code>;",
             "fallback() :\n  <code>src/*.ts</code>;",
             "fallback() : {\n  hint: <code>src/*.ts</code>,\n};",
             "fallback() :\n  { hint: <code>src/*.ts</code> };",
@@ -2580,6 +2759,7 @@ mod tests {
             let mut mask = CodeMask::new("job.tsx");
             mask.line("const view = ready ? // choose");
             mask.line("/* true branch */");
+            mask.line("ok &&");
             for line in otherwise.lines() {
                 mask.line(line);
             }
