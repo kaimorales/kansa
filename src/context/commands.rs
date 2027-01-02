@@ -72,10 +72,18 @@ fn may_resume(path: &str, before: &str, prefix: &str) -> bool {
     };
     match path.rsplit('.').next() {
         Some("rs" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "h" | "mm") => prefix.contains('"'),
-        Some("swift") => prefix
-            .split('\\')
-            .skip(1)
-            .any(|rest| rest.trim_start_matches('#').starts_with('(')),
+        // Ordinary strings can cross lines inside an interpolation. Its
+        // closing delimiter must precede a URL or glob in resumed text.
+        // A quote in a plain line comment alone needs no source read.
+        Some("kt" | "kts" | "scala") => before.contains('}') && prefix.contains('"'),
+        Some("dart") => before.contains('}') && prefix.contains(['\'', '"']),
+        Some("swift") => {
+            (before.contains(')') && prefix.contains('"'))
+                || prefix
+                    .split('\\')
+                    .skip(1)
+                    .any(|rest| rest.trim_start_matches('#').starts_with('('))
+        }
         Some("cs") => prefix.contains(['"', '{']),
         Some("ts" | "mts" | "cts") => prefix.contains(['\'', '"']) || ambiguous_regex(),
         // In markup text, a URL or glob can precede a component tag,
@@ -919,6 +927,34 @@ mod tests {
             let text = format!("{prefix}{pattern}");
             assert!(!array_candidate(&text, "task.js", pattern), "{text}");
         }
+    }
+
+    #[test]
+    fn dart_commands_after_multiline_interpolations_survive_comment_prefiltering() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        for (path, quote, call) in [
+            ("a.dart", "'", "parcel('pack');"),
+            ("b.dart", "\"", "run(['parcel', 'pack']);"),
+        ] {
+            let source = format!(
+                "final url = {quote}${{scheme(\n  env\n)}}://host{quote}; {call}\n// {call}\n"
+            );
+            std::fs::write(git.dir.join(path), source).unwrap();
+        }
+        commit_files(&git);
+        let output = find(&git, "-parcel pack\n+parcel pack --receipt", &[]).unwrap();
+        assert_eq!(
+            output.lines().skip(1).collect::<Vec<_>>(),
+            [
+                "a.dart:3:)}://host'; parcel('pack');",
+                r#"b.dart:3:)}://host"; run(['parcel', 'pack']);"#
+            ]
+        );
     }
 
     #[test]

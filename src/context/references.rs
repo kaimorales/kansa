@@ -210,7 +210,7 @@ fn sources(path: &str) -> &'static str {
         "dart" => "*.dart",
         "swift" | "m" | "mm" => "*.swift *.m *.mm *.h",
         "c" | "h" | "cpp" | "hpp" | "cc" => "*.c *.h *.cpp *.hpp *.cc *.m *.mm",
-        "kt" | "java" | "scala" => "*.kt *.java *.scala",
+        "kt" | "kts" | "java" | "scala" => "*.kt *.kts *.java *.scala",
         "cs" => "*.cs",
         "php" => "*.php",
         "rb" => "*.rb",
@@ -912,6 +912,63 @@ mod tests {
                 "View.cs:3:/* text\"; Checkout();",
             ]
         );
+    }
+
+    #[test]
+    fn callers_after_multiline_interpolations_survive_comment_prefiltering() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        let cases = [
+            (
+                "View.kt",
+                r#"val url = "${scheme("#,
+                r#")}://host"; Checkout()"#,
+            ),
+            (
+                "View.kts",
+                r#"val url = "${scheme("#,
+                r#")}/*path"; Checkout()"#,
+            ),
+            (
+                "View.scala",
+                r#"val url = s"${scheme("#,
+                r#")}://host"; Checkout()"#,
+            ),
+            (
+                "View.dart",
+                "final url = '${scheme(",
+                ")}://host'; Checkout();",
+            ),
+            (
+                "View.swift",
+                r##"let url = #"\#(scheme("##,
+                r##"))://host"#; Checkout()"##,
+            ),
+        ];
+        // Quoted examples in ordinary comments must not exhaust the 32 file reads.
+        for i in 0..32 {
+            let ext = ["kt", "kts", "dart", "scala", "swift"][i % 5];
+            std::fs::write(
+                git.dir.join(format!("{i:02}.{ext}")),
+                "// setup\n// \"Checkout()\"\n",
+            )
+            .unwrap();
+        }
+        for (name, first, last) in cases {
+            let text = format!("{first}\n  env\n{last}\n// example: {last}\n");
+            std::fs::write(git.dir.join(name), text).unwrap();
+        }
+        commit_files(&git);
+        let names = BTreeSet::from(["Checkout".to_owned()]);
+        let mut hits = find(&git, &["Model.kt", "Model.dart", "Model.swift"], &names).unwrap();
+        hits.sort();
+        let mut expected = cases.map(|(name, _, last)| format!("{name}:3:{last}"));
+        expected.sort();
+        assert_eq!(hits, expected);
     }
 
     #[test]
