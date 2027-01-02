@@ -41,7 +41,7 @@ async function usage(file) {
   let taskHasTurnId = false;
   let taskCounted = false;
   let complete = false;
-  let provisionalId;
+  let provisionalId, pendingStartId;
   let corrupt = false;
   let meta = null;
   let metaCorrupt = false;
@@ -62,6 +62,9 @@ async function usage(file) {
   };
   const openNewTurn = (id, fromTaskStart) => {
     if (turnOpen && typeof turnId === "string") closedTurns.add(turnId);
+    // An untagged start resets the baseline, but the next tagged start
+    // can still identify the provisional task until new work is observed.
+    pendingStartId = fromTaskStart && id === undefined ? provisionalId : undefined;
     provisionalId = undefined;
     completedId = undefined;
     turnBase = prev || [0, 0, 0];
@@ -103,6 +106,7 @@ async function usage(file) {
       return;
     }
     if (typeof id === "string" && turnId === undefined && !taskCounted) {
+      pendingStartId = undefined;
       turnId = closedTurns.has(id) ? null : id;
       return;
     }
@@ -176,6 +180,10 @@ async function usage(file) {
       // An untagged end after a context can be a replay from the
       // previous task. A first tagged start makes its own end mandatory.
       // Retain counters collected since that context, as for a late start.
+      if (id !== undefined && id === pendingStartId) {
+        closedTurns.delete(id);
+        pendingStartId = undefined;
+      }
       if (id !== undefined && id === provisionalId) {
         closedTurns.delete(id);
         provisionalId = undefined;
@@ -189,6 +197,7 @@ async function usage(file) {
       if (!closedTurns.has(id)) startTurn(id, false);
     } else if (payload?.type === "task_complete") {
       const id = readTurnId(payload);
+      if (id === pendingStartId) pendingStartId = undefined;
       // Ignore delayed completions from an already-closed turn, even after the last valid completion.
       if (typeof id === "string" && closedTurns.has(id) && id !== turnId) {
         if (id === provisionalId) {
@@ -199,7 +208,8 @@ async function usage(file) {
       }
       // A completion without an ID cannot finish or invalidate a tagged
       // task. A replay from a previous turn can arrive before its real end.
-      const pendingContext = turnOpen && typeof turnId === "string" && !taskCounted;
+      const pendingContext = turnOpen && !taskCounted &&
+        (typeof turnId === "string" || pendingStartId !== undefined);
       if (id === undefined && (taskHasTurnId || pendingContext || complete || provisionalId !== undefined)) continue;
       const idMatches =
         id !== null &&
@@ -209,6 +219,7 @@ async function usage(file) {
       // certify later work, and a fresh start gets a new counter baseline.
       complete = turnOpen && taskCounted && idMatches;
       turnOpen = false;
+      pendingStartId = undefined;
       taskHasTurnId = false;
       if (typeof id === "string") closedTurns.add(id);
       if (typeof turnId === "string") closedTurns.add(turnId);
@@ -242,6 +253,7 @@ async function usage(file) {
         corrupt = true;
         totals = undefined;
       } else {
+        if (counts.some((n, i) => n > turnBase[i])) pendingStartId = undefined;
         prev = counts;
         totals = counts;
         // An explicit counter ID can identify an untagged start. Never
