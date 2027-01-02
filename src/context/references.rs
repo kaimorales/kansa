@@ -269,7 +269,9 @@ pub(super) fn find(
         "--no-color",
         "--no-textconv",
     ];
-    for name in names.iter().take(10) {
+    // The prefilter, scoring and early stops must use exactly the grep terms.
+    let names: BTreeSet<_> = names.iter().take(10).cloned().collect();
+    for name in &names {
         args.extend(["-e", name]);
     }
     args.extend(["HEAD", "--"]);
@@ -336,7 +338,7 @@ pub(super) fn find(
             }
             // A first-line hit has no preceding comment state to recover.
             let line = code_only_for(text, path);
-            if let Some(rank) = score(&line, end, names) {
+            if let Some(rank) = score(&line, end, &names) {
                 best += usize::from(rank == highest);
                 candidates.push((
                     std::cmp::Reverse((nearby, rank)),
@@ -788,6 +790,12 @@ mod tests {
         let rows = find(&git, &["index.ts"], &names).unwrap();
         assert_eq!(rows.len(), 11, "{rows:?}");
         assert_eq!(rows.last().unwrap(), "b.ts:2:Runner();");
+
+        // A name outside the grep limit must not raise the score needed to
+        // stop after the two best hits in each of the first five files.
+        let mut capped = BTreeSet::from(["Runner".to_owned(), "zz_unsearched_name".to_owned()]);
+        capped.extend((0..9).map(|i| format!("arg{i}")));
+        assert_eq!(find(&git, &["index.ts"], &capped).unwrap(), rows);
     }
 
     #[test]
