@@ -242,6 +242,37 @@ fn explain_plan(root: &Path, store: &Path, options: &str) -> serde_json::Value {
 }
 
 #[test]
+fn sibling_parity_tracks_public_bindings_when_exports_move_or_disappear() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let store = tempfile::tempdir().unwrap();
+    git(root, &["init", "-b", "main"]);
+    fs::create_dir(root.join("native")).unwrap();
+    let local = "function connect() {}\nfunction query() {}\n";
+    let listed = format!("{local}export {{ connect, query }};\n");
+    let client = root.join("client.js");
+    fs::write(&client, &listed).unwrap();
+    fs::write(root.join("native/client.js"), &listed).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "Export both clients"]);
+    git(root, &["switch", "-c", "topic"]);
+    for (source, expected) in [
+        (local.replace("function", "export function"), false),
+        (local.to_owned(), true),
+    ] {
+        fs::write(&client, source).unwrap();
+        git(root, &["commit", "-am", "Update exports"]);
+        let plan = explain_plan(root, store.path(), "compare_base=false");
+        let checks = plan["checks"].as_array().unwrap();
+        assert_eq!(
+            checks.iter().any(|c| c["name"] == "parity"),
+            expected,
+            "{checks:?}"
+        );
+    }
+}
+
+#[test]
 fn deleting_a_runtime_file_checks_the_untouched_sibling_at_head() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();

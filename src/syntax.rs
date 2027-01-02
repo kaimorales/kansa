@@ -2,6 +2,7 @@
 //! different symbols in different scopes.
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::path::Path;
 use tree_sitter::{Language, Node, ParseOptions, Parser, TreeCursor};
@@ -128,7 +129,12 @@ pub fn parse(path: &str, bytes: &[u8]) -> Option<Facts> {
         )
     })?;
     let mut facts = Facts::default();
-    facts.visit(&mut tree.walk(), source, Scope::default(), Role::Use, 0);
+    let exports = module_exports(tree.root_node(), source);
+    let scope = Scope {
+        exports: (!exports.is_empty()).then_some(&exports),
+        ..Scope::default()
+    };
+    facts.visit(&mut tree.walk(), source, scope, Role::Use, 0);
     Some(facts)
 }
 
@@ -410,6 +416,7 @@ struct Scope<'a> {
     caller: Option<&'a str>,
     in_callable: bool,
     modifiers: Modifiers,
+    exports: Option<&'a BTreeMap<&'a str, Modifiers>>,
 }
 
 fn introduces_owner(value: Node<'_>) -> bool {
@@ -543,6 +550,73 @@ fn rust_inner_test(node: Node<'_>, source: &str) -> bool {
         .any(|attr| matches!(rust_attribute(attr, source), RustAttribute::Test))
 }
 
+// Collect public names before visiting declarations. A local export list can
+// precede or follow its bindings, and order within the list is immaterial.
+fn module_exports<'a>(root: Node<'_>, source: &'a str) -> BTreeMap<&'a str, Modifiers> {
+    let mut exports = BTreeMap::<_, Modifiers>::new();
+    if root.kind() != "program" {
+        return exports;
+    }
+    let mut names = BTreeSet::new();
+    let binding = |item: Node<'_>| identifier(item.child_by_field_name("name")?, source);
+    let type_only = |node: Node<'_>| {
+        node.children(&mut node.walk())
+            .any(|n| matches!(n.kind(), "type" | "typeof"))
+    };
+    for stmt in root.named_children(&mut root.walk()) {
+        if stmt.kind() != "export_statement"
+            || stmt.child_by_field_name("source").is_some()
+            || type_only(stmt)
+        {
+            continue;
+        }
+        if let Some(decl) = stmt.child_by_field_name("declaration") {
+            match decl.kind() {
+                "lexical_declaration" | "variable_declaration" => {
+                    for name in decl.named_children(&mut decl.walk()).filter_map(binding) {
+                        names.insert((name, name));
+                    }
+                }
+                "function_declaration"
+                | "generator_function_declaration"
+                | "class_declaration"
+                | "abstract_class_declaration"
+                | "internal_module" => {
+                    if let Some(name) = binding(decl) {
+                        let default = stmt
+                            .children(&mut stmt.walk())
+                            .any(|n| n.kind() == "default");
+                        names.insert((name, if default { "default" } else { name }));
+                    }
+                }
+                _ => {}
+            }
+        } else if let Some(value) = stmt.child_by_field_name("value") {
+            if let Some(name) = identifier(unwrap_initializer(value), source) {
+                names.insert((name, "default"));
+            }
+        } else if let Some(clause) = first_non_extra(stmt).filter(|n| n.kind() == "export_clause") {
+            for item in clause.named_children(&mut clause.walk()) {
+                if item.kind() != "export_specifier" || type_only(item) {
+                    continue;
+                }
+                let Some(name) = binding(item) else { continue };
+                let alias = item.child_by_field_name("alias").map_or(name, |n| {
+                    let text = &source[n.byte_range()];
+                    text.strip_prefix(['\'', '"'])
+                        .and_then(|s| s.strip_suffix(['\'', '"']))
+                        .unwrap_or(text)
+                });
+                names.insert((name, alias));
+            }
+        }
+    }
+    for (local, public) in names {
+        exports.entry(local).or_default().include(public.as_bytes());
+    }
+    exports
+}
+
 // Relevant syntax outside a callable's own node, inherited by enclosed methods.
 #[derive(Clone, Copy, Default)]
 struct Modifiers {
@@ -567,7 +641,7 @@ impl Modifiers {
 }
 
 impl Facts {
-    pub fn direct_calls(&self) -> std::collections::BTreeSet<(u32, usize)> {
+    pub fn direct_calls(&self) -> BTreeSet<(u32, usize)> {
         self.references
             .iter()
             .filter(|r| r.direct)
@@ -587,7 +661,8 @@ impl Facts {
             owner_hash,
             caller,
             in_callable,
-            modifiers,
+            mut modifiers,
+            exports,
         } = scope;
         let node = cursor.node();
         let kind = node.kind();
@@ -682,6 +757,14 @@ impl Facts {
         } else {
             owner_scope(owner_hash, node, source)
         };
+        // Only module bindings receive the complete, normalized export set.
+        // Their methods inherit it without matching unrelated namesakes.
+        if let Some(export) = exports.and_then(|map| {
+            let name = identifier(node.child_by_field_name("name")?, source)?;
+            map.get(name)
+        }) {
+            modifiers = *export;
+        }
         let declared = definition(node, caller.is_none());
         let declared_node = declared.map(|(n, _)| n);
         let mut next_caller = caller;
@@ -736,6 +819,12 @@ impl Facts {
             }
         }
         if cursor.goto_first_child() {
+            let exports = exports.filter(|_| {
+                matches!(
+                    kind,
+                    "program" | "export_statement" | "lexical_declaration" | "variable_declaration"
+                )
+            });
             // Rust outer attributes are siblings of the declaration they govern.
             // Keep stacked attributes across comments, then consume them once.
             // Inner attributes precede the contents of their enclosing scope.
@@ -744,8 +833,8 @@ impl Facts {
             loop {
                 let child = cursor.node();
                 match child.kind() {
-                    // Hash only the export modifiers. A single declaration may
-                    // contain independent functions or a class with many methods.
+                    // Keep inline modifiers for anonymous and nested exports
+                    // without a matching named module binding.
                     "export" | "default" if kind == "export_statement" => {
                         enclosing.include(child.kind().as_bytes());
                         pending = enclosing;
@@ -762,6 +851,7 @@ impl Facts {
                             caller: next_caller,
                             in_callable: next_in_callable,
                             modifiers: pending,
+                            exports,
                         };
                         pending = enclosing;
                         if Some(child) == declared_node {
@@ -905,6 +995,66 @@ mod tests {
                 assert_ne!(exported[0], edited[0], "{path} {binding}");
                 assert_eq!(exported[1], edited[1], "{path} {binding}");
             }
+        }
+    }
+
+    #[test]
+    fn local_export_lists_track_public_names_at_module_scope() {
+        let hashes = |src: &str| {
+            parse("api.ts", src.as_bytes())
+                .unwrap()
+                .definitions
+                .into_iter()
+                .filter(|d| d.callable && !d.nested)
+                .map(|d| d.body_hash)
+                .collect::<Vec<_>>()
+        };
+        let local = "function connect() {} const query = () => {}; class Api { connect() {} }";
+        let plain = hashes(local);
+        assert_eq!(plain.len(), 3);
+        let named = hashes(&format!("export {{ query, connect as connect }}; {local}"));
+        assert_ne!(named[0], plain[0]);
+        assert_ne!(named[1], plain[1]);
+        assert_eq!(named[2], plain[2]);
+        assert_eq!(
+            named,
+            hashes(
+                "export function connect() {} export const query = () => {}; class Api { connect() {} }"
+            )
+        );
+        assert_eq!(
+            hashes("export default class Api { connect() {} }"),
+            hashes("class Api { connect() {} } export { Api as default };")
+        );
+        assert_eq!(
+            hashes("export default function connect() {} export { connect };"),
+            hashes("export function connect() {} export { connect as default };")
+        );
+        let aliases = hashes(&format!(
+            "{local} export {{ connect as open, connect as start }};"
+        ));
+        assert_ne!(aliases[0], named[0]);
+        assert_eq!(aliases[1..], plain[1..]);
+        assert_eq!(
+            aliases,
+            hashes(&format!(
+                "{local} export {{connect as start}}; export {{connect as open}};"
+            ))
+        );
+        assert_ne!(
+            aliases,
+            hashes(&format!("{local} export {{ connect as open }};"))
+        );
+        let mixed = hashes(&format!("{local} export {{ connect, type query }};"));
+        assert_eq!(mixed[0], named[0]);
+        assert_eq!(mixed[1..], plain[1..]);
+        for clause in [
+            "export { connect, query } from './other';",
+            "export type { connect, query };",
+            "export { type connect, type query };",
+            "export type connect = string; export interface query {}",
+        ] {
+            assert_eq!(plain, hashes(&format!("{local} {clause}")), "{clause}");
         }
     }
 

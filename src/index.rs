@@ -208,7 +208,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v20:{}:{}", self.grammar, self.oid)
+        format!("v21:{}:{}", self.grammar, self.oid)
     }
 }
 pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, usize)>>;
@@ -2098,13 +2098,17 @@ mod tests {
     fn removing_two_exports_prompts_a_sibling_check() {
         let exported = "export function connect() {} export function query() {}";
         let local = exported.replace("export ", "");
+        let listed = format!("{local} export {{ connect, query }};");
         let one = exported.replacen("export ", "", 1);
         let diff = DiffMap::default();
         for ext in ["js", "ts"] {
-            assert!(sibling_leads(ext, Some(exported), &one, exported, &diff).is_empty());
-            let leads = sibling_leads(ext, Some(exported), &local, exported, &diff);
-            assert_eq!(leads.len(), 1, "{ext}");
-            assert_eq!(leads[0].shared, ["connect", "query"]);
+            assert!(sibling_leads(ext, Some(exported), &listed, exported, &diff).is_empty());
+            for before in [exported, listed.as_str()] {
+                assert!(sibling_leads(ext, Some(before), &one, exported, &diff).is_empty());
+                let leads = sibling_leads(ext, Some(before), &local, exported, &diff);
+                assert_eq!(leads.len(), 1, "{ext}: {before}");
+                assert_eq!(leads[0].shared, ["connect", "query"]);
+            }
         }
     }
 
