@@ -174,15 +174,15 @@ def _assignment_conflict(owners, parents, depths):
     # A known parent fixes its children's depths just as a known child
     # fixes its parent's. Only challenge links introduced by this matching.
     adjacent = {}
-    for child, ancestors in links.items():
-        for parent in ancestors:
+    for child in sorted(links):
+        for parent in sorted(links[child]):
             edge = (child, parent) if (child, parent) in proposals else None
             adjacent.setdefault(child, []).append((parent, -1, edge))
             adjacent.setdefault(parent, []).append((child, 1, edge))
     # Start with fixed levels, then check relative distances in each
     # unanchored component. A shift by the node count keeps them nonnegative.
-    pending = list(levels)
-    remaining = iter(adjacent)
+    pending = sorted(levels)
+    remaining = iter(sorted(adjacent))
     while True:
         if not pending:
             seed = next((n for n in remaining if n not in levels), None)
@@ -331,7 +331,22 @@ def _match_sessions(candidates: dict, parents=None, depths=None) -> tuple[set, d
 
 def _parent_depths(sessions, parents, declared_depths):
     """Infer parent roles across models, including intervening forks without depth."""
-    depths = dict(declared_depths)
+    # A named fork inherits its depth from a recorded ancestor. Resolve
+    # these edges first, before less reliable child or anonymous evidence.
+    children = {}
+    for child, ids in parents.items():
+        if len(ids) == 1:
+            children.setdefault(next(iter(ids)), []).append(child)
+    fixed = dict(declared_depths)
+    pending = list(fixed)
+    for parent in pending:
+        if len(fixed[parent]) != 1:
+            continue
+        for child in children.get(parent, ()):
+            if child not in fixed:
+                fixed[child] = {next(iter(fixed[parent])) + 1}
+                pending.append(child)
+    depths = dict(fixed)
     for row in sessions:
         if row is None or row[7] is None:
             continue
@@ -340,7 +355,7 @@ def _parent_depths(sessions, parents, declared_depths):
         # Follow unambiguous forks one level at a time. Stop at a declared
         # depth so a corrupt child cannot change the parent or its ancestors.
         seen = set()
-        while depth and parent not in seen and parent not in declared_depths:
+        while depth and parent not in seen and parent not in fixed:
             seen.add(parent)
             depth -= 1
             known = depths.setdefault(parent, set())
@@ -436,6 +451,10 @@ def _observed_sessions(sessions: list):
 
     # Resolve anonymous groups together. An ID with damaged provenance
     # can account for at most one distinct role, even across several logs.
+    # Ambiguous ancestry should not supply evidence for a new edge.
+    # Exact recorded roles are still usable, even in a damaged family.
+    ambiguous = {node for node, ids in parents.items() if len(ids) > 1}
+    ambiguous.update(node for node, levels in depths.items() if len(levels) > 1)
     candidates = {}
     for group in anonymous:
         model, root, parent, depth, *_ = group
@@ -449,6 +468,7 @@ def _observed_sessions(sessions: list):
         matches = named.get(group, set()) | {
             identity for identity in unknown_roles.get(model, ())
             if identity not in ancestors
+            and (parent in parents.get(identity, ()) or ancestors.isdisjoint(ambiguous))
             and (identity not in declared_roles or declared_roles[identity] == {role})
             and (identity not in depths or _compatible_parent(depths[identity], root, parent, minimum, depth))
         }

@@ -572,6 +572,40 @@ class SessionTests(unittest.TestCase):
         same = ["a", *review[1:]]
         self.assertCountEqual(list(_observed_sessions([a, b, review, same])), [review, same])
 
+    def test_recorded_fork_depth_precedes_contradictory_descendants(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        root = ["judge", 80, 0, 2, True, True, "r", None, 0, "exec"]
+        parent = ["judge", 20, 0, 1, True, False, "p", "r", None, "exec"]
+        fork = ["model", 100, 0, 1, True, False, "x", "p", None, "exec"]
+        copy = ["model", 120, *fork[2:6], None, *fork[7:]]
+        child = ["judge", 30, 0, 1, True, False, "bad", "x", 1, "thread_spawn"]
+        wrong = ["model", 120, 0, 1, True, False, None, "p", 3, "thread_spawn"]
+        for rows in permutations([root, parent, fork, copy, child]):
+            self.assertCountEqual(list(_observed_sessions(rows)), [root, parent, copy, child])
+        for rows in permutations([root, parent, fork, wrong]):
+            self.assertCountEqual(list(_observed_sessions(rows)), rows)
+
+    def test_conflicting_recorded_ancestry_cannot_authorize_a_new_edge(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        damaged = ["model", 50, 0, 1, True, None, "d", None, None, None]
+        def child(name, parent, depth):
+            kind = "exec" if depth is None else "thread_spawn"
+            return ["judge", 10, 0, 1, True, False, name, parent, depth, kind]
+
+        for parent, facts in [
+            ("p", [child("f", "p", None), child("a", "f", 2), child("b", "p", 2), child("v", "d", 2)]),
+            ("f", [child("c", "x", 5), child("f", "r", None), child("f", "c", None),
+                   child("rc", "r", 1), child("leaf", "d", 3)]),
+        ]:
+            copy = ["model", 100, 0, 1, True, False, None, parent, None, "exec"]
+            for order in permutations(facts):
+                rows = [*order, damaged, copy]
+                self.assertCountEqual([r for r in _observed_sessions(rows) if r[0] == "model"], [damaged, copy])
+
     def test_declared_depth_takes_priority_over_child_depth(self):
         from itertools import permutations
         from lab.kansa_reviewer import _observed_sessions
