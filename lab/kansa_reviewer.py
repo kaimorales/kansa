@@ -132,33 +132,67 @@ def _assignment_conflict(owners, parents, depths):
         if identity in path:
             return [(g, k) for g, k in inferred if k[0] in path and identity in _ancestors(g[2], links)]
         links.setdefault(identity, set()).add(parent)
-    if depths is not None and inferred:
-        # An assignment can join two previously disconnected chains. Carry
-        # fixed levels up the combined graph, remembering which inferred
-        # links must change to avoid a contradiction.
-        edges = {(k[0], g[2]): (g, k) for g, k in inferred}
-        levels = {name: (next(iter(ds)), ()) for name, ds in depths.items() if len(ds) == 1}
-        pending = list(levels)
-        for key, group in owners.items():
-            if group[3] is not None and key[0] not in levels:
-                levels[key[0]] = group[3], ((group, key),)
-                pending.append(key[0])
-        for child in pending:
-            depth, reason = levels[child]
-            for parent in links.get(child, ()):
-                edge = edges.get((child, parent))
-                path = (*reason, edge) if edge else reason
-                if parent in levels:
-                    known, other = levels[parent]
-                    if known != depth - 1 and (path or other):
-                        return [*path, *other]
-                elif depth == 0:
-                    if path:
-                        return path
-                else:
-                    levels[parent] = depth - 1, path
-                    pending.append(parent)
-    return []
+    if depths is None:
+        return []
+
+    # An ID has one depth across models. A fixed role constrains it even
+    # when the parent edge is already known, or the role is a root.
+    # Track a proposed depth (ID) separately from its edge (child, parent)
+    # so a shared depth cannot cancel a different constraint on one path.
+    proposals = {(k[0], g[2]): (g, k) for g, k in inferred}
+    levels = {name: (next(iter(ds)), ()) for name, ds in depths.items() if len(ds) == 1}
+    for key, group in owners.items():
+        identity, depth = key[0], group[3]
+        if depth is None or depth in depths.get(identity, ()):
+            continue
+        if identity in levels:
+            known, other = levels[identity]
+            if depth != known:
+                return [(group, key), *(proposals[c] for c in other)]
+        else:
+            proposals[identity] = group, key
+            levels[identity] = depth, (identity,)
+    if not proposals:
+        return []
+
+    # A known parent fixes its children's depths just as a known child
+    # fixes its parent's. Only challenge links introduced by this matching.
+    adjacent = {}
+    for child, ancestors in links.items():
+        for parent in ancestors:
+            edge = (child, parent) if (child, parent) in proposals else None
+            adjacent.setdefault(child, []).append((parent, -1, edge))
+            adjacent.setdefault(parent, []).append((child, 1, edge))
+    # Start with fixed levels, then check relative distances in each
+    # unanchored component. A shift by the node count keeps them nonnegative.
+    pending = list(levels)
+    remaining = iter(adjacent)
+    while True:
+        if not pending:
+            seed = next((n for n in remaining if n not in levels), None)
+            if seed is None:
+                return []
+            levels[seed] = len(adjacent), ()
+            pending.append(seed)
+        name = pending.pop()
+        depth, reason = levels[name]
+        for neighbor, delta, edge in adjacent.get(name, ()):
+            path = (*reason, edge) if edge else reason
+            level = depth + delta
+            if level < 0:
+                conflict = path
+            elif neighbor in levels:
+                known, other = levels[neighbor]
+                if level == known:
+                    continue
+                # A shared prefix cannot cause the two paths to differ.
+                conflict = set(path) ^ set(other)
+            else:
+                levels[neighbor] = level, path
+                pending.append(neighbor)
+                continue
+            if conflict:
+                return list(dict.fromkeys(proposals[c] for c in conflict))
 
 
 def _overlaps(candidates, parents, depths, excluded=(), target=None):
@@ -342,6 +376,7 @@ def _observed_sessions(sessions: list):
     # attribution. Role, parent, depth and subagent kind distinguish child groups.
     named = {}
     parents = {}
+    declared_depths = {}
     anonymous = {}
     known_roles = {}
     unknown_roles = {}
@@ -349,6 +384,8 @@ def _observed_sessions(sessions: list):
         if row is not None and row[6] is not None:
             if row[7] is not None:
                 parents.setdefault(row[6], set()).add(row[7])
+            if row[8] is not None:
+                declared_depths.setdefault(row[6], set()).add(row[8])
             if row[5] is None:
                 unknown_roles.setdefault(row[0], set()).add(row[6])
             else:
@@ -413,7 +450,8 @@ def _observed_sessions(sessions: list):
         (g for g, row in measured.items() if row is not None and (*g, *row[1:4]) not in recorded),
         key=evidence, reverse=True,
     )
-    matched, forced = _match_sessions({g: candidates[g] for g in groups}, parents, depths)
+    # A child's claimed depth cannot erase the parent's own recorded depth.
+    matched, forced = _match_sessions({g: candidates[g] for g in groups}, parents, depths | declared_depths)
     for group in groups:
         if group not in matched:
             snapshots[group, group[0]] = anonymous[group]

@@ -438,6 +438,73 @@ class SessionTests(unittest.TestCase):
         deeper = [*leaf[:8], 3, "thread_spawn"]
         self.assertEqual(len(list(_observed_sessions([root, a, b, deeper, fork_b, fork_root]))), 4)
 
+    def test_fixed_depth_must_fit_an_existing_named_fork(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        root = ["judge", 80, 0, 2, True, True, "root", None, 0, "exec"]
+        fork = ["judge", 20, 0, 1, True, False, "x", "root", None, "exec"]
+        damaged = ["model", 50, 0, 1, True, None, "x", None, None, None]
+        for depth in (0, 1, 2):
+            parent, kind = ("root", "thread_spawn") if depth else (None, "exec")
+            copy = ["model", 100, 0, 2, True, depth == 0, None, parent, depth, kind]
+            rows = [root, fork, damaged, copy]
+            for order in permutations(rows):
+                self.assertCountEqual(list(_observed_sessions(order)), [root, fork, copy] if depth == 1 else rows)
+
+    def test_shared_id_cannot_have_two_inferred_depths(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        a, b = [[model, 50, 0, 1, True, None, "x", None, None, None] for model in ("a", "b")]
+        child = ["b", 200, 0, 1, True, False, None, "p", 1, "thread_spawn"]
+        for tokens in (100, 300):
+            root = ["a", tokens, 0, 1, True, True, None, None, 0, "exec"]
+            # Either assignment is possible alone. Neither can advance the
+            # named counters, and the less likely copy is a distinct session.
+            for order in permutations([a, b, root, child]):
+                self.assertCountEqual(list(_observed_sessions(order)), [a, b, root if tokens == 100 else child])
+
+        # Conflicting roles explicitly recorded on the same ID are still copies.
+        named = [[*row[:6], "x", *row[7:]] for row in (root, child)]
+        observed = _observed_sessions([*named, root, child])
+        self.assertCountEqual([(row[0], row[1]) for row in observed], [("a", 300), ("b", 200)])
+
+    def test_parent_levels_constrain_forks_across_models(self):
+        from lab.kansa_reviewer import _observed_sessions
+
+        root = ["judge", 80, 0, 1, True, True, "r", None, 0, "exec"]
+        parent = ["judge", 20, 0, 1, True, False, "p", "r", 1, "thread_spawn"]
+        a, b = [[model, 50, 0, 1, True, None, "x", None, None, None] for model in ("a", "b")]
+        first = ["a", 100, 0, 1, True, False, None, "p", None, "exec"]
+        second = ["b", 200, 0, 1, True, False, None, "r", None, "exec"]
+        rows = [root, parent, a, b, first, second]
+        for order in (rows, rows[::-1]):
+            self.assertCountEqual(list(_observed_sessions(order)), [root, parent, a, b, first])
+        # Even without absolute depths, p must be one level below r.
+        fork = [*parent[:8], None, "exec"]
+        self.assertCountEqual(list(_observed_sessions([fork, a, b, first, second])), [fork, a, b, first])
+        # Agreeing parents still allow both counters to advance.
+        same = [*second[:7], "p", *second[8:]]
+        self.assertCountEqual(list(_observed_sessions([*rows[:-1], same])), [root, parent, first, same])
+        # If one edge is already named, only the inferred one is optional.
+        named = [*first[:6], "x", *first[7:]]
+        rows = [root, parent, named, b, second]
+        self.assertCountEqual(list(_observed_sessions(rows)), rows)
+
+    def test_fixed_depth_and_inferred_parent_are_distinct_constraints(self):
+        from lab.kansa_reviewer import _assignment_conflict
+
+        owners = {
+            ("x", "a"): ("a", False, "p", None),
+            ("p", "b"): ("b", False, "r", None),
+            ("x", "c"): ("c", False, "r", 2),
+        }
+        # The direct edge from x to r conflicts with the two-hop path.
+        # Dropping any one of the three assignments resolves the conflict.
+        conflict = _assignment_conflict(owners, {}, {})
+        self.assertCountEqual(conflict, [(group, key) for key, group in owners.items()])
+
     def test_named_cycle_does_not_duplicate_anonymous_copies(self):
         from itertools import permutations
         from lab.kansa_reviewer import _launch_complete, _observed_sessions
