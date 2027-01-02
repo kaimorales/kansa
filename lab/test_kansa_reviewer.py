@@ -708,6 +708,13 @@ class ReviewerTests(unittest.TestCase):
         self.logs.mkdir()
         self.job = JobConfig.model_validate(yaml.safe_load(JOB.read_text()))
 
+    def reset_trial_files(self):
+        # An interrupted subtest may leave only one artifact or neither.
+        work = self.root / "tmp/kansa-review"
+        if work.exists():
+            shutil.rmtree(work)
+        self.review.unlink(missing_ok=True)
+
     def review_task(self, result):
         async def trial():
             cfg = self.job.agents[0]
@@ -851,10 +858,7 @@ class ReviewerTests(unittest.TestCase):
     def test_malformed_final_token_count_does_not_reuse_stale_totals(self):
         for case in ("malformed_final", "missing_final_total"):
             with self.subTest(case=case):
-                if (self.root / "tmp/kansa-review").exists():
-                    shutil.rmtree(self.root / "tmp/kansa-review")
-                if self.review.exists():
-                    self.review.unlink()
+                self.reset_trial_files()
                 self.review_task(case)
                 self.assertEqual(list(self.context.model_usage), ["gpt-6.2-astra"])
                 self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
@@ -865,10 +869,7 @@ class ReviewerTests(unittest.TestCase):
     def test_decreasing_cumulative_token_count_is_rejected(self):
         for case in ("decreasing_counter", "decreasing_uncached"):
             with self.subTest(case=case):
-                if (self.root / "tmp/kansa-review").exists():
-                    shutil.rmtree(self.root / "tmp/kansa-review")
-                if self.review.exists():
-                    self.review.unlink()
+                self.reset_trial_files()
                 self.review_task(case)
                 self.assertEqual(list(self.context.model_usage), ["gpt-6.2-astra"])
                 self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
@@ -1008,10 +1009,7 @@ class ReviewerTests(unittest.TestCase):
             ("rejected_zero_turn_complete", 105),
         ):
             with self.subTest(case=case):
-                if (self.root / "tmp/kansa-review").exists():
-                    shutil.rmtree(self.root / "tmp/kansa-review")
-                if self.review.exists():
-                    self.review.unlink()
+                self.reset_trial_files()
                 self.review_task(case)
                 self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
                 self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, expected_sol)
@@ -1029,8 +1027,7 @@ class ReviewerTests(unittest.TestCase):
             ("matching_followup_turns", 105, 9),
         ):
             with self.subTest(case=case):
-                shutil.rmtree(self.root / "tmp/kansa-review")
-                self.review.unlink()
+                self.reset_trial_files()
                 self.review_task(case)
                 self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
                 self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, expected_sol)
@@ -1055,10 +1052,7 @@ class ReviewerTests(unittest.TestCase):
     def test_missing_session_metadata_excludes_rollout_from_trial_total(self):
         for case in ("missing_meta", "malformed_child_meta", "malformed_child_str", "malformed_child_obj", "malformed_child_spawn", "orphaned_child_spawn"):
             with self.subTest(case=case):
-                if (self.root / "tmp/kansa-review").exists():
-                    shutil.rmtree(self.root / "tmp/kansa-review")
-                if self.review.exists():
-                    self.review.unlink()
+                self.reset_trial_files()
                 self.review_task(case)
                 self.assertEqual(self.context.model_usage["gpt-6.2-astra"].n_input_tokens, 100)
                 self.assertEqual(self.context.model_usage["gpt-6.2-sol"].n_input_tokens, 100)
