@@ -603,32 +603,14 @@ enum Jsx {
 #[derive(PartialEq)]
 enum TsxContinuation {
     None,
+    Parameter,
     Type,
     Ternary,
 }
 
-// Both arrow and named functions can take a typed parameter. After a
-// comma, check the enclosing delimiter so an object in a default value
-// or a call argument keeps its JSX-valued properties.
-fn tsx_parameter_boundary(before: &str) -> bool {
-    if !before.ends_with(['(', ',']) {
-        return false;
-    }
-    let mut depth = 0;
-    for token in before.bytes().rev() {
-        match token {
-            b')' | b']' | b'}' => depth += 1,
-            b'(' | b'[' | b'{' if depth == 0 => return token == b'(',
-            b'(' | b'[' | b'{' => depth -= 1,
-            _ => {}
-        }
-    }
-    false
-}
-
 // Recognize type declarations by their introducer, before any generic
 // parameters. A colon by itself could be a JSX-valued property or ternary.
-fn tsx_type_start(code: &str, previous: &TsxContinuation) -> bool {
+fn tsx_type_start(code: &str, previous: &TsxContinuation, in_params: bool) -> bool {
     if code.len() > 1000 {
         return false;
     }
@@ -639,7 +621,13 @@ fn tsx_type_start(code: &str, previous: &TsxContinuation) -> bool {
             return true;
         }
         let (before, param) = js_last_word(binding.trim_end().trim_end_matches('?'));
-        if !param.is_empty() && tsx_parameter_boundary(before) {
+        // The enclosing delimiter distinguishes a callback parameter from
+        // a JSX property inside a default value, even across line breaks.
+        if in_params
+            && !param.is_empty()
+            && (before.ends_with(['(', ','])
+                || (before.is_empty() && *previous == TsxContinuation::Parameter))
+        {
             return true;
         }
         if binding.trim_end().ends_with(')') {
@@ -1187,6 +1175,7 @@ pub(crate) struct CodeMask {
     js_parens: Vec<bool>,
     jsx: Vec<Jsx>,
     tsx_pending: TsxContinuation,
+    tsx_delimiters: Vec<char>,
     tsx_type_depth: usize,
     // Delimiter depth for each active interpolation, including nested templates.
     interpolations: Vec<(MultilineQuote, usize)>,
@@ -1205,6 +1194,7 @@ impl CodeMask {
             js_parens: Vec::new(),
             jsx: Vec::new(),
             tsx_pending: TsxContinuation::None,
+            tsx_delimiters: Vec::new(),
             tsx_type_depth: 0,
             interpolations: Vec::new(),
         }
@@ -1240,6 +1230,7 @@ impl CodeMask {
             && self.js_parens == other.js_parens
             && self.jsx == other.jsx
             && self.tsx_pending == other.tsx_pending
+            && self.tsx_delimiters == other.tsx_delimiters
             && self.tsx_type_depth == other.tsx_type_depth
             && self.interpolations == other.interpolations
             && (!component(&self.style.strings)
@@ -1451,8 +1442,21 @@ impl CodeMask {
                 && self.jsx.is_empty()
                 && matches!(c, '<' | '{')
                 && ((code.is_empty() && self.tsx_pending == TsxContinuation::Type)
-                    || tsx_type_start(&code, &self.tsx_pending));
+                    || tsx_type_start(
+                        &code,
+                        &self.tsx_pending,
+                        self.tsx_delimiters.last() == Some(&'('),
+                    ));
             if self.style.tsx {
+                if self.jsx.is_empty() {
+                    match c {
+                        '(' | '[' | '{' => self.tsx_delimiters.push(c),
+                        ')' | ']' | '}' => {
+                            self.tsx_delimiters.pop();
+                        }
+                        _ => {}
+                    }
+                }
                 if c == '{' && (type_start || self.tsx_type_depth > 0) {
                     self.tsx_type_depth += 1;
                 } else if c == '}' {
@@ -1653,7 +1657,13 @@ impl CodeMask {
                 // ternary branches even when the call starts a fresh line.
                 self.tsx_pending = if code.ends_with('?') && !code.ends_with("??") {
                     TsxContinuation::Ternary
-                } else if tsx_type_start(&code, &self.tsx_pending) {
+                } else if code.ends_with(['(', ',']) && self.tsx_delimiters.last() == Some(&'(') {
+                    TsxContinuation::Parameter
+                } else if tsx_type_start(
+                    &code,
+                    &self.tsx_pending,
+                    self.tsx_delimiters.last() == Some(&'('),
+                ) {
                     TsxContinuation::Type
                 } else {
                     TsxContinuation::None
@@ -2420,11 +2430,17 @@ mod tests {
     fn tsx_wrapped_callbacks_in_arrow_parameters_preserve_subsequent_calls() {
         for declaration in [
             "const run = (map: <T>(",
+            "const run = (\n  map: <T>(",
+            "const run = (\n  x: number,\n  /* callback */ map: <T>(",
+            "const run = (\n  x: number, map: <T>(",
             "const run = async (n = read(), map: <T>(",
             "const run = <U,>(n: U, map: <T>(",
         ] {
+            let count = declaration.lines().count() + 2;
             let patch = format!(
-                "+++ b/job.tsx\n@@ -1,3 +1,4 @@\n {declaration}\n   value: T\n ) => T) => map(1);\n+const result = retry(parse(raw));"
+                "+++ b/job.tsx\n@@ -1,{count} +1,{} @@\n {}\n   value: T\n ) => T) => map(1);\n+const result = retry(parse(raw));",
+                count + 1,
+                declaration.replace('\n', "\n ")
             );
             let checks = names(&patch);
             assert!(
@@ -2492,6 +2508,8 @@ mod tests {
             "const run = (view = ready ? item : <T>(",
             "const run = (opts = {id: 1, label: <T>(",
             "const view = render({id: 1, label: <T>(",
+            "const view = render({\n  id: 1,\n  label: <T>(",
+            "const run = (opts = {\n  id: 1, label: <T>(",
             "const label = ready ? make() : <T>(",
             "ready() ? make() : <T>(",
             "const label = <const title>(",
