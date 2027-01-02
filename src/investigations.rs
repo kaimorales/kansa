@@ -414,16 +414,18 @@ impl SqlClause {
     }
 }
 
-// Only AS in a routine declaration introduces executable dollar-quoted
-// text. Keep the outer delimiter separate so ordinary SQL masking applies
-// to comments and nested literals inside the body.
+// PostgreSQL dollar quotes contain code after a routine-level AS or
+// DO [LANGUAGE name]. Keep the outer delimiter separate so ordinary SQL
+// masking applies to comments and nested literals inside the body.
 #[derive(Default, PartialEq)]
 enum SqlRoutine {
     #[default]
     Outside,
     Create,
-    Header,
-    As,
+    Header(usize),
+    Do,
+    DoLanguage,
+    ExpectBody,
     Body(Box<str>),
 }
 
@@ -452,6 +454,14 @@ impl SqlRoutine {
         let word = &rest[..rest.len() - rest.trim_start_matches(ident).len()];
         *self = match self {
             _ if c == ';' => Outside,
+            // Ignore AS in parameter defaults such as CAST(0 AS numeric).
+            Header(depth) if c == '(' => Header(*depth + 1),
+            Header(depth) if c == ')' => Header(depth.saturating_sub(1)),
+            Header(0) if word.eq_ignore_ascii_case("as") => ExpectBody,
+            Header(depth) => Header(*depth),
+            Do if word.eq_ignore_ascii_case("language") => DoLanguage,
+            DoLanguage if !word.is_empty() || matches!(c, '"' | '\'') => ExpectBody,
+            _ if word.eq_ignore_ascii_case("do") => Do,
             _ if word.eq_ignore_ascii_case("create") => Create,
             Create if word.eq_ignore_ascii_case("or") || word.eq_ignore_ascii_case("replace") => {
                 Create
@@ -460,10 +470,8 @@ impl SqlRoutine {
                 if word.eq_ignore_ascii_case("function")
                     || word.eq_ignore_ascii_case("procedure") =>
             {
-                Header
+                Header(0)
             }
-            Header if word.eq_ignore_ascii_case("as") => As,
-            Header => Header,
             _ => Outside,
         }
     }
@@ -2192,7 +2200,7 @@ impl CodeMask {
                 } else if let Some(tag) = sql_dollar_tag(&text[..i], rest) {
                     code.push('_');
                     chars.nth(tag.chars().count()); // Skip the tag and its closing dollar.
-                    if self.sql_routine == SqlRoutine::As {
+                    if matches!(self.sql_routine, SqlRoutine::Do | SqlRoutine::ExpectBody) {
                         self.sql_routine = SqlRoutine::Body(rest[..tag.len() + 2].into());
                     } else {
                         literal_starts.push(clean.len());
@@ -4550,6 +4558,50 @@ mod tests {
             .line(&inline)
             .code
             .ends_with("_SELECT round(n, 2)_; SELECT _;"));
+    }
+
+    #[test]
+    fn sql_anonymous_blocks_and_nested_header_casts_keep_executable_rows() {
+        for (header, delimiter) in [
+            ("DO", "$$"),
+            ("DO LANGUAGE 'plpgsql'", "$code$"),
+            ("do /* block */ LANGUAGE plpgsql", "$code$"),
+            ("DO LANGUAGE \"plpgsql\"", "$code$"),
+            (
+                "CREATE FUNCTION f(n numeric DEFAULT CAST(0 AS numeric)) RETURNS void AS",
+                "$body$",
+            ),
+            (
+                "CREATE PROCEDURE f(n text DEFAULT CAST($q$)$q$ AS text)) AS",
+                "$body$",
+            ),
+        ] {
+            let source = format!(
+                "{header} {delimiter}\nBEGIN\nPERFORM round(amount, 0);\nEND;\n{delimiter};"
+            );
+            let patch = "+++ b/query.sql\n@@ -3 +3 @@\n-PERFORM round(amount, 2);\n+PERFORM round(amount, 0);";
+            let tasks =
+                super::plan_with_source(patch, &DirectCalls::new(), &[], |_| Some(source.clone()));
+            assert!(
+                tasks.iter().any(|task| task.name == "boundaries"),
+                "{header}"
+            );
+        }
+
+        let mut mask = CodeMask::new("query.sql");
+        mask.line("DO $block$ BEGIN");
+        assert_eq!(
+            mask.line("PERFORM $$round(amount, 0)$$;").code,
+            "PERFORM _;"
+        );
+        mask.line("END $block$;");
+        for line in [
+            "SELECT $$round(fake, 1)$$;",
+            "INSERT INTO t VALUES (1) ON CONFLICT DO UPDATE SET v = $$round(fake, 1)$$;",
+            "CREATE FUNCTION f(n text DEFAULT $$round(fake, 1)$$) RETURNS text AS $body$return n;$body$;",
+        ] {
+            assert!(!mask.line(line).code.contains("round"), "{line}");
+        }
     }
 
     #[test]
