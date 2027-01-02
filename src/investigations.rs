@@ -1455,6 +1455,8 @@ pub(crate) struct CodeMask {
     js_statement_start: bool,
     js_parens: Vec<bool>,
     js_blocks: Vec<bool>,
+    // Brace depth at the start of a declaration's return annotation.
+    js_return_type: Option<usize>,
     jsx: Vec<Jsx>,
     tsx_pending: TsxContinuation,
     tsx_delimiters: Vec<char>,
@@ -1479,6 +1481,7 @@ impl CodeMask {
             js_statement_start: true,
             js_parens: Vec::new(),
             js_blocks: Vec::new(),
+            js_return_type: None,
             jsx: Vec::new(),
             tsx_pending: TsxContinuation::None,
             tsx_delimiters: Vec::new(),
@@ -1537,6 +1540,7 @@ impl CodeMask {
             && self.js_statement_start == other.js_statement_start
             && self.js_parens == other.js_parens
             && self.js_blocks == other.js_blocks
+            && self.js_return_type == other.js_return_type
             && self.jsx == other.jsx
             && self.tsx_pending == other.tsx_pending
             && self.tsx_delimiters == other.tsx_delimiters
@@ -1802,6 +1806,7 @@ impl CodeMask {
                     self.js_after_value = false;
                     self.js_parens.clear();
                     self.js_blocks.clear();
+                    self.js_return_type = None;
                     javascript = self.style.strings.javascript();
                     regex_possible = javascript;
                     statement_start = self.style.strings == StringStyle::ComponentScript;
@@ -2107,13 +2112,32 @@ impl CodeMask {
                 }
                 statement_start = match c {
                     ')' => self.js_parens.pop().unwrap_or(false),
+                    // Only a declaration's parameter list can be followed
+                    // by both a return type and a statement block.
+                    ':' if statement_start && clean.trim_end().ends_with(')') => {
+                        self.js_return_type = Some(self.js_blocks.len());
+                        false
+                    }
                     '{' => {
-                        let block = statement_start || js_block_keyword(&clean);
+                        // An object type inside the annotation isn't the body.
+                        let typed_body = self.js_return_type == Some(self.js_blocks.len())
+                            && !clean
+                                .trim_end()
+                                .ends_with([':', '<', ',', '|', '&', '(', '[']);
+                        if typed_body {
+                            self.js_return_type = None;
+                        }
+                        let block = typed_body || statement_start || js_block_keyword(&clean);
                         self.js_blocks.push(block);
                         block
                     }
                     '}' => self.js_blocks.pop().unwrap_or(true),
-                    ';' => true,
+                    ';' => {
+                        if self.js_return_type == Some(self.js_blocks.len()) {
+                            self.js_return_type = None; // Overload signature.
+                        }
+                        true
+                    }
                     _ => false,
                 };
             }
@@ -4483,6 +4507,33 @@ mod tests {
     }
 
     #[test]
+    fn ts_return_annotations_keep_declared_bodies_in_statement_context() {
+        let patch =
+            "+++ b/app.ts\n@@ -2 +2,2 @@\n /[/*]/.test(path);\n+const value = retry(parse(raw));";
+        let tasks = super::plan_with_source(patch, &DirectCalls::new(), &[], |_| {
+            Some(
+                "function setup(): void {}\n/[/*]/.test(path);\nconst value = retry(parse(raw));"
+                    .into(),
+            )
+        });
+        assert!(tasks.iter().any(|task| task.name == "recovery"));
+        assert!(tasks.iter().any(|task| task.name == "boundaries"));
+
+        for declaration in [
+            "function setup(): void {}",
+            "export async function setup(\n  path: string\n): Promise<void>\n{}",
+            "function setup(): /* type */\n  () => void { return run; }",
+            "function setup():\n { ok: boolean }\n { return ready; }",
+            "function setup(): Promise<{ ok: boolean }> { return ready; }",
+        ] {
+            let mut mask = CodeMask::new("app.ts");
+            let source = format!("{declaration} /[/*]/.test(path);");
+            let last = source.lines().map(|line| mask.line(line)).last().unwrap();
+            assert!(last.code.ends_with("_.test(path);"), "{declaration}");
+        }
+    }
+
+    #[test]
     fn js_statement_blocks_allow_regexes_but_objects_allow_division() {
         for block in [
             "if (ready) { setup(); }",
@@ -4510,6 +4561,9 @@ mod tests {
             "const result =\n{ value: { n: 1 } }",
             "return { valueOf() { return 4; } }",
             "const result = function () {}",
+            "const result = function setup(): number { return 1; }",
+            "function setup(): void;\nconst result = {}",
+            "const result = ready ? read() : {}",
             "const result = class Store {}",
         ] {
             for gap in [" ", "\n"] {
