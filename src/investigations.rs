@@ -617,15 +617,25 @@ fn jsx_opener(code: &str, tag: &str, tsx: bool) -> bool {
     }
     let suffix = tag.trim_start_matches(|c: char| c.is_alphanumeric() || "_$.-:".contains(c));
     let tail = suffix.trim_start();
+    let constraint = |text: &str| {
+        text.strip_prefix("extends")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    };
     if tsx && tsx_function_type(code, tail) {
         return false;
     }
     if tsx && tag.strip_prefix("const") == Some(suffix) && suffix.starts_with(char::is_whitespace) {
         let end = tail.trim_start_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'));
         let rest = end.trim_start();
+        // A default type and a JSX attribute can both use '='.
+        let default_type = rest.starts_with('=')
+            && rest[..rest.floor_char_boundary(1000)]
+                .find('>')
+                .is_some_and(|i| tsx_function_type(code, &rest[i..]));
         if end != tail
             && (rest.starts_with(',')
-                || rest.starts_with("extends ")
+                || constraint(rest)
+                || default_type
                 || tsx_function_type(code, rest))
         {
             return false;
@@ -641,7 +651,7 @@ fn jsx_opener(code: &str, tag: &str, tsx: bool) -> bool {
         || suffix.starts_with("//")
         || (suffix.starts_with(char::is_whitespace)
             && !tail.starts_with([',', '='])
-            && !tail.starts_with("extends "))
+            && !(tsx && constraint(tail)))
 }
 
 // Enter JS for balanced attribute and child expressions. In particular the
@@ -1015,7 +1025,9 @@ impl CodeMask {
     }
 
     fn continued(&self) -> bool {
-        self.multiline.is_some() || self.depth > 0
+        self.multiline.is_some()
+            || self.depth > 0
+            || (self.style.tsx && matches!(self.jsx.last(), Some(Jsx::Text)))
     }
 
     fn head_line(
@@ -1026,7 +1038,8 @@ impl CodeMask {
         indent: usize,
         calls: &DirectCalls,
     ) -> (MaskedLine, bool) {
-        // At a hunk boundary a closing backtick can look like an opener.
+        // A hunk can begin at a closing backtick, or a wrapped TSX
+        // parameter list can look like the beginning of JSX text.
         // Only reset the scanner if HEAD confirms the first candidate token
         // is an actual call, not an example near a different call.
         let continued = self.continued();
@@ -1821,6 +1834,14 @@ mod tests {
             "declare const map: <T>(\n  value: T\n) => T;",
             "export declare let map: <T>\n  (value: T) => T;",
             "declare var map: <Item>(\n  fn: (x: Item) => Item\n) => Item;",
+            "interface Mapper {\n  <T>(\n    value: T\n  ): T;\n}",
+            "interface Factory {\n  new <T>(\n    value: T\n  ): Box<T>;\n}",
+            "const id = <T extends\n  Record<string, unknown>\n>(value: T) => value;",
+            "const id = <T extends\tobject>(value: T) => value;",
+            "const id = <const T extends\n  object>(value: T) => value;",
+            "const id = <const T,>(value: T) => value;",
+            "const id = <const T = string>(value: T) => value;",
+            "const id = <const T>(\n  value: T,\n) => value;",
             "interface Mapper {\n  <T>(value: T): T;\n}",
             "type Mapper = { <T>(fn: (value: T) => T): T };",
             "type Mapper<U> = <T>(\n  value: T,\n) => U;",
@@ -1873,6 +1894,7 @@ mod tests {
             "const label = ready ? make() : <T>(",
             "ready() ? make() : <T>(",
             "const label = <const title>(",
+            "const label = <const title=\"ok\">(",
         ] {
             let mut mask = CodeMask::new("job.tsx");
             mask.line("interface Props { label: string }");
