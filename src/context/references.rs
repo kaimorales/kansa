@@ -733,6 +733,51 @@ mod tests {
     }
 
     #[test]
+    fn multiline_js_regex_context_preserves_references() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        for (path, source) in [
+            (
+                "condition.ts",
+                "if (\n  enabled\n) /[/*]/.test(value) && Checkout();",
+            ),
+            (
+                "division.tsx",
+                "const ratio = total\n  / count && /[//]/.test(value) && Checkout();",
+            ),
+            (
+                "wrapped.vue",
+                "<script>\nif\n  (ready) /[/*]/.test(value) && Checkout();\n</script>",
+            ),
+            (
+                "escaped.mjs",
+                "if (\n  enabled) /https?:\\/\\//.test(value) && Checkout();",
+            ),
+            (
+                "inert.js",
+                "if (\n  enabled\n) /[/*]Checkout/.test(value); // Checkout();",
+            ),
+        ] {
+            std::fs::write(git.dir.join(path), source).unwrap();
+        }
+        commit_files(&git);
+        let names = BTreeSet::from(["Checkout".to_owned()]);
+        assert_eq!(
+            find(&git, &["index.ts"], &names).unwrap(),
+            [
+                "condition.ts:3:) /[/*]/.test(value) && Checkout();",
+                "division.tsx:2:/ count && /[//]/.test(value) && Checkout();",
+                r"escaped.mjs:2:enabled) /https?:\/\//.test(value) && Checkout();",
+                "wrapped.vue:3:(ready) /[/*]/.test(value) && Checkout();",
+            ]
+        );
+    }
+
+    #[test]
     fn markup_after_urls_and_globs_can_resume_at_tags() {
         let temp = tempfile::tempdir().unwrap();
         let git = Repo {

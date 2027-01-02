@@ -43,8 +43,8 @@ fn change<'a>(old: &str, new: &'a str) -> Option<Invocation<'a>> {
 
 // A hit inside an apparent comment can still be executable if a literal
 // or block comment from an earlier line ends before it, or an expression
-// starts inside that literal. Check only the span from the opener to the hit.
-fn may_resume(path: &str, prefix: &str) -> bool {
+// starts inside that literal. Check resume markers only after the opener.
+fn may_resume(path: &str, before: &str, prefix: &str) -> bool {
     if prefix.contains("*/")
         || prefix.contains("${")
         || prefix.contains('`')
@@ -53,6 +53,17 @@ fn may_resume(path: &str, prefix: &str) -> bool {
     {
         return true;
     }
+    // An earlier line can make a leading slash division, or a closing
+    // parenthesis the end of a control condition. In either case a regex
+    // can contain the apparent comment opener. Its last slash can even
+    // be part of that opener, as in /https?:\/\//.
+    let ambiguous_regex = || {
+        before.trim_start().starts_with('/')
+            || before.split(')').skip(1).any(|tail| {
+                tail.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '!' | '+' | '-'))
+                    .starts_with('/')
+            })
+    };
     match path.rsplit('.').next() {
         Some("rs" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "h" | "mm") => prefix.contains('"'),
         Some("swift") => prefix
@@ -60,11 +71,11 @@ fn may_resume(path: &str, prefix: &str) -> bool {
             .skip(1)
             .any(|rest| rest.trim_start_matches('#').starts_with('(')),
         Some("cs") => prefix.contains(['"', '{']),
-        Some("ts" | "mts" | "cts") => prefix.contains(['\'', '"']),
+        Some("ts" | "mts" | "cts") => prefix.contains(['\'', '"']) || ambiguous_regex(),
         // In markup text, a URL or glob can precede a component tag,
         // a closing tag that returns to code, or a braced expression.
         Some("js" | "mjs" | "cjs" | "jsx" | "tsx" | "vue" | "svelte") => {
-            prefix.contains(['\'', '"', '{', '<'])
+            prefix.contains(['\'', '"', '{', '<']) || ambiguous_regex()
         }
         _ => false,
     }
@@ -81,7 +92,7 @@ pub(super) fn comment_only(path: &str, text: &str, start: usize, hit: &str) -> b
     else {
         return false;
     };
-    if may_resume(path, &prefix[open..]) {
+    if may_resume(path, &prefix[..open], &prefix[open..]) {
         return false;
     }
     // Include this occurrence but no later ones. The clean text retains
@@ -701,6 +712,55 @@ mod tests {
                 "b.ts:2:book('list');",
                 "c.ts:2:book('list');",
                 "e.ts:1:book('list');",
+            ]
+        );
+    }
+
+    #[test]
+    fn ordinary_comments_after_wrapped_conditions_still_skip_source_reads() {
+        let pattern = "['parcel', 'pack']";
+        for prefix in [") // docs / ", "  enabled) /* ", "  check(flag)) // "] {
+            let text = format!("{prefix}{pattern}");
+            assert!(!array_candidate(&text, "task.js", pattern), "{text}");
+        }
+    }
+
+    #[test]
+    fn multiline_js_regex_context_preserves_command_arrays_and_wrappers() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        for (path, source) in [
+            (
+                "condition.ts",
+                "if (\n  enabled\n) /[/*]/.test(value) && parcel('pack');",
+            ),
+            (
+                "division.js",
+                "const ratio = total\n  / count && /[/*]/.test(value) && run(['parcel', 'pack']);",
+            ),
+            (
+                "nested.ts",
+                "if (\n  check(value)) /[//]/.test(value) && parcel('pack');",
+            ),
+            (
+                "inert.js",
+                "if (\n  enabled\n) /[/*]/.test(value); // run(['parcel', 'pack']);",
+            ),
+        ] {
+            std::fs::write(git.dir.join(path), source).unwrap();
+        }
+        commit_files(&git);
+        let output = find(&git, "-parcel pack\n+parcel pack --receipt", &[]).unwrap();
+        assert_eq!(
+            output.lines().skip(1).collect::<Vec<_>>(),
+            [
+                "condition.ts:3:) /[/*]/.test(value) && parcel('pack');",
+                "division.js:2:/ count && /[/*]/.test(value) && run(['parcel', 'pack']);",
+                "nested.ts:2:check(value)) /[//]/.test(value) && parcel('pack');",
             ]
         );
     }
