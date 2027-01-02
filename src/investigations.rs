@@ -410,6 +410,21 @@ impl SqlClause {
     }
 }
 
+// PostgreSQL allows $$ or a case-sensitive identifier between dollars.
+// A dollar inside an unquoted identifier, or before a parameter number,
+// does not introduce a string.
+fn sql_dollar_tag<'a>(prefix: &str, rest: &'a str) -> Option<&'a str> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let body = rest.strip_prefix('$')?;
+    if prefix.ends_with(|c| ident(c) || c == '$') || body.starts_with(|c: char| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let tail = body.trim_start_matches(ident);
+    tail.starts_with('$')
+        .then_some(&body[..body.len() - tail.len()])
+}
+
 // MySQL comments may start with a word. Only preserve SQL Server temp
 // tables in identifier positions, and PostgreSQL JSON operators.
 fn sql_hash_comment(prefix: &str, suffix: &str, clause: &mut SqlClause) -> bool {
@@ -992,6 +1007,7 @@ enum MultilineQuote {
     JsxAttribute(char),
     Php(char),
     PhpDoc(Box<str>),
+    SqlDollar(Box<str>),
     Sql {
         quote: char,
         escapes: bool,
@@ -1193,6 +1209,21 @@ impl MultilineQuote {
                     return None;
                 }
                 chars.by_ref().for_each(drop);
+                return Some(self);
+            }
+            Self::SqlDollar(ref tag) => {
+                // Tags contain no dollars. Consume matching prefixes once,
+                // leaving a mismatched dollar as a possible next delimiter.
+                while let Some((_, c)) = chars.next() {
+                    if c == '$'
+                        && tag
+                            .chars()
+                            .all(|ch| chars.next_if(|(_, x)| *x == ch).is_some())
+                        && chars.next_if(|(_, x)| *x == '$').is_some()
+                    {
+                        return None;
+                    }
+                }
                 return Some(self);
             }
             Self::CQuoted { quote, mut escaped } => {
@@ -1821,6 +1852,16 @@ impl CodeMask {
                 && rust_lifetime(&rest[1..])
             {
                 code.push(c);
+            } else if c == '$' && self.style.strings == StringStyle::Sql {
+                if let Some(tag) = sql_dollar_tag(&text[..i], rest) {
+                    literal_starts.push(clean.len());
+                    code.push('_');
+                    chars.nth(tag.chars().count()); // Skip the tag and its closing dollar.
+                    self.multiline = MultilineQuote::SqlDollar(tag.into())
+                        .scan(&mut chars, &mut self.interpolations);
+                } else {
+                    code.push(c);
+                }
             } else if matches!(c, '"' | '\'' | '`') {
                 literal_starts.push(clean.len());
                 code.push('_');
@@ -3781,6 +3822,53 @@ mod tests {
 
         let example = "+++ b/query.sql\n@@ -1,2 +1,3 @@\n SELECT 'Examples:\n+it''s retry(parse(fake)) -- /*\n end';";
         assert!(plan(example).is_empty());
+
+        for literal in [
+            "$$It's ready$$",
+            "$note$assets/*.png$note$",
+            "$_tag2$-- # ' $x$$_tag2$",
+        ] {
+            let patch = format!(
+                "+++ b/query.sql\n@@ -1 +1,2 @@\n SELECT {literal};\n+SELECT ROUND(amount / 100) FROM totals;"
+            );
+            assert!(names(&patch).contains(&"boundaries"), "{literal}");
+        }
+        let example = "+++ b/query.sql\n@@ -1,2 +1,3 @@\n SELECT $Note$\n+$note$ retry(parse(fake)) /* -- #\n $Note$;";
+        assert!(plan(example).is_empty());
+    }
+
+    #[test]
+    fn sql_dollar_quotes_resume_only_at_the_exact_delimiter() {
+        for tag in ["", "Note", "_x2", "café"] {
+            let delimiter = format!("${tag}$");
+            let mut mask = CodeMask::new("query.sql");
+            let sql = format!("SELECT {delimiter}it's /* retry(fake){delimiter}, $1;");
+            let line = mask.line(&sql);
+            assert_eq!(line.code, "SELECT _, $1;", "{tag}");
+            assert_eq!(line.clean, sql);
+            mask.line(&format!("SELECT {delimiter}"));
+            assert!(mask.line("$note$ retry(fake) /* -- #").code.is_empty());
+            let source = format!("café{delimiter}; SELECT ROUND(amount / 100);");
+            let resumed = mask.line(&source);
+            assert_eq!(resumed.code, "; SELECT ROUND(amount / 100);", "{tag}");
+            assert_eq!(
+                resumed.source_offset(resumed.code.find("ROUND").unwrap()),
+                source.find("ROUND").unwrap()
+            );
+        }
+        // The dollar after a partial match can itself start the closer.
+        let partial = "SELECT $label$it's $lab$label$, ROUND(amount);";
+        assert_eq!(
+            code_only_for(partial, "query.sql").code,
+            "SELECT _, ROUND(amount);"
+        );
+        for sql in [
+            "SELECT $1, $2, $10, ROUND(amount);",
+            "SELECT cost$usd$, foo$$, café$tag$, ROUND(amount);",
+            "SELECT $1$, $a-b$, $unfinished, ROUND(amount);",
+        ] {
+            assert_eq!(code_only_for(sql, "query.sql").code, sql);
+        }
     }
 
     #[test]
