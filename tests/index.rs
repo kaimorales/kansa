@@ -959,7 +959,20 @@ fn related_method_needs_real_matching_field_access_and_must_fit_whole() {
     let read = || explain(dir, store.path(), "");
     let initial = read();
     assert!(initial.contains("Possible related method"), "{initial}");
+    fs::write(
+        dir.join("cart.ts"),
+        "class Cart { refresh() { ({ total: this.total } = readTotals()); } }\n",
+    )
+    .unwrap();
+    git(dir, &["commit", "-am", "Assign total through destructuring"]);
+    let destructured = read();
+    assert!(
+        destructured.contains("Possible related method"),
+        "{destructured}"
+    );
+    assert!(destructured.contains("({ total: this.total } = readTotals());"));
     for body in [
+        "this.total = (x => x);".to_owned(),
         "this.subtotal = 0; // this.total".to_owned(),
         format!("this.total = 1; // {}", "x".repeat(1900)),
     ] {

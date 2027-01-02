@@ -27,10 +27,8 @@ pub struct Member {
 
 fn member(node: Node<'_>, source: &str, role: Role) -> Option<Member> {
     let field = match node.kind() {
-        // Python field writes bind the attribute but still touch the field.
-        // A JS callable assignment binds the method being declared instead.
         "attribute" => "attribute",
-        "member_expression" if role != Role::Binding => "property",
+        "member_expression" if role != Role::CallableTarget => "property",
         _ => return None,
     };
     let object = node.child_by_field_name("object")?;
@@ -331,6 +329,8 @@ enum Role {
     Call,
     Tag,
     Binding,
+    // Only a property defining a callable suppresses member access.
+    CallableTarget,
 }
 
 // Follow only the terminal name of a callee through selectors, qualified
@@ -707,7 +707,7 @@ impl Facts {
         }
         if let Some(name) = identifier(node, source) {
             let call = match role {
-                Role::Binding => return,
+                Role::Binding | Role::CallableTarget => return,
                 Role::Use => false,
                 // Lowercase JSX names refer to intrinsic tags like <div>.
                 Role::Tag if name.as_bytes()[0].is_ascii_lowercase() => return,
@@ -857,7 +857,14 @@ impl Facts {
                         if Some(child) == declared_node {
                             // Only the name or property is bound. Evaluate the receiver
                             // and computed keys in the scope outside the new callable.
-                            self.visit(cursor, source, scope, Role::Binding, depth + 1);
+                            let target = if child.kind() == "member_expression"
+                                && declared.is_some_and(|(_, callable)| callable)
+                            {
+                                Role::CallableTarget
+                            } else {
+                                Role::Binding
+                            };
+                            self.visit(cursor, source, scope, target, depth + 1);
                         } else {
                             let field = cursor.field_name().unwrap_or_default();
                             self.visit(
@@ -1420,6 +1427,40 @@ impl Request {
                 .definitions
                 .iter()
                 .any(|d| d.name == "connect" && d.callable));
+        }
+    }
+
+    #[test]
+    fn destructuring_writes_preserve_field_accesses() {
+        for path in ["cart.js", "cart.ts"] {
+            let src = b"class Cart {
+                refresh() {
+                    ({ total: this.total } = readTotals());
+                    ({ price: this.price = 0 } = readPrice());
+                    this.query = (x => load(x));
+                }
+            }";
+            let facts = parse(path, src).unwrap();
+            let members: Vec<_> = facts
+                .members
+                .iter()
+                .map(|m| (m.receiver.as_str(), m.name.as_str(), m.call))
+                .collect();
+            assert_eq!(members, [("this", "total", false), ("this", "price", false)]);
+            assert!(
+                !facts
+                    .references
+                    .iter()
+                    .any(|r| matches!(r.name.as_str(), "total" | "price" | "query"))
+            );
+            assert_eq!(
+                calls(&facts),
+                [
+                    ("readTotals", 3, Some("refresh")),
+                    ("readPrice", 4, Some("refresh")),
+                    ("load", 5, Some("query")),
+                ]
+            );
         }
     }
 
