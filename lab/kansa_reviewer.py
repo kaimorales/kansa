@@ -125,6 +125,38 @@ def _match_sessions(candidates: dict) -> tuple[set, dict]:
     return matched, forced
 
 
+def _parent_depths(sessions, parents):
+    """Infer parent roles across models, including intervening forks without depth."""
+    depths = {}
+    for row in sessions:
+        if row is None or row[7] is None:
+            continue
+        parent, depth = row[7:9]
+        depths.setdefault(parent, set())
+        # Every edge to the launch root consumes one level. Follow only
+        # unambiguous ancestry and stop on repeated evidence or a cycle.
+        seen = set()
+        while depth and parent not in seen:
+            seen.add(parent)
+            depth -= 1
+            known = depths.setdefault(parent, set())
+            if depth in known:
+                break
+            known.add(depth)
+            ancestors = parents.get(parent, ())
+            if len(ancestors) != 1:
+                break
+            parent = next(iter(ancestors))
+    return depths
+
+
+def _compatible_parent(depths, root, parent, depth):
+    # A standalone subagent cannot be an ancestor of another session.
+    if not root and parent is None:
+        return False
+    return all(root == (level == 0) and (depth is None or depth == level) for level in depths)
+
+
 def _observed_sessions(sessions: list):
     """Count each named session once per model within this invocation."""
     snapshots = {}
@@ -165,9 +197,13 @@ def _observed_sessions(sessions: list):
     # Resolve anonymous groups together. An ID with damaged provenance
     # can account for at most one distinct role, even across several logs.
     candidates = {}
-    for group, rows in anonymous.items():
-        model, _, parent, *_ = group
-        matches = named.get(group, set()) | unknown_roles.get(model, set())
+    depths = _parent_depths(sessions, parents)
+    for group in anonymous:
+        model, root, parent, depth, *_ = group
+        matches = named.get(group, set()) | {
+            identity for identity in unknown_roles.get(model, ())
+            if identity not in depths or _compatible_parent(depths[identity], root, parent, depth)
+        }
         pending = [parent] if parent is not None else []
         seen = set()
         while matches and pending:

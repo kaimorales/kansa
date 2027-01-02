@@ -341,6 +341,33 @@ class SessionTests(unittest.TestCase):
                 with self.subTest(rows=rows):
                     self.assertCountEqual(list(_observed_sessions(rows)), [damaged, middle, grandchild])
 
+    def test_child_depth_constrains_damaged_parent_roles(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        damaged = ["model", 100, 0, 4, True, None, "root", None, None, None]
+        child = ["model", 20, 0, 1, True, False, "child", "root", 1, "thread_spawn"]
+        review = ["model", 30, 0, 1, True, False, None, None, None, "review"]
+        root = ["model", 110, 0, 5, True, True, None, None, 0, "exec"]
+        fork = ["model", 30, 0, 1, True, False, None, "other", None, "exec"]
+        for evidence in (child, ["judge", *child[1:]], [*child[:6], None, *child[7:]]):
+            for extra in (review, fork):
+                for rows in permutations([damaged, evidence, extra]):
+                    with self.subTest(evidence=evidence, extra=extra, order=[r[1] for r in rows]):
+                        self.assertEqual(sum(r[1] for r in _observed_sessions(rows)), 150)
+            # A true anonymous copy can still advance the root's counters.
+            self.assertCountEqual(list(_observed_sessions([evidence, damaged, root])), [evidence, root])
+
+        # A depth-two thread requires a non-root parent, possibly a fork.
+        deep = [*child[:8], 2, "thread_spawn"]
+        self.assertCountEqual(list(_observed_sessions([deep, damaged, root])), [deep, damaged, root])
+        self.assertCountEqual(list(_observed_sessions([deep, damaged, fork])), [deep, damaged])
+        # A fork without a depth still carries the constraint up to its parent.
+        middle = [*child[:8], None, "exec"]
+        leaf = [*deep[:6], "leaf", "child", 2, "thread_spawn"]
+        rows = [damaged, middle, leaf, fork]
+        self.assertCountEqual(list(_observed_sessions(rows)), rows)
+
     def test_turn_completion_replays_and_followups(self):
         def event(kind, **fields):
             return dict(type="event_msg", payload=dict(type=kind, **fields))
