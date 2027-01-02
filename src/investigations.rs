@@ -490,7 +490,7 @@ fn jsx_closing_tag(prefix: &str, after_slash: &str) -> bool {
 
 #[derive(PartialEq)]
 enum Jsx {
-    Tag,
+    Tag(usize), // Nested TSX type arguments still open.
     Text,
     Closing,
     Expression(usize),
@@ -544,7 +544,10 @@ fn jsx_opener(code: &str, tag: &str, tsx: bool) -> bool {
     // constraint or default. A comparison also cannot open a tag after a value.
     suffix.is_empty()
         || suffix.starts_with('>')
+        || (tsx && suffix.starts_with('<'))
         || suffix.starts_with("/>")
+        || suffix.starts_with("/*")
+        || suffix.starts_with("//")
         || (suffix.starts_with(char::is_whitespace)
             && !tail.starts_with([',', '='])
             && !tail.starts_with("extends "))
@@ -556,7 +559,7 @@ fn jsx_opener(code: &str, tag: &str, tsx: bool) -> bool {
 fn jsx_markup(stack: &mut Vec<Jsx>, code: &str, rest: &str, c: char, tsx: bool) -> bool {
     use Jsx::{Closing, Expression, Tag, Text};
     match stack.last_mut() {
-        Some(Tag | Text) if c == '{' => {
+        Some(Tag(0) | Text) if c == '{' => {
             stack.push(Expression(1));
             false
         }
@@ -564,11 +567,24 @@ fn jsx_markup(stack: &mut Vec<Jsx>, code: &str, rest: &str, c: char, tsx: bool) 
             if rest.starts_with("</") {
                 *mode = Closing;
             } else if c == '<' {
-                stack.push(Tag);
+                stack.push(Tag(0));
             }
             true
         }
-        Some(mode @ Tag) => {
+        // Comments between attributes use JS rules. In particular, arrows
+        // and braces in disabled props must not change the tag stack.
+        Some(Tag(_)) if rest.starts_with("//") || rest.starts_with("/*") => false,
+        Some(Tag(depth)) if tsx && c == '<' => {
+            *depth += 1;
+            true
+        }
+        Some(Tag(depth)) if *depth > 0 => {
+            if c == '>' && !code.ends_with('=') {
+                *depth -= 1;
+            }
+            !matches!(c, '"' | '\'')
+        }
+        Some(mode @ Tag(_)) => {
             if rest.starts_with("/>") {
                 *mode = Closing;
             } else if c == '>' {
@@ -583,7 +599,7 @@ fn jsx_markup(stack: &mut Vec<Jsx>, code: &str, rest: &str, c: char, tsx: bool) 
             true
         }
         _ if c == '<' && jsx_opener(code, &rest[1..], tsx) => {
-            stack.push(Tag);
+            stack.push(Tag(0));
             true
         }
         Some(Expression(depth)) => {
@@ -890,7 +906,7 @@ impl CodeMask {
         // Only real openers persist across lines, not a guessed continuation at a hunk edge.
         let mut continuation = block_slash
             && self.style.strings != StringStyle::ComponentMarkup
-            && !matches!(self.jsx.last(), Some(Jsx::Text | Jsx::Tag))
+            && !matches!(self.jsx.last(), Some(Jsx::Text | Jsx::Tag(_)))
             && self.multiline.is_none()
             && self.depth == 0
             && (trimmed == "*" || trimmed.starts_with("* ") || trimmed.starts_with("*/"));
@@ -1655,6 +1671,61 @@ mod tests {
         let line = "const view = <T>(retry(parse(data))){render()}</T>;";
         let masked = code_only_for(line, "job.tsx");
         assert_eq!(masked.code, "const view = <T>{render()}</T>;");
+    }
+
+    #[test]
+    fn jsx_open_tag_comments_cannot_change_markup_or_invoke_calls() {
+        for path in ["view.jsx", "view.tsx"] {
+            for comment in [
+                "// onClick={() => retry(parse(data))}",
+                "// old -> new",
+                "/* onClick={() => retry(parse(data))} */",
+                "/* old -> new */",
+            ] {
+                let mut mask = CodeMask::new(path);
+                mask.line("const view = <Button");
+                assert!(mask.line(comment).code.is_empty(), "{comment}");
+                assert!(mask.line("onClick={() => real()}").code.contains("real()"));
+                mask.line("/>;");
+                assert_eq!(mask.line("return Checkout();").code, "return Checkout();");
+            }
+            let mut mask = CodeMask::new(path);
+            mask.line("const view = <Button/* old ->");
+            assert!(mask.line("onClick={() => hidden()}").code.is_empty());
+            let resumed = mask.line("*/ title='// ok' onClick={() => real()} />;");
+            assert!(resumed.code.contains("real()"));
+            assert_eq!(mask.line("return Checkout();").code, "return Checkout();");
+        }
+    }
+
+    #[test]
+    fn tsx_component_type_arguments_do_not_close_the_tag() {
+        for tag in [
+            "<Select<Option> value={current()} />",
+            "<Select<Map<K, List<V>>> value={current()} />",
+            "<Select<() => Option> value={current()} />",
+            "<Select<\n  Option\n> value={current()} />",
+        ] {
+            for nested in [true, false] {
+                let mut mask = CodeMask::new("view.tsx");
+                mask.line(if nested {
+                    "const view = <div>"
+                } else {
+                    "const view = ("
+                });
+                let mut visible = false;
+                for line in tag.lines() {
+                    visible |= mask.line(line).code.contains("current()");
+                }
+                assert!(visible, "{tag}");
+                mask.line(if nested { "</div>;" } else { ");" });
+                assert_eq!(
+                    mask.line("return Checkout();").code,
+                    "return Checkout();",
+                    "{tag}"
+                );
+            }
+        }
     }
 
     #[test]
