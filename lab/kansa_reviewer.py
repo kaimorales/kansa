@@ -358,6 +358,7 @@ def _parent_depths(sessions, parents, declared_depths):
                 fixed[child] = {next(iter(fixed[parent])) + 1}
                 pending.append(child)
     depths = dict(fixed)
+    pending = []
     for row in sessions:
         if row is None or row[7] is None:
             continue
@@ -365,21 +366,24 @@ def _parent_depths(sessions, parents, declared_depths):
         if depth is None and len(known := fixed.get(row[6], ())) == 1:
             depth = next(iter(known))
         depths.setdefault(parent, set())
-        # Follow unambiguous forks one level at a time. Stop at a declared
-        # depth so a corrupt child cannot change the parent or its ancestors.
-        seen = set()
-        # Preserve impossible negative levels as evidence against
-        # inference. Stopping at zero would leave higher ancestors free.
-        while depth is not None and parent not in seen and parent not in fixed:
-            seen.add(parent)
-            depth -= 1
-            # A prior walk may have stopped at a different point in a
-            # cycle. Only this walk's seen set proves we can stop here.
-            depths.setdefault(parent, set()).add(depth)
-            ancestors = parents.get(parent, ())
-            if len(ancestors) != 1:
-                break
-            parent = next(iter(ancestors))
+        if depth is not None:
+            pending.append((parent, depth - 1))
+
+    # Every recorded parent must be one level above its child. Propagate
+    # even impossible depths across forks so a sibling cannot turn a
+    # negative-depth ancestor into a plausible anchor. Never override
+    # a declared depth with less reliable descendant evidence.
+    pending.sort()
+    for name, level in pending:
+        if name in fixed:
+            continue
+        known = depths.setdefault(name, set())
+        # Two distinct levels already prove a conflict at this node and
+        # all its unfixed ancestors. Bound the walk even through cycles.
+        if level in known or len(known) >= 2:
+            continue
+        known.add(level)
+        pending.extend((ancestor, level - 1) for ancestor in sorted(parents.get(name, ())))
     return depths
 
 

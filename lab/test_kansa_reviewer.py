@@ -710,6 +710,22 @@ class SessionTests(unittest.TestCase):
                 with self.subTest(rows=rows):
                     self.assertCountEqual([r for r in _observed_sessions(rows) if r[0] == "model"], [partial, copy])
 
+        # A fork below a negative-depth ancestor cannot supply a
+        # plausible parent just because its own depth is nonnegative.
+        for identity in ("a", "p"):
+            partial = [*damaged[:6], identity, *damaged[7:]]
+            for depth in (None, 1):
+                kind = "exec" if depth is None else "thread_spawn"
+                copy = [*fork[:7], "g", depth, kind]
+                for anchor in (1, 3):
+                    rows = [child("c", "d", anchor), child("d", "e", None),
+                            child("d", "f", None), child("g", "e", None), partial, copy]
+                    expected = [copy] if anchor == 3 and depth is None else [partial, copy]
+                    for history in (rows, rows[::-1]):
+                        with self.subTest(rows=history):
+                            seen = [r for r in _observed_sessions(history) if r[0] == "model"]
+                            self.assertCountEqual(seen, expected)
+
         other = ["other", *damaged[1:6], "p", *damaged[7:]]
         root = ["other", 100, 0, 1, True, True, None, None, 0, "exec"]
         for a, b in ((2, 3), (3, 2)):
