@@ -102,6 +102,16 @@ For CI, fetch the base and full history first, then run `kansa check --base orig
 | 1 | The command failed at runtime. |
 | 2 with a report | At least one eligible finding met the threshold. |
 
+### Check release sizes separately
+
+A clean review doesn't tell you whether a release fits its deployment limits. `github.max_diff_bytes` controls how much patch text Kansa accepts. Kansa doesn't build, upload, or install your release to measure it.
+
+In release CI, compare the bytes at each step with the limit the next consumer enforces. For example, a compressed bundle can fit the download limit while its encoded request exceeds the publisher's limit or its extracted files exceed the installer's budget.
+
+- Measure the final bundle, the complete serialized request, and the installed files separately. Use the same units and counting rules as each consumer.
+- Test retrieval through the same API and response format the installer uses. Verify the retrieved bytes against the published artifact. Treat missing content as a retrieval failure.
+- Report the measured size, the applicable limit, and the component that enforces it. Test the exact boundary and one byte above it when a limit changes.
+
 ## Review staged and uncommitted changes
 
 Use the [Kansa Review skill](../skills/kansa-review/SKILL.md) to check exactly what you staged with `--base HEAD --staged`, or all tracked edits with `--base HEAD --worktree`. The helper runs in a private checkout and leaves your index alone.
@@ -155,7 +165,7 @@ When a new line starts with a constructor call, Kansa can show one ownership que
 
 This is a line-based hint for Python, Dart, Java, JavaScript, TypeScript, Kotlin and Swift. Aliases, multiline expressions and reused names can obscure ownership. The check considers up to 12 candidate lines per file, reads at most four complete HEAD blobs of up to 128 KiB each under a shared two-second Git budget, and adds no model calls. It never creates a finding on its own. Inspect the evidence with `kansa check --base main --explain`.
 
-The "Possible callers and tests" section searches committed source files in related languages. For example, a change in TypeScript can lead to a JSX caller, and a changed C++/C#/Java `virtual` or `override` method can lead to matching subclass overrides. Kansa looks up at most ten names, preferring declarations in patch hunk headers. It ranks nearby files and calls first, with up to two lines per file and twelve overall. This text search can miss dynamic dispatch, string-based registrations and languages outside its extension list. Same-name matches still need verification. The syntax index runs separately.
+The "Possible callers and tests" section searches committed source files in related languages. For example, a change in TypeScript can lead to a JSX caller, and a changed C++/C#/Java `virtual` or `override` method can lead to matching subclass overrides. Kansa looks up at most ten names, preferring declarations in patch hunk headers. It ranks nearby files and calls first, with up to two lines per file and twelve overall. When a match needs preceding lines to check for comments, Kansa reads committed source from up to 32 files, with a 128 KiB limit per file and 512 KiB overall. Matches beyond those limits can be omitted. This text search can miss dynamic dispatch, string-based registrations and languages outside its extension list. Same-name matches still need verification. The syntax index runs separately.
 
 When a diff edits `package.json`, `Cargo.toml`, or `pyproject.toml`, Kansa also checks `.github/workflows/*.yml`, `Dockerfile*`, and `Makefile` for references to changed toolchain or package-manager tokens (bounded to a three-second Git search).
 
@@ -253,6 +263,10 @@ When questions are present, `.kansa/candidates.json` wraps the usual proposals i
 ## Targeted checks and specialist mode
 
 `targeted_checks = true` selects up to three distinct questions from changed operations, including parsing, state changes, startup order and recovery. At the default `specialists = 0`, the primary review receives all questions. With no matches Kansa uses its ordinary prompt.
+
+With history and syntax indexing enabled, the `parity` question looks for an untouched implementation near a changed file. Kansa compares callable fingerprints with the merge base and looks for at least two edited names shared with another file in the same language family. For example, a driver and its native adapter may both implement `connect` and `query`. The reviewer checks whether callers can select the adapter and whether it already delegates to the changed code. Matching names alone do not establish a bug. This question competes for one of the three slots.
+
+A diff can start inside a multiline comment or string. For languages with block comments, both declaration discovery and targeted checks can read committed HEAD prefixes to reconstruct the state before each hunk. Each pass allows up to 16 files, 128 KiB per file and three seconds for these reads. Outside that coverage Kansa uses the patch alone and may miss relevant lines.
 
 To experiment, set `specialists = 2` under `[reviewer]` and preview the plan. If two questions match, Kansa runs the primary and two specialist calls in parallel in the same read-only-by-instruction checkout. They use separate prompt files. Providers and custom commands must support concurrent operation. Sandbox untrusted checkouts independently. The instructions alone do not enforce isolation.
 

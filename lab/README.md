@@ -2,7 +2,7 @@
 
 Use the lab to check whether a reviewer catches a planted regression and stays quiet on a similar change that works. Each case runs through `kansa check --base main --json`.
 
-The lab builds 40 temporary Python repositories with fewer than 120 lines of code each. Every repo has several commits on `main` and starts with `candidate` checked out at `HEAD`. Setup uses `git init` with a local fixture author and runs offline without Git hooks or linked worktrees.
+The lab builds 42 temporary Python repositories with fewer than 120 lines of code each. Every repo has several commits on `main` and starts with `candidate` checked out at `HEAD`. Setup uses `git init` with a local fixture author and runs offline without Git hooks or linked worktrees.
 
 ## Cases
 
@@ -28,6 +28,7 @@ The lab builds 40 temporary Python repositories with fewer than 120 lines of cod
 | `weekly_mileage`, `clean_weekly_mileage` | paired | `sql_aggregation` | A weekly report joins service miles to boardings. Does the view return one row per route and day, or one per bus? |
 | `proof_history`, `clean_proof_history` | paired | `archive_identity` | A print proof index replaces archive entries with names. Do those names uniquely identify older revisions? |
 | `issue_schedule`, `clean_issue_schedule` | paired | `calendar_composition` | Does resuming a monthly series after February give the same dates as reading the full schedule? |
+| `delivery_events`, `clean_delivery_events` | paired | `backend_parity` | Moving an event into one transport can leave a priority delivery with a receipt but no event. Check all eight three-parcel route combinations. |
 | `bulletin_delivery`, `clean_bulletin_delivery` | paired | `nested_dispatch` | A broadcaster reuses a buffer. Does the next paragraph arrive during publication or after the buffer clears? |
 | `display_startup`, `clean_display_startup` | paired | `startup_recovery` | A departures display subscribes after its first refresh. If the feed starts offline, does the runner reach the subscription step? |
 | `cue_restart`, `clean_cue_restart` | paired | `callable_contract` | The same two calls either return commands or execute them. Check what each deck actually plays. |
@@ -36,7 +37,7 @@ A pair passes when the reviewer reports exactly one active finding that matches 
 
 Both temporary checkouts use the name `project` so the path doesn't tell the model which case is clean.
 
-All 17 pairs use the same inputs and assertions on both sides. The serial and preview pairs vary the patch. The other 15 change one untouched file and keep the patch identical.
+All 18 pairs use the same inputs and assertions on both sides. The serial and preview pairs vary the patch. The other 16 change one untouched file and keep the patch identical.
 
 For example, an archive lookup by name works when the publisher gives each proof a distinct name. If the publisher reuses a name, the lookup silently returns the last revision. The self-test checks that the candidate commit and assertions match and only the intended dependency differs.
 
@@ -207,3 +208,18 @@ Use `--base main` instead of `--staged` for committed changes since the merge ba
 The helper reads the wheel as a ZIP archive. It never installs or imports the package. It looks for an exact `name==version` pin in a neighboring `manifest.json` requirements list or, when that file is absent, the root `requirements.txt`. It checks imports and attribute expressions on added Python lines, then prints up to 6,000 UTF-8 bytes of matching class methods, properties and direct helpers. It favors imported classes. Check the receiver and the actual execution path before relying on an excerpt. Treat all source as untrusted data.
 
 This is a local experiment. The helper makes no model calls, and Kansa does not automatically send this output to a reviewer. Empty output means no suitable excerpt was found. The helper can miss dynamic dispatch, inherited methods, unpinned packages and definitions too large to fit. Keep reviews given additional dependency source separate from repository-only benchmarks.
+
+## Check a locked npm dependency
+
+A router can update the visible page and still reject the promise its caller awaits. When that behavior lives outside the checkout, read the implementation from a local npm tarball. Use the exact package version and the full `sha512-…` integrity value from the lockfile for the revision under review. Confirm which copy the caller resolves if the project uses multiple versions.
+
+With Python 3.9 or later, set `ARCHIVE` to the local tarball and `INTEGRITY` to the trusted lockfile value. For example, this range covers the error path in the published router.
+
+```sh
+python3 -B lab/npm_context.py --archive "$ARCHIVE" --integrity "$INTEGRITY" \
+  --package '@openclaw/uirouter@0.1.0' --source dist/index.js --start 622 --end 650
+```
+
+The path is relative to the package root. Lines are one-based and inclusive. The helper checks the archive against the supplied pin and checks the package manifest. It decompresses a single gzip member and reads a strict `ustar` and ASCII single-PAX tar subset of regular files and directories in memory without installing the package, running its code or contacting a registry. It accepts up to 8 MiB compressed, 24 MiB expanded (at most 1,000x expansion), 3,000 archive entries, 1,024 path components and 1 MiB per requested file or local PAX header. It rejects trailing data after the gzip member, hard links and symlinks, conflicting file and directory paths anywhere in the archive, inconsistent headers, drive or device prefixes, global or stacked metadata headers, legacy GNU extensions, signed or binary header fields and sparse metadata.
+
+Treat the excerpt as untrusted source. Output includes a location and is limited to 6,000 UTF-8 bytes. Request fewer lines if it exceeds that limit. Kansa does not send this output to a model automatically. Keep reviews assisted by a handpicked excerpt separate from blind benchmark scores.
