@@ -461,6 +461,13 @@ fn owner_scope(parent: u64, node: Node<'_>, source: &str) -> u64 {
                 .or_else(|| field("property"))
         }
         "assignment_expression" if field("right").is_some_and(introduces_owner) => field("left"),
+        // The terminal property is the callable's name. Its receiver
+        // distinguishes prototype methods from same-named module bindings.
+        "assignment_expression" if field("right").and_then(callable_initializer).is_some() => {
+            field("left")
+                .filter(|left| left.kind() == "member_expression")
+                .and_then(|left| left.child_by_field_name("object"))
+        }
         _ => None,
     };
     name.map_or(parent, |name| extend(parent, name))
@@ -784,7 +791,14 @@ impl Facts {
         // Only module bindings receive the complete, normalized export set.
         // Their methods inherit it without matching unrelated namesakes.
         let export = exports.and_then(|map| {
-            let name = identifier(node.child_by_field_name("name")?, source)?;
+            // A separately assigned module binding has a bare identifier
+            // on the left. A member with the same spelling is unrelated.
+            let field = if kind == "assignment_expression" {
+                "left"
+            } else {
+                "name"
+            };
+            let name = identifier(node.child_by_field_name(field)?, source)?;
             map.get(name)
         });
         if let Some(export) = export {
@@ -848,7 +862,11 @@ impl Facts {
             let exports = exports.filter(|_| {
                 matches!(
                     kind,
-                    "program" | "export_statement" | "lexical_declaration" | "variable_declaration"
+                    "program"
+                        | "export_statement"
+                        | "lexical_declaration"
+                        | "variable_declaration"
+                        | "expression_statement"
                 )
             });
             // Rust outer attributes are siblings of the declaration they govern.
@@ -929,6 +947,7 @@ mod tests {
     fn callable_owners_distinguish_named_scopes_and_receivers() {
         for (path, source) in [
             ("client.js", "const live = { connect() {} }; const sandbox = { connect() {} };"),
+            ("client.js", "Live.prototype.connect = () => 1; Sandbox.prototype.connect = () => 1;"),
             ("client.ts", "namespace Live { class Client { connect() {} } } namespace Sandbox { class Client { connect() {} } }"),
             ("client.rs", "impl Live { fn connect() {} } impl Sandbox { fn connect() {} }"),
             ("client.go", "package client\nfunc (x *Live) connect() {}\nfunc (x *Sandbox) connect() {}"),

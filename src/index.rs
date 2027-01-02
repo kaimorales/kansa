@@ -208,7 +208,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v23:{}:{}", self.grammar, self.oid)
+        format!("v24:{}:{}", self.grammar, self.oid)
     }
 }
 pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, usize)>>;
@@ -2267,6 +2267,33 @@ mod tests {
     }
 
     #[test]
+    fn sibling_aliases_follow_separately_assigned_module_callables() {
+        let local = "let dial, execute; dial = () => 1; execute = () => 2;";
+        let exports = "export { dial as connect, execute as query };";
+        let listed = format!("{local} {exports}");
+        let direct = "function connect() {} function query() {}";
+        for ext in ["js", "ts"] {
+            let leads = |old: &str, head: &str, sib: &str| {
+                sibling_leads(ext, Some(old), head, sib, &DiffMap::default())
+            };
+            assert_eq!(
+                leads(&listed, local, direct)[0].shared,
+                ["connect", "query"]
+            );
+            assert_eq!(leads("", direct, &listed)[0].shared, ["connect", "query"]);
+            let reordered = format!("{exports} {local}");
+            assert!(leads(&listed, &reordered, direct).is_empty());
+            for unrelated in [
+                "let dial, execute; api.dial = () => 1; api.execute = () => 2;",
+                "let dial, execute; { let dial, execute; dial = () => 1; execute = () => 2; }",
+            ] {
+                let before = format!("{unrelated} {exports}");
+                assert!(leads(&before, unrelated, direct).is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn sibling_aliases_keep_same_spelled_methods_in_distinct_owners() {
         let module = "function dial() {} export { dial as connect };";
         let methods = format!("{module}\nclass Client {{ dial() {{}} }}");
@@ -2275,18 +2302,21 @@ mod tests {
             let edited = source.replace("{}", "{ trace(); }");
             sibling_leads("ts", Some(source), &edited, sibling, &DiffMap::default())
         };
-        for (source, sibling) in [(methods.as_str(), direct), (direct, methods.as_str())] {
-            let matched = leads(source, sibling);
-            assert_eq!(matched.len(), 1, "{source} -> {sibling}");
-            assert_eq!(matched[0].shared, ["connect", "dial"]);
+        let assigned = format!("{module}\nClient.prototype.dial = function () {{}};");
+        for pair in [&methods, &assigned] {
+            for (source, sibling) in [(pair.as_str(), direct), (direct, pair.as_str())] {
+                let matched = leads(source, sibling);
+                assert_eq!(matched.len(), 1, "{source} -> {sibling}");
+                assert_eq!(matched[0].shared, ["connect", "dial"]);
+            }
+            assert!(leads(module, pair).is_empty());
+            assert!(leads(pair, module).is_empty());
         }
         // A repeated spelling cannot stand in for a second shared name,
         // and one binding with two names still counts only once.
         let same_name = "class A { dial() {} } class B { dial() {} }";
         assert!(leads(same_name, &methods).is_empty());
         assert!(leads(&methods, same_name).is_empty());
-        assert!(leads(module, &methods).is_empty());
-        assert!(leads(&methods, module).is_empty());
     }
 
     #[test]
