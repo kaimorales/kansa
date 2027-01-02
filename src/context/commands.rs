@@ -43,7 +43,7 @@ fn change<'a>(old: &str, new: &'a str) -> Option<Invocation<'a>> {
 
 // A hit inside an apparent comment can still be executable if a literal
 // or block comment from an earlier line ends before it, or an expression
-// starts inside that literal. Only consider markers preceding the hit.
+// starts inside that literal. Check only the span from the opener to the hit.
 fn may_resume(path: &str, prefix: &str) -> bool {
     if prefix.contains("*/")
         || prefix.contains("${")
@@ -54,7 +54,7 @@ fn may_resume(path: &str, prefix: &str) -> bool {
         return true;
     }
     match path.rsplit('.').next() {
-        Some("rs") => prefix.contains('"'),
+        Some("rs" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "h" | "mm") => prefix.contains('"'),
         Some("swift") => prefix
             .split('\\')
             .skip(1)
@@ -71,7 +71,16 @@ fn may_resume(path: &str, prefix: &str) -> bool {
 
 pub(super) fn comment_only(path: &str, text: &str, start: usize, hit: &str) -> bool {
     let prefix = &text[..start];
-    if !(prefix.contains("//") || prefix.contains("/*")) || may_resume(path, prefix) {
+    // A brace before the comment (e.g. a function body in JS) cannot
+    // resume code inside it. Keep ambiguous markers after the first opener.
+    let Some(open) = prefix
+        .as_bytes()
+        .windows(2)
+        .position(|pair| matches!(pair, b"//" | b"/*"))
+    else {
+        return false;
+    };
+    if may_resume(path, &prefix[open..]) {
         return false;
     }
     // Include this occurrence but no later ones. The clean text retains
@@ -580,14 +589,16 @@ mod tests {
             format!("// {}\n/* ['parcel', 'pack'] */\n", "x".repeat(129 * 1024)),
         )
         .unwrap();
-        std::fs::write(
-            git.dir.join("ab.ts"),
-            format!(
-                "// {}\nfunction help() {{ /* ['parcel', 'pack'] */ }}\n",
-                "x".repeat(129 * 1024)
-            ),
-        )
-        .unwrap();
+        for path in ["ab.ts", "ab.js"] {
+            std::fs::write(
+                git.dir.join(path),
+                format!(
+                    "// {}\nfunction help() {{ /* ['parcel', 'pack'] */ }}\n",
+                    "x".repeat(129 * 1024)
+                ),
+            )
+            .unwrap();
+        }
         for (path, source) in [
             ("b.ts", "// job\nparcel('pack');"),
             ("c.ts", "/* docs\n// */ run(['parcel', 'pack']);"),

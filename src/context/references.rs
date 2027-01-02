@@ -754,6 +754,27 @@ mod tests {
     }
 
     #[test]
+    fn cpp_raw_strings_can_end_after_comment_markers() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        std::fs::write(
+            git.dir.join("view.cpp"),
+            "auto note = R\"globs(\n// icons)globs\"; Checkout();\n",
+        )
+        .unwrap();
+        commit_files(&git);
+        let names = BTreeSet::from(["Checkout".to_owned()]);
+        assert_eq!(
+            find(&git, &["model.hpp"], &names).unwrap(),
+            ["view.cpp:2:// icons)globs\"; Checkout();"]
+        );
+    }
+
+    #[test]
     fn csharp_verbatim_strings_can_resume_after_comment_markers() {
         let temp = tempfile::tempdir().unwrap();
         let git = Repo {
@@ -894,14 +915,13 @@ mod tests {
             )
             .unwrap();
             // Line comments and clipped matches must not take a blob slot.
-            std::fs::write(
-                git.dir.join(format!("src/{i:02}.ts")),
-                format!(
-                    "// Checkout();\n/* Checkout() */\n  // Checkout();\nfunction help() {{ /* Checkout() */ }}\n{}Checkout();\n",
-                    "x ".repeat(100)
-                ),
-            )
-            .unwrap();
+            let comments = format!(
+                "// Checkout();\n/* Checkout() */\n  // Checkout();\nfunction help() {{ /* Checkout() */ }}\n{}Checkout();\n",
+                "x ".repeat(100)
+            );
+            for ext in ["ts", "js"] {
+                std::fs::write(git.dir.join(format!("src/{i:02}.{ext}")), &comments).unwrap();
+            }
         }
         std::fs::write(
             git.dir.join("src/interpolation.ts"),
