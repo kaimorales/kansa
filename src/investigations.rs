@@ -1201,13 +1201,13 @@ impl MultilineQuote {
 pub(crate) struct CodeMask {
     style: CommentStyle,
     depth: usize,
+    spliced_comment: bool,
     return_scopes: Vec<bool>,
     pending_return_method: bool,
     multiline: Option<MultilineQuote>,
     missing_template_opener: bool,
     js_after_value: bool,
     js_after_keyword: bool,
-    // Each open parenthesis records whether it introduces a control condition.
     js_parens: Vec<bool>,
     jsx: Vec<Jsx>,
     tsx_pending: TsxContinuation,
@@ -1222,6 +1222,7 @@ impl CodeMask {
         Self {
             style: comment_style(path),
             depth: 0,
+            spliced_comment: false,
             return_scopes: Vec::new(),
             pending_return_method: false,
             multiline: None,
@@ -1268,6 +1269,7 @@ impl CodeMask {
             )
         };
         self.depth == other.depth
+            && self.spliced_comment == other.spliced_comment
             && self.multiline == other.multiline
             && self.missing_template_opener == other.missing_template_opener
             && self.js_after_value == other.js_after_value
@@ -1376,6 +1378,15 @@ impl CodeMask {
     }
 
     pub(crate) fn line(&mut self, text: &str) -> MaskedLine {
+        // C splices backslash-newline before lexing, even for an even
+        // number of trailing backslashes. Ignore every continued line in
+        // full, including any apparent block comment delimiters.
+        let text = if self.spliced_comment {
+            self.spliced_comment = text.ends_with('\\');
+            ""
+        } else {
+            text
+        };
         let block_slash = self.has_block_comments();
         let trimmed = text.trim_start();
         // Only real openers persist across lines, not a guessed continuation at a hunk edge.
@@ -1545,9 +1556,13 @@ impl CodeMask {
                     break;
                 }
             }
-            if (!slash_text && self.style.line_slash && rest.starts_with("//"))
-                || (matches!(self.style.hash, HashComments::Sql) && rest.starts_with("--"))
-            {
+            if !slash_text && self.style.line_slash && rest.starts_with("//") {
+                self.spliced_comment =
+                    matches!(self.style.strings, StringStyle::C | StringStyle::Cpp)
+                        && text.ends_with('\\');
+                break;
+            }
+            if matches!(self.style.hash, HashComments::Sql) && rest.starts_with("--") {
                 break;
             }
             if gap {
@@ -2981,6 +2996,42 @@ mod tests {
             .direct_calls();
         let patch = "+++ b/app.ts\n@@ -2,2 +2,4 @@\n `\n+retry(1) ${render()}\n+parse(value)\n `";
         assert!(super::plan(patch, &DirectCalls::from([("app.ts".into(), calls)]), &[]).is_empty());
+    }
+
+    #[test]
+    fn c_family_spliced_comments_do_not_hide_later_deletions() {
+        let source = "// Build with \\\ng++ src/*.cpp -o app\nvoid save(int fd) {\n}";
+        let patch = "--- a/app.cpp\n+++ b/app.cpp\n@@ -3,3 +3,2 @@\n void save(int fd) {\n-  fsync(fd);\n }";
+        let tasks =
+            super::plan_with_source(patch, &DirectCalls::new(), &[], |_| Some(source.into()));
+        assert!(tasks.iter().any(|t| t.name == "durability"), "{tasks:?}");
+
+        // A newly spliced comment also changes what is executable after a hunk.
+        let source = "// disabled \\\nfsync(fd);\nretry(parse(raw));";
+        let patch = "--- a/app.c\n+++ b/app.c\n@@ -1 +1 @@\n-// disabled\n+// disabled \\";
+        let tasks =
+            super::plan_with_source(patch, &DirectCalls::new(), &[], |_| Some(source.into()));
+        assert!(tasks.iter().any(|t| t.name == "durability"), "{tasks:?}");
+        assert!(
+            !tasks.iter().any(|t| t.brief.contains("app.c:3")),
+            "{tasks:?}"
+        );
+    }
+
+    #[test]
+    fn c_family_spliced_comments_end_at_the_first_unspliced_newline() {
+        for path in ["a.c", "a.h", "a.cpp", "a.hpp", "a.m", "a.mm"] {
+            let mut mask = CodeMask::new(path);
+            assert_eq!(mask.line(r"save(); // note \\").code, "save();", "{path}");
+            assert!(mask.line(r"retry(fake); \").clean.is_empty(), "{path}");
+            assert!(mask.line("*/ fsync(fd); /*").clean.is_empty(), "{path}");
+            assert_eq!(mask.line("next();").code, "next();", "{path}");
+        }
+        for path in ["a.ts", "a.cs", "a.rs", "a.java"] {
+            let mut mask = CodeMask::new(path);
+            mask.line(r"// note \");
+            assert_eq!(mask.line("next();").code, "next();", "{path}");
+        }
     }
 
     #[test]
