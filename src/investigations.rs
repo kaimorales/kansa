@@ -278,6 +278,7 @@ enum StringStyle {
     Component,
     ComponentScript,
     ComponentMarkup,
+    ComponentExpression(usize),
     ComponentStyle,
     CSharp,
     Cpp,
@@ -296,6 +297,7 @@ enum StringStyle {
 struct CommentStyle {
     jsx: bool,
     tsx: bool,
+    svelte: bool,
     hash: HashComments,
     line_slash: bool,
     blocks: BlockComments,
@@ -332,6 +334,7 @@ fn comment_style(path: &str) -> CommentStyle {
     CommentStyle {
         jsx: matches!(ext, "js" | "jsx" | "tsx" | "mjs" | "cjs"),
         tsx: ext == "tsx",
+        svelte: ext == "svelte",
         hash,
         line_slash,
         blocks,
@@ -499,8 +502,41 @@ impl StringStyle {
     fn javascript(&self) -> bool {
         matches!(
             self,
-            Self::JavaScript | Self::Component | Self::ComponentScript
+            Self::JavaScript
+                | Self::Component
+                | Self::ComponentScript
+                | Self::ComponentExpression(_)
         )
+    }
+
+    // Svelte uses single braces, Vue uses double braces. Count both braces
+    // of a Vue interpolation, along with nested object and template braces.
+    fn component_brace(&mut self, rest: &str, svelte: bool) {
+        match self {
+            Self::ComponentMarkup
+                if rest.starts_with('{') && (svelte || rest.starts_with("{{")) =>
+            {
+                // A Svelte closing directive is markup, not a JS regex.
+                if rest.strip_prefix("{/").is_some_and(|tail| {
+                    tail.trim_start_matches(char::is_alphabetic)
+                        .trim_start()
+                        .starts_with('}')
+                }) {
+                    return;
+                }
+                *self = Self::ComponentExpression(1);
+            }
+            Self::ComponentExpression(depth) if rest.starts_with('{') => {
+                *depth += 1;
+            }
+            Self::ComponentExpression(depth) if rest.starts_with('}') => {
+                *depth -= 1;
+                if *depth == 0 {
+                    *self = Self::ComponentMarkup;
+                }
+            }
+            _ => {}
+        }
     }
 
     // Only switch languages outside literals and comments. A complete script
@@ -1058,11 +1094,17 @@ impl CodeMask {
     // Renames may change the language flags. Compare what carries over
     // from earlier lines, including mode switches within component files.
     fn same_state(&self, other: &Self) -> bool {
-        use StringStyle::{Component, ComponentMarkup, ComponentScript, ComponentStyle};
+        use StringStyle::{
+            Component, ComponentExpression, ComponentMarkup, ComponentScript, ComponentStyle,
+        };
         let component = |style: &StringStyle| {
             matches!(
                 style,
-                Component | ComponentMarkup | ComponentScript | ComponentStyle
+                Component
+                    | ComponentMarkup
+                    | ComponentScript
+                    | ComponentStyle
+                    | ComponentExpression(_)
             )
         };
         self.depth == other.depth
@@ -1173,18 +1215,6 @@ impl CodeMask {
         let mut after_jsx = false;
         while let Some((i, c)) = chars.next() {
             let rest = &text[i..];
-            if c == '<' && self.depth == 0 {
-                if let Some(len) = self.style.strings.component_tag(rest, start.is_none()) {
-                    while chars.next_if(|(pos, _)| *pos < i + len).is_some() {}
-                    self.js_after_keyword = false;
-                    self.js_after_value = false;
-                    self.js_parens.clear();
-                    javascript = self.style.strings.javascript();
-                    regex_possible = javascript;
-                    continue;
-                }
-                javascript = self.style.strings.javascript();
-            }
             if self.depth > 0 {
                 if rest.starts_with("*/") {
                     self.depth -= 1;
@@ -1197,6 +1227,27 @@ impl CodeMask {
                     chars.next();
                 }
                 continue;
+            }
+            if matches!(c, '<' | '{' | '}') {
+                let tag = if c == '<' {
+                    self.style.strings.component_tag(rest, start.is_none())
+                } else {
+                    self.style.strings.component_brace(rest, self.style.svelte);
+                    None
+                };
+                if tag.is_some() || javascript != self.style.strings.javascript() {
+                    self.js_after_keyword = false;
+                    self.js_after_value = false;
+                    self.js_parens.clear();
+                    javascript = self.style.strings.javascript();
+                    regex_possible = javascript;
+                    after_condition = false;
+                    after_postfix = false;
+                }
+                if let Some(len) = tag {
+                    while chars.next_if(|(pos, _)| *pos < i + len).is_some() {}
+                    continue;
+                }
             }
             // Rendered child text belongs in the original statement, never in
             // the token stream used to score references and investigations.
@@ -1793,6 +1844,34 @@ mod tests {
 
     fn names(diff: &str) -> Vec<&'static str> {
         plan(diff).into_iter().map(|t| t.name).collect()
+    }
+
+    #[test]
+    fn component_markup_expressions_apply_js_comment_and_literal_rules() {
+        for (path, open, close) in [("App.svelte", "{", "}"), ("App.vue", "{{", "}}")] {
+            let diff = format!(
+                "+++ b/{path}\n@@ -0,0 +1 @@\n+<p>{open}amount /* retry(parse(raw)) */{close}</p>"
+            );
+            assert!(plan(&diff).is_empty(), "{path}");
+            let active = diff.replace("amount /* retry(parse(raw)) */", "retry(parse(raw))");
+            let checks = names(&active);
+            assert!(checks.contains(&"recovery") && checks.contains(&"boundaries"));
+
+            let mut mask = CodeMask::new(path);
+            mask.line(&format!("<p>{open}render({{"));
+            let field = mask.line("  amount, // } retry(parse(raw))");
+            assert_eq!(field.code, "amount,");
+            mask.line("  text: `} retry(parse(fake))");
+            assert!(mask.line("assets/*.png").code.is_empty());
+            mask.line("`, valid: /[}/*]/.test(value), /* }");
+            assert!(mask.line("retry(parse(raw))").code.is_empty());
+            let end = format!("*/ value: real() }}){close} https://docs/<span>src/*.ts</span></p>");
+            assert_eq!(mask.line(&end).code, &end[3..]);
+            assert_eq!(mask.line("<p>src/*.ts</p>").code, "<p>src/*.ts</p>");
+            assert_eq!(mask.line("<script>run()</script>").code, "run()");
+        }
+        let text = "<p>{sample /* text */} https://docs/ src/*.ts</p>";
+        assert_eq!(code_only_for(text, "App.vue").code, text);
     }
 
     #[test]
