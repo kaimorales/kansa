@@ -204,23 +204,28 @@ def _parent_depths(sessions, parents):
 
 
 def _fork_depth(parent, parents, depths):
+    """Return the minimum depth and, when known, the exact depth."""
     seen = set()
     while parent is not None and parent not in seen:
         seen.add(parent)
         if levels := depths.get(parent):
-            return next(iter(levels)) + len(seen) if len(levels) == 1 else None
+            exact = next(iter(levels)) + len(seen) if len(levels) == 1 else None
+            return len(seen), exact
         ancestors = parents.get(parent, ())
         if len(ancestors) != 1:
             break
         parent = next(iter(ancestors))
-    return None
+    return len(seen), None
 
 
-def _compatible_parent(depths, root, parent, depth):
+def _compatible_parent(depths, root, parent, minimum, depth):
     # A standalone subagent cannot be an ancestor of another session.
     if not root and parent is None:
         return False
-    return all(root == (level == 0) and (depth is None or depth == level) for level in depths)
+    return all(
+        root == (level == 0) and level >= minimum and (depth is None or depth == level)
+        for level in depths
+    )
 
 
 def _observed_sessions(sessions: list):
@@ -266,11 +271,12 @@ def _observed_sessions(sessions: list):
     depths = _parent_depths(sessions, parents)
     for group in anonymous:
         model, root, parent, depth, *_ = group
+        minimum = 0
         if depth is None and parent is not None:
-            depth = _fork_depth(parent, parents, depths)
+            minimum, depth = _fork_depth(parent, parents, depths)
         matches = named.get(group, set()) | {
             identity for identity in unknown_roles.get(model, ())
-            if identity not in depths or _compatible_parent(depths[identity], root, parent, depth)
+            if identity not in depths or _compatible_parent(depths[identity], root, parent, minimum, depth)
         }
         matches.difference_update(_ancestors(parent, parents))
         candidates[group] = sorted((identity, model) for identity in matches)

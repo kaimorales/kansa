@@ -384,6 +384,15 @@ class SessionTests(unittest.TestCase):
         same = [*fork[:7], "root", None, "exec"]
         self.assertCountEqual(list(_observed_sessions([root, damaged, leaf, same])), [root, damaged, leaf])
 
+        # Missing root metadata leaves a lower bound of two levels.
+        parent = ["judge", 10, 0, 1, True, False, "other", "root", None, "exec"]
+        for order in permutations([damaged, leaf, parent, fork]):
+            self.assertCountEqual(list(_observed_sessions(order)), order)
+        # A deeper parent can satisfy that bound without an explicit root.
+        deeper = [*leaf[:8], 3, "thread_spawn"]
+        rows = [damaged, deeper, parent, fork]
+        self.assertCountEqual(list(_observed_sessions(rows)), rows[:-1])
+
     def test_anonymous_forks_cannot_make_each_other_ancestors(self):
         from itertools import permutations
         from lab.kansa_reviewer import _observed_sessions
