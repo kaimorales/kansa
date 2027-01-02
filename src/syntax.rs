@@ -461,16 +461,13 @@ fn owner_scope(parent: u64, node: Node<'_>, source: &str) -> u64 {
     let field = |key| node.child_by_field_name(key);
     let owns_methods = |key| field(key).is_some_and(|value| introduces_owner(value, source));
     let name = match node.kind() {
-        // Python alternatives are children of the initial if. Extend its
-        // guard with each alternative's own kind and guard, never its suite.
-        "if_statement" | "elif_clause" if node.language().name() == Some("python") => {
+        // Hash guards, never branch contents or positions. Python has
+        // explicit elif clauses, while JS/TS nest an if under the else.
+        "if_statement" | "elif_clause" => {
             let branch = hash_bytes(parent, node.kind().as_bytes());
             return field("condition").map_or(branch, |guard| extend(branch, guard));
         }
-        "else_clause"
-            if node.language().name() == Some("python")
-                && node.parent().is_some_and(|p| p.kind() == "if_statement") =>
-        {
+        "else_clause" if node.parent().is_some_and(|p| p.kind() == "if_statement") => {
             return hash_bytes(parent, b"else_clause");
         }
         "class"

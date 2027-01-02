@@ -208,7 +208,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v26:{}:{}", self.grammar, self.oid)
+        format!("v27:{}:{}", self.grammar, self.oid)
     }
 }
 pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, usize)>>;
@@ -2423,6 +2423,40 @@ mod tests {
             );
             assert!(leads(&format!("# note\n{reordered}")).is_empty(), "{old}");
             assert!(leads(&old.replacen("return 1", "return 3", 1)).is_empty());
+        }
+    }
+
+    #[test]
+    fn js_sibling_edits_distinguish_conditional_assignments() {
+        let sibling = "function connect() {} function query() {}";
+        let branch = |n| format!("connect = () => {n}; query = () => {n};");
+        for ext in ["js", "ts", "tsx"] {
+            for branches in [
+                "if (native) { FIRST } else { SECOND }",
+                "if (native) { FIRST } if (remote) { SECOND }",
+                "if (disabled) {} else if (native) { FIRST } else { SECOND }",
+                "if (native) { if (ready) { FIRST } } else { if (ready) { SECOND } }",
+            ] {
+                let source = |a, b| {
+                    let body = branches
+                        .replace("FIRST", &branch(a))
+                        .replace("SECOND", &branch(b));
+                    format!("let connect, query; {body}")
+                };
+                let old = source(1, 2);
+                let leads =
+                    |head: &str| sibling_leads(ext, Some(&old), head, sibling, &DiffMap::default());
+                let swapped = leads(&source(2, 1));
+                assert_eq!(swapped.len(), 1, "{ext}: {old}");
+                assert_eq!(swapped[0].shared, ["connect", "query"]);
+
+                let reordered = old
+                    .replace("(native)", "( /* mode */ native )")
+                    .replace(&branch(1), "query = () => 1; log(); connect = () => 1;");
+                assert!(leads(&old).is_empty());
+                assert!(leads(&reordered).is_empty(), "{ext}: {old}");
+                assert!(leads(&old.replacen("=> 1", "=> 3", 1)).is_empty());
+            }
         }
     }
 
