@@ -1022,6 +1022,25 @@ class SessionTests(unittest.TestCase):
                 ([tokens(100), closed, tokens(101)], False),
                 ([tokens(100), closed, begin_b, tokens(100), end_b], False),
                 ([tokens(12), finish, finish], True),
+                # Replaying a closed task's start cannot claim the next increase.
+                ([tokens(100), closed, begin_b, tokens(105), start, end_b, begin_b,
+                  tokens(110), end_b], False),
+                ([tokens(100), closed, begin_b, tokens(105), start, end_b, begin_b,
+                  tokens(105, turn_id="a"), tokens(110), end_b], False),
+                ([tokens(100), closed, begin_b, tokens(105), start, end_b, begin_b,
+                  tokens(110), finish], True),
+                # A refresh after a matching end requires new work if a
+                # delayed counter establishes that the start was a repeat.
+                ([tokens(100), closed, begin_b, tokens(105), start, tokens(110), end_b,
+                  refresh, tokens(105, turn_id="a"), finish], False),
+                ([tokens(100), closed, begin_b, tokens(105), start, tokens(110), end_b,
+                  refresh, finish, tokens(105, turn_id="a")], False),
+                ([tokens(100), closed, begin_b, tokens(105), start, tokens(110), end_b,
+                  tokens(115), refresh, tokens(105, turn_id="a"), finish], False),
+                ([tokens(100), closed, begin_b, tokens(105), start, tokens(110), end_b,
+                  refresh, tokens(115), finish, tokens(105, turn_id="a")], True),
+                ([tokens(100), closed, begin_b, tokens(105), start, tokens(110), end_b,
+                  refresh, finish, tokens(104, turn_id="a")], True),
                 # A new start after a matching end is a separate task.
                 ([tokens(100), closed, begin_b, tokens(105), start, tokens(110, turn_id="b"),
                   end_b, start, tokens(105, turn_id="a")], False),
