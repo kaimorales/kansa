@@ -412,9 +412,9 @@ class SessionTests(unittest.TestCase):
         def event(kind, **fields):
             return dict(type="event_msg", payload=dict(type=kind, **fields))
 
-        def tokens(n):
+        def tokens(n, **fields):
             totals = dict(input_tokens=n, cached_input_tokens=0, output_tokens=0)
-            return event("token_count", info=dict(total_token_usage=totals))
+            return event("token_count", info=dict(total_token_usage=totals), **fields)
 
         context = dict(type="turn_context", payload=dict(model="model", turn_id="a"))
         start, finish = event("task_started"), event("task_complete")
@@ -431,6 +431,15 @@ class SessionTests(unittest.TestCase):
                   tokens(12), finish], False),
                 ([tokens(0), closed, start, tokens(12), closed], False),
                 ([tokens(12), finish, finish], True),
+                ([tokens(100), closed, begin_b, tokens(105, turn_id="a"), end_b], False),
+                ([tokens(100), closed, begin_b, tokens(105, turn_id="c"), end_b], False),
+                ([tokens(100), closed, begin_b, tokens(105, turn_id=""), end_b], False),
+                ([tokens(100), closed, begin_b, tokens(105, turn_id="a"), tokens(105), end_b], False),
+                ([tokens(100), closed, begin_b, tokens(105, turn_id="a"), tokens(110), end_b], True),
+                ([tokens(100), closed, begin_b, tokens(105, turn_id="b"), end_b], True),
+                ([tokens(100), closed, begin_b, tokens(105, turn_id="b"), tokens(100, turn_id="a"), end_b], True),
+                ([tokens(100), closed, start, tokens(105, turn_id="a"), finish], False),
+                ([tokens(100), closed, start, tokens(105, turn_id="b"), event("task_complete", turn_id="c")], False),
                 ([tokens(12), finish, context_b, finish, begin_b, tokens(15), end_b], True),
                 ([tokens(12), finish, context_b, finish, begin_b, tokens(15), finish], False),
                 ([tokens(12), finish, context_b, finish], False),

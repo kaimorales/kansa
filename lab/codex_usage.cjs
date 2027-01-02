@@ -179,24 +179,33 @@ async function usage(file) {
       if (typeof turnId === "string") closedTurns.add(turnId);
       turnId = complete ? undefined : null;
     } else if (payload?.type === "token_count" && payload.info != null) {
-      complete = false;
-      taskCounted = false;
+      const id = readTurnId(payload);
       // Every update is cumulative within this session; reject malformed or
       // decreasing snapshots instead of reusing stale totals.
       const raw = payload.info?.total_token_usage;
       const counts = raw ? [raw.input_tokens, raw.cached_input_tokens, raw.output_tokens] : null;
-      if (
-        !counts ||
-        !counts.every(n => Number.isSafeInteger(n) && n >= 0) ||
-        counts[1] > counts[0] ||
-        (prev && (counts.some((n, i) => n < prev[i]) || counts[0] - counts[1] < prev[0] - prev[1]))
-      ) {
+      const valid = counts && counts.every(n => Number.isSafeInteger(n) && n >= 0) && counts[1] <= counts[0];
+      const covers = (a, b) => a.every((n, i) => n >= b[i]) && a[0] - a[1] >= b[0] - b[1];
+      // A delayed snapshot already covered by newer counters is a replay.
+      if (valid && prev && closedTurns.has(id) && covers(prev, counts)) continue;
+      complete = false;
+      taskCounted = false;
+      if (!valid || (prev && !covers(counts, prev))) {
         corrupt = true;
         totals = undefined;
       } else {
         prev = counts;
         totals = counts;
-        taskCounted = counts.some((n, i) => n > turnBase[i]);
+        // An explicit counter ID can identify an untagged start. Never
+        // credit another turn's increase, even if a later event repeats it.
+        if (turnOpen && turnId === undefined && typeof id === "string" && !closedTurns.has(id)) {
+          turnId = id;
+        }
+        if (id !== undefined && (id === null || id !== turnId || closedTurns.has(id))) {
+          turnBase = counts;
+        } else {
+          taskCounted = counts.some((n, i) => n > turnBase[i]);
+        }
       }
     }
   }
