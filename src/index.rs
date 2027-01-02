@@ -208,7 +208,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v24:{}:{}", self.grammar, self.oid)
+        format!("v25:{}:{}", self.grammar, self.oid)
     }
 }
 pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, usize)>>;
@@ -2372,17 +2372,28 @@ mod tests {
 
     #[test]
     fn swapping_method_bodies_between_owners_counts_as_two_edits() {
-        let source = |live, sandbox| {
-            format!(
-                "class Live {{ connect() {{ return {live}; }} query() {{ return {live}; }} }}
-             class Sandbox {{ connect() {{ return {sandbox}; }} query() {{ return {sandbox}; }} }}"
-            )
-        };
-        let old = source(1, 2);
-        let head = source(2, 1);
         let sibling = "class Native { connect() {} query() {} }";
-        let leads = sibling_leads("js", Some(&old), &head, sibling, &DiffMap::default());
-        assert_eq!(leads[0].shared, ["connect", "query"]);
+        let class = |name: &str, n| {
+            format!("class {name} {{ connect() {{ return {n}; }} query() {{ return {n}; }} }}")
+        };
+        let frozen = |name: &str, n| {
+            format!("const {name} = Object.freeze({{ connect() {{ return {n}; }}, query() {{ return {n}; }} }});")
+        };
+        for adapter in [class as fn(&str, i32) -> String, frozen] {
+            let source = |live, sandbox| {
+                format!("{}\n{}", adapter("live", live), adapter("sandbox", sandbox))
+            };
+            let old = source(1, 2);
+            let head = source(2, 1);
+            let leads = sibling_leads("js", Some(&old), &head, sibling, &DiffMap::default());
+            assert_eq!(leads.len(), 1, "{old}");
+            assert_eq!(leads[0].shared, ["connect", "query"]);
+            let reordered = format!("{}\n{}", adapter("sandbox", 2), adapter("live", 1));
+            assert!(
+                sibling_leads("js", Some(&old), &reordered, sibling, &DiffMap::default())
+                    .is_empty()
+            );
+        }
     }
 
     #[test]

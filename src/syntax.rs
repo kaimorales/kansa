@@ -422,8 +422,36 @@ struct Scope<'a> {
     exports: Option<&'a BTreeMap<&'a str, Modifiers>>,
 }
 
-fn introduces_owner(value: Node<'_>) -> bool {
-    matches!(unwrap_initializer(value).kind(), "object" | "class")
+// These built-ins return the object passed to them. Follow only a single
+// argument so unrelated literals in a call cannot inherit the binding.
+fn wrapped_object<'a>(value: Node<'a>, source: &str) -> Option<Node<'a>> {
+    if value.kind() != "call_expression" {
+        return None;
+    }
+    let callee = unwrap_initializer(value.child_by_field_name("function")?);
+    let field = |key| identifier(callee.child_by_field_name(key)?, source);
+    if callee.kind() != "member_expression"
+        || field("object") != Some("Object")
+        || !matches!(
+            field("property"),
+            Some("freeze" | "seal" | "preventExtensions")
+        )
+    {
+        return None;
+    }
+    let args = value.child_by_field_name("arguments")?;
+    let mut cursor = args.walk();
+    let mut arguments = args.named_children(&mut cursor).filter(|n| !n.is_extra());
+    let arg = arguments.next()?;
+    arguments.next().is_none().then_some(arg)
+}
+
+fn introduces_owner(value: Node<'_>, source: &str) -> bool {
+    let mut value = unwrap_initializer(value);
+    while let Some(inner) = wrapped_object(value, source) {
+        value = unwrap_initializer(inner);
+    }
+    matches!(value.kind(), "object" | "class")
 }
 
 // Fold only owner names into the path. Hashing a whole class would make
@@ -431,6 +459,7 @@ fn introduces_owner(value: Node<'_>) -> bool {
 fn owner_scope(parent: u64, node: Node<'_>, source: &str) -> u64 {
     let extend = |scope, name| hash_bytes(scope, &syntax_hash(name, source, false).to_le_bytes());
     let field = |key| node.child_by_field_name(key);
+    let owns_methods = |key| field(key).is_some_and(|value| introduces_owner(value, source));
     let name = match node.kind() {
         "class"
         | "class_declaration"
@@ -454,13 +483,13 @@ fn owner_scope(parent: u64, node: Node<'_>, source: &str) -> u64 {
                 .and_then(|param| param.child_by_field_name("type"))
         }),
         "variable_declarator" | "pair" | "field_definition" | "public_field_definition"
-            if field("value").is_some_and(introduces_owner) =>
+            if owns_methods("value") =>
         {
             field("name")
                 .or_else(|| field("key"))
                 .or_else(|| field("property"))
         }
-        "assignment_expression" if field("right").is_some_and(introduces_owner) => field("left"),
+        "assignment_expression" if owns_methods("right") => field("left"),
         // The terminal property is the callable's name. Its receiver
         // distinguishes prototype methods from same-named module bindings.
         "assignment_expression" if field("right").and_then(callable_initializer).is_some() => {
@@ -985,6 +1014,17 @@ mod tests {
                 "(VALUE as Api)!",
             ),
             ("api.js", "const clients = { api: VALUE };", "((VALUE))"),
+            ("api.js", "const api = VALUE;", "Object.freeze(VALUE)"),
+            (
+                "api.ts",
+                "exports.api = VALUE;",
+                "(Object.freeze<Api>(/* adapter */ VALUE as const,)) satisfies Api",
+            ),
+            (
+                "api.tsx",
+                "const clients = { api: VALUE };",
+                "Object.seal(Object.preventExtensions(VALUE))",
+            ),
         ] {
             let object = "{ connect() {}, query() {} }";
             let plain = owners(path, &source.replace("VALUE", object));
@@ -998,6 +1038,17 @@ mod tests {
                 "{source} with {wrapped}"
             );
         }
+        for call in [
+            "factory",
+            "factory.freeze",
+            "Object.keys",
+            "Object.freeze.bind",
+        ] {
+            let source = format!("const api = {call}({{ connect() {{}} }});");
+            assert_eq!(owners("api.js", &source), [0], "{source}");
+        }
+        let extra = "const api = Object.freeze({}, { connect() {} });";
+        assert_eq!(owners("api.js", extra), [0]);
         let plain = owners("api.ts", "const api = class { connect() {} };");
         assert_eq!(
             plain,
