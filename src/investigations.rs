@@ -993,13 +993,14 @@ impl CodeMask {
                 }
                 javascript = self.style.strings.javascript();
             }
-            let opener = block_slash && rest.starts_with("/*") && !escaped(&text[..i]);
             if self.depth > 0 {
                 if rest.starts_with("*/") {
                     self.depth -= 1;
                     continuation &= self.depth > 0;
                     chars.next();
-                } else if opener && matches!(self.style.blocks, BlockComments::Nested) {
+                } else if rest.starts_with("/*")
+                    && matches!(self.style.blocks, BlockComments::Nested)
+                {
                     self.depth += 1;
                     chars.next();
                 }
@@ -1016,7 +1017,7 @@ impl CodeMask {
             let markup =
                 self.style.jsx && jsx_markup(&mut self.jsx, &code, rest, c, self.style.tsx);
             let slash_text = markup || self.style.strings == StringStyle::ComponentMarkup;
-            if !slash_text && opener {
+            if !slash_text && block_slash && rest.starts_with("/*") && !escaped(&text[..i]) {
                 self.depth = 1;
                 chars.next();
                 // Treat surrounding whitespace as part of the comment gap.
@@ -2472,6 +2473,18 @@ mod tests {
             "",
         );
         assert!(tasks.iter().any(|task| task.name == "callable"));
+    }
+
+    #[test]
+    fn nested_block_delimiters_are_not_escaped_by_backslashes() {
+        let diff = "+++ b/main.rs\n@@ -0,0 +1 @@\n+/* outer \\/* inner */ retry(parse(data)) */";
+        assert!(plan(diff).is_empty());
+        let mut mask = CodeMask::new("main.rs");
+        mask.line(r"/* outer \/* inner");
+        assert!(mask.line("*/ hidden()").code.is_empty());
+        assert_eq!(mask.line("*/ visible()").code, "visible()");
+        mask.line(r"unknown \/*");
+        assert_eq!(mask.line("visible()").code, "visible()");
     }
 
     #[test]
