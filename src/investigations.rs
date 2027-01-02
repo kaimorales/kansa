@@ -587,6 +587,16 @@ fn starts_tag(rest: &str, name: &str) -> bool {
             || rest[name.len()..].starts_with(|c: char| c == '>' || c.is_whitespace()))
 }
 
+fn svelte_closing_directive(rest: &str) -> bool {
+    rest.strip_prefix("{/").is_some_and(|tail| {
+        tail.starts_with(char::is_alphabetic)
+            && tail
+                .trim_start_matches(char::is_alphabetic)
+                .trim_start()
+                .starts_with('}')
+    })
+}
+
 impl StringStyle {
     fn stylesheet(&self) -> bool {
         matches!(self, Self::Css | Self::ComponentStyle)
@@ -610,11 +620,7 @@ impl StringStyle {
                 if rest.starts_with('{') && (svelte || rest.starts_with("{{")) =>
             {
                 // A Svelte closing directive is markup, not a JS regex.
-                if rest.strip_prefix("{/").is_some_and(|tail| {
-                    tail.trim_start_matches(char::is_alphabetic)
-                        .trim_start()
-                        .starts_with('}')
-                }) {
+                if svelte_closing_directive(rest) {
                     return;
                 }
                 *self = Self::ComponentExpression {
@@ -1764,6 +1770,16 @@ impl CodeMask {
                 self.style.strings = StringStyle::ComponentComment;
                 continue;
             }
+            // A Svelte block can precede the first tag. Start in markup
+            // so its expression returns to text, even for a lone {/if}.
+            if self.style.svelte
+                && start.is_none()
+                && self.style.strings == StringStyle::Component
+                && c == '{'
+                && (rest[1..].starts_with(['#', ':', '@']) || svelte_closing_directive(rest))
+            {
+                self.style.strings = StringStyle::ComponentText;
+            }
             let component_text = self.style.strings == StringStyle::ComponentText;
             if matches!(c, '<' | '{' | '}') {
                 let tag = if c == '<' {
@@ -2736,6 +2752,56 @@ mod tests {
         let attr = "onclick={() => retry(parse(raw))}>";
         let line = format!("{attr}retry(parse(fake))</button>");
         assert_eq!(mask.line(&line).code, format!("{attr}</button>"));
+    }
+
+    #[test]
+    fn initial_svelte_directives_separate_expressions_from_text() {
+        for directive in [
+            "{#if visible}",
+            "{#each items as item}",
+            "{:else if visible}",
+            "{/if}",
+            "{@html content}",
+            "{#snippet banner()}",
+        ] {
+            let mut mask = CodeMask::new("Banner.svelte");
+            let line = format!("{directive} Use retry(parse(fake))");
+            let expected = if directive == "{/if}" { "" } else { directive };
+            assert_eq!(mask.line(&line).code, expected, "{directive}");
+            assert!(mask.line("See src/*.ts").code.is_empty());
+            assert_eq!(mask.line("<Checkout />").code, "<Checkout />");
+            assert_eq!(mask.line("{retry(parse(raw))}").code, "{retry(parse(raw))}");
+        }
+
+        let patch = "+++ b/Banner.svelte\n@@ -1,2 +1,3 @@\n {#if visible}\n+  Use retry(parse(fake))\n {/if}";
+        assert!(plan(patch).is_empty());
+        let active = patch.replace("Use retry(parse(fake))", "{retry(parse(raw))}");
+        let checks = names(&active);
+        assert!(checks.contains(&"recovery") && checks.contains(&"boundaries"));
+
+        let source = "{#if visible}\nSee src/*.ts\n{@render retry(parse(raw))}\n{/if}";
+        let patch = "+++ b/Banner.svelte\n@@ -2,0 +3 @@\n+{@render retry(parse(raw))}";
+        let tasks =
+            super::plan_with_source(patch, &DirectCalls::new(), &[], |_| Some(source.into()));
+        assert!(tasks.iter().any(|t| t.name == "recovery"));
+        assert!(tasks.iter().any(|t| t.name == "boundaries"));
+
+        let mut mask = CodeMask::new("Banner.svelte");
+        mask.line("{#if enabled({");
+        mask.line("  option: '}', // }");
+        assert_eq!(mask.line("})} text()").code, "})}");
+        assert_eq!(mask.line("{:else} text() {/if}").code, "{:else}");
+        // A script hunk can contain JS blocks without its opening tag.
+        for line in [
+            "{/* note */}",
+            "{// note",
+            "{/path/.test(value);}",
+            "class Banner {#value;}",
+        ] {
+            let mut mask = CodeMask::new("Banner.svelte");
+            mask.line(line);
+            assert_eq!(mask.line("live();").code, "live();", "{line}");
+        }
     }
 
     #[test]

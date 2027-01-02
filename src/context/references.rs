@@ -944,6 +944,11 @@ mod tests {
         git.read(&["init", "-q"]).unwrap();
         for (path, source) in [
             (
+                "banner.svelte",
+                "{#if visible}\n  See src/*.ts\n  <Checkout />\n{/if}",
+            ),
+            ("plain.svelte", "{#if visible}\n  Use Checkout()\n{/if}"),
+            (
                 "call.js",
                 "const card = <p>\nSee https://docs.example</p> && Checkout();",
             ),
@@ -972,6 +977,7 @@ mod tests {
             find(&git, &["index.tsx"], &names).unwrap(),
             [
                 "call.js:2:See https://docs.example</p> && Checkout();",
+                "banner.svelte:3:<Checkout />",
                 "card.tsx:2:See https://docs.example <Checkout />",
                 "help.vue:2:See src/*.ts <Checkout />",
                 "link.svelte:2:See https://docs.example <Checkout />",
