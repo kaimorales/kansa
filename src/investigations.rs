@@ -605,6 +605,17 @@ fn tsx_type_start(code: &str, previous: &TsxContinuation) -> bool {
         if !name.is_empty() && matches!(js_last_word(prefix).1, "const" | "let" | "var") {
             return true;
         }
+        // A generic callback type can wrap before its closing parenthesis.
+        // Require a parameter boundary to avoid JSX-valued defaults.
+        let (before, param) = js_last_word(binding.trim_end().trim_end_matches('?'));
+        if !param.is_empty() && before.ends_with(['(', ',']) {
+            if let Some((signature, _)) = before.split_once('(') {
+                let (head, _) = js_last_word(signature.split('<').next().unwrap_or_default());
+                if js_last_word(head).1 == "function" {
+                    return true;
+                }
+            }
+        }
         if binding.trim_end().ends_with(')') {
             if let Some((method, _)) = binding.split_once('(') {
                 let method = method.split('<').next().unwrap_or_default();
@@ -2055,6 +2066,16 @@ mod tests {
                 tasks.iter().any(|task| task.name == "callable"),
                 "{declaration}"
             );
+        }
+
+        for declaration in [
+            "declare function run(map: <T>(",
+            "export function run<U>(n: U, map?: <T>(",
+        ] {
+            let patch = format!(
+                "+++ b/job.tsx\n@@ -1,3 +1,4 @@\n {declaration}\n   value: T\n ) => T): void;\n+const result = retry(parse(raw));"
+            );
+            assert!(names(&patch).contains(&"recovery"), "{declaration}");
         }
 
         // Parenthesized display text and calls inside braces can coexist.
