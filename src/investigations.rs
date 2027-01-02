@@ -646,6 +646,32 @@ fn js_block_keyword(prefix: &str) -> bool {
     }
 }
 
+// A bare binding ends at a line break before a slash. An initializer
+// can continue with division, including inside a call or an array.
+fn js_uninitialized_binding(code: &str) -> bool {
+    let mut words = js_header(code).peekable();
+    if !matches!(words.next(), Some("let" | "var"))
+        || !words.peek().is_some_and(|name| {
+            name.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '$'))
+        })
+        || code.ends_with(',')
+    {
+        return false;
+    }
+    let mut depth: usize = 0;
+    let mut initialized = false;
+    for c in words.flat_map(str::chars) {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => initialized = false,
+            '=' if depth == 0 => initialized = true,
+            _ => {}
+        }
+    }
+    depth == 0 && !initialized
+}
+
 // A line break alone does not end a JS expression.
 fn js_ends_value(code: &str) -> bool {
     let (head, word) = js_last_word(code);
@@ -2365,7 +2391,8 @@ impl CodeMask {
                 };
             }
             self.js_after_keyword = js_control_keyword(&code);
-            self.js_statement_start = statement_start || js_block_keyword(&code);
+            self.js_statement_start =
+                statement_start || js_block_keyword(&code) || js_uninitialized_binding(&code);
             self.js_after_value = after_postfix
                 || after_jsx
                 || (!self.js_after_keyword
@@ -4833,6 +4860,43 @@ mod tests {
             super::js_before_generics("f<T extends { x: T; y: U }>"),
             "f"
         );
+    }
+
+    #[test]
+    fn js_uninitialized_declarations_allow_new_regex_statements() {
+        let patch = "+++ b/app.js\n@@ -2 +2,2 @@\n /[/*]/.test(path) && (matched = path)\n+const result = retry(parse(raw));";
+        for declaration in [
+            "let matched",
+            "var /* initial */ matched // later",
+            "export let first, matched",
+            "let first = read(a, b), matched",
+            "setup(); let matched",
+            "let matched: string | undefined",
+        ] {
+            let tasks = super::plan_with_source(patch, &DirectCalls::new(), &[], |_| {
+                Some(format!(
+                    "{declaration}\n/[/*]/.test(path) && (matched = path)\nconst result = retry(parse(raw));"
+                ))
+            });
+            for check in ["recovery", "boundaries"] {
+                assert!(tasks.iter().any(|task| task.name == check), "{declaration}");
+            }
+        }
+
+        for expression in [
+            "let matched = total",
+            "var first, matched = total",
+            "export let matched: number = total",
+            "let matched = calculate(first, total",
+            "let matched = [first, total",
+            "let matched = ready ? first : total",
+            "state.let",
+        ] {
+            let mut mask = CodeMask::new("app.ts");
+            mask.line(expression);
+            let division = "/ Number(count) / 100";
+            assert_eq!(mask.line(division).code, division, "{expression}");
+        }
     }
 
     #[test]
