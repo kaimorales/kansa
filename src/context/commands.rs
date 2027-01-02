@@ -2,9 +2,9 @@
 //! language. Look for exact, bare invocations, never execute the command.
 use super::Repo;
 use crate::investigations::{code_only_for, CodeMask, MaskedLine};
-use std::io::{BufRead, BufReader, Read};
+use std::collections::BTreeSet;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 struct Invocation<'a> {
@@ -109,16 +109,7 @@ pub(super) fn scan_head<T: Default + Send + 'static>(
     let path = group[0].0;
     let targets: Vec<_> = group.iter().map(|&(_, number, _)| number).collect();
     let (status, (matched, used), _, stopped) = crate::process::capture_with(
-        Command::new(git.bin)
-            .current_dir(git.dir)
-            .args([
-                "--literal-pathspecs",
-                "cat-file",
-                "blob",
-                &format!("HEAD:{path}"),
-            ])
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_OPTIONAL_LOCKS", "0"),
+        &mut git.command(&["cat-file", "blob", &format!("HEAD:{path}")]),
         None,
         timeout,
         move |input| {
@@ -264,91 +255,162 @@ pub(super) fn find(git: &Repo<'_>, diff: &str, paths: &[String]) -> Option<Strin
         })
         .collect();
     args.extend(exclusions.iter().map(String::as_str));
-    // Keep half the shared output allowance available for checking hits
-    // against HEAD even if the remainder of Git's grep output is truncated.
-    const OUTPUT_LIMIT: usize = 128 * 1024;
-    let budget = Duration::from_secs(3);
-    let start = Instant::now();
-    let (hits, _, used) = git.read_bounded(&args, budget, OUTPUT_LIMIT / 2 - 1).ok()?;
-    let mut bytes_left = OUTPUT_LIMIT - used;
-    let candidates: Vec<_> = super::grep_rows(&hits)
-        .map(|(path, number, text)| (path, number, text.trim()))
-        .filter(|(path, _, text)| {
-            path.len() + text.len() <= 200
-                && !text.chars().any(char::is_control)
-                && !paths.iter().any(|p| p == path)
-                && if shell(path) {
-                    *text == bare
-                } else {
-                    argv.iter()
-                        .any(|pattern| array_candidate(text, path, pattern))
-                        || wrappers
-                            .iter()
-                            .any(|pattern| wrapper_candidate(text, path, pattern))
-                }
-        })
-        .collect();
-    let mut rows = Vec::new();
-    let tool_len = tool.len();
-    let matches_call = move |masked: MaskedLine| {
-        let statement = masked.clean.as_str();
-        let wrapper = without_semicolon(statement);
-        // Each exact pattern begins its first argument after '(' or '['.
-        // Check that quote at this occurrence, even if the same line also
-        // contains a different executable call inside an interpolation.
-        wrappers.iter().any(|w| {
-            wrapper.strip_suffix(w).is_some_and(|prefix| {
-                wrapper_prefix(prefix) && masked.starts_literal(prefix.len() + tool_len + 1)
-            })
-        }) || argv.iter().any(|a| matches_array(&masked, a))
+    let mut grep = git.command(&args);
+    let patterns = Patterns {
+        bare: bare.clone(),
+        wrappers,
+        argv,
+        tool_len: tool.len(),
     };
-    for group in candidates.chunk_by(|a, b| a.0 == b.0) {
-        if rows.len() == 6 {
-            break;
-        }
-        let (path, first, text) = group[0];
-        // No preceding lines can affect a first-line match. Use grep directly,
-        // even when later hits in the file would need an additional blob read.
-        if shell(path) || (first == 1 && matches_call(code_only_for(text, path))) {
-            rows.push(format!("{path}:{first}:{text}"));
-            continue;
-        }
-        let group = &group[usize::from(first == 1)..];
-        if group.is_empty() {
-            continue;
-        }
-        let mask = CodeMask::new(path);
-        let matched = if mask.has_block_comments() {
-            let Some(remaining) = budget.checked_sub(start.elapsed()) else {
-                break;
+    let changed: BTreeSet<_> = paths.iter().cloned().collect();
+    let (bin, dir) = (git.bin.to_owned(), git.dir.to_owned());
+    let start = Instant::now();
+    let (status, rows, _, stopped) =
+        crate::process::capture_with(&mut grep, None, TIMEOUT, move |input| {
+            let git = Repo {
+                bin: &bin,
+                dir: &dir,
             };
-            let matches_call = matches_call.clone();
-            scan_head(
-                git,
-                group,
-                mask,
-                move |matched: &mut Option<_>, index, line| {
-                    *matched = matches_call(line).then_some(index);
-                    matched.is_some()
-                },
-                remaining,
-                &mut bytes_left,
-            )
-            .flatten()
-        } else {
-            group
-                .iter()
-                .position(|&(_, _, text)| matches_call(code_only_for(text, path)))
-        };
-        if let Some(index) = matched {
-            let (_, number, text) = group[index];
-            rows.push(format!("{path}:{number}:{text}"));
-        }
+            patterns.collect(&git, &changed, input, start)
+        })
+        .ok()?;
+    if !stopped && !status.success() {
+        return None;
     }
     (!rows.is_empty()).then(|| format!(
         "An example added --{option} to `{bare}`. Possible bare calls at HEAD follow. Verify the actual default and what the caller needs.\n{}",
         rows.join("\n")
     ))
+}
+
+const TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Clone)]
+struct Patterns {
+    bare: String,
+    wrappers: [String; 2],
+    argv: [String; 2],
+    tool_len: usize,
+}
+
+impl Patterns {
+    fn candidate(&self, path: &str, text: &str) -> bool {
+        if shell(path) {
+            return text == self.bare;
+        }
+        self.argv
+            .iter()
+            .any(|pattern| array_candidate(text, path, pattern))
+            || self
+                .wrappers
+                .iter()
+                .any(|pattern| wrapper_candidate(text, path, pattern))
+    }
+
+    fn matches_call(&self, masked: MaskedLine) -> bool {
+        let wrapper = without_semicolon(&masked.clean);
+        // Each exact pattern begins its first argument after '(' or '['.
+        // Check that quote at this occurrence, even if the same line also
+        // contains a different executable call inside an interpolation.
+        self.wrappers.iter().any(|w| {
+            wrapper.strip_suffix(w).is_some_and(|prefix| {
+                wrapper_prefix(prefix) && masked.starts_literal(prefix.len() + self.tool_len + 1)
+            })
+        }) || self.argv.iter().any(|a| matches_array(&masked, a))
+    }
+
+    fn verified(
+        &self,
+        git: &Repo<'_>,
+        group: &[(&str, u32, &str)],
+        start: Instant,
+        bytes_left: &mut usize,
+    ) -> Option<usize> {
+        let (path, first, text) = group[0];
+        // No preceding lines can affect a first-line match. Use grep directly,
+        // even when later hits in the file would need an additional blob read.
+        if shell(path) || (first == 1 && self.matches_call(code_only_for(text, path))) {
+            return Some(0);
+        }
+        let skip = usize::from(first == 1);
+        let group = &group[skip..];
+        if group.is_empty() {
+            return None;
+        }
+        let mask = CodeMask::new(path);
+        let matched = if mask.has_block_comments() {
+            let patterns = self.clone();
+            scan_head(
+                git,
+                group,
+                mask,
+                move |matched: &mut Option<_>, index, line| {
+                    *matched = patterns.matches_call(line).then_some(index);
+                    matched.is_some()
+                },
+                TIMEOUT.checked_sub(start.elapsed())?,
+                bytes_left,
+            )?
+        } else {
+            group
+                .iter()
+                .position(|&(_, _, text)| self.matches_call(code_only_for(text, path)))
+        };
+        matched.map(|index| index + skip)
+    }
+
+    fn collect(
+        &self,
+        git: &Repo<'_>,
+        changed: &BTreeSet<String>,
+        mut input: impl Read,
+        start: Instant,
+    ) -> io::Result<(Vec<String>, bool)> {
+        let mut rows = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut bytes_left = 128 * 1024usize;
+        let mut bytes = Vec::new();
+        while bytes_left > 0 && start.elapsed() < TIMEOUT {
+            // Give earlier hits a chance to spend half the remaining budget on
+            // verification. Return unused bytes to grep for the next batch.
+            let limit = bytes_left.div_ceil(2);
+            let used = input.by_ref().take(limit as u64).read_to_end(&mut bytes)?;
+            bytes_left -= used;
+            let eof = used < limit;
+            // Carry a split row across batches, including partial UTF-8.
+            let end = if eof {
+                bytes.len()
+            } else {
+                bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)
+            };
+            let hits = String::from_utf8_lossy(&bytes[..end]);
+            let candidates: Vec<_> = super::grep_rows(&hits)
+                .map(|(path, number, text)| (path, number, text.trim()))
+                .filter(|(path, _, text)| {
+                    path.len() + text.len() <= 200
+                        && !text.chars().any(char::is_control)
+                        && !changed.contains(*path)
+                        && !seen.contains(*path)
+                        && self.candidate(path, text)
+                })
+                .collect();
+            for group in candidates.chunk_by(|a, b| a.0 == b.0) {
+                if let Some(index) = self.verified(git, group, start, &mut bytes_left) {
+                    let (path, number, text) = group[index];
+                    rows.push(format!("{path}:{number}:{text}"));
+                    seen.insert(path.to_owned());
+                    if rows.len() == 6 {
+                        return Ok((rows, true));
+                    }
+                }
+            }
+            if eof {
+                return Ok((rows, false));
+            }
+            bytes.drain(..end);
+        }
+        Ok((rows, true))
+    }
 }
 
 #[cfg(test)]
@@ -501,6 +563,72 @@ mod tests {
                 "bb.ts:2:/* book('list') */ book('list');",
                 "c.ts:2:// */ book('list');",
                 "d.ts:2:// ${run(['book', 'list'])}`;",
+            ]
+        );
+    }
+
+    #[test]
+    fn unused_verification_budget_reaches_later_commands() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        // These grep matches exceed 64 KiB but need no source verification.
+        std::fs::write(git.dir.join("a.ts"), "// book list\n".repeat(2500)).unwrap();
+        std::fs::write(git.dir.join("z.sh"), "# job\nbook list\n").unwrap();
+        commit_files(&git);
+        let patch = "-book list\n+book list --long";
+        let output = find(&git, patch, &[]).unwrap();
+        assert_eq!(
+            output.lines().skip(1).collect::<Vec<_>>(),
+            ["z.sh:2:book list"]
+        );
+
+        // A small earlier verification and later wrapper also fit.
+        std::fs::write(git.dir.join("0.js"), "// job\nbook('list');\n").unwrap();
+        std::fs::write(git.dir.join("b.ts"), "// job\nbook('list');\n").unwrap();
+        commit_files(&git);
+        let output = find(&git, patch, &[]).unwrap();
+        assert_eq!(
+            output.lines().skip(1).collect::<Vec<_>>(),
+            [
+                "0.js:2:book('list');",
+                "b.ts:2:book('list');",
+                "z.sh:2:book list"
+            ]
+        );
+    }
+
+    #[test]
+    fn grep_batches_preserve_split_rows_and_deduplicate_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        // Position the first batch boundary inside the UTF-8 text of the
+        // third matching line. The last file spans multiple batches.
+        let prefix =
+            "HEAD:a.sh:1:book list\nHEAD:a.sh:2:# book list \nHEAD:b.ts:1:book('list'); // caf";
+        let pad = "x".repeat(64 * 1024 - prefix.len() - 1);
+        std::fs::write(
+            git.dir.join("a.sh"),
+            format!("book list\n# book list {pad}\n"),
+        )
+        .unwrap();
+        std::fs::write(git.dir.join("b.ts"), "book('list'); // café\n").unwrap();
+        std::fs::write(git.dir.join("c.sh"), "book list\n".repeat(3000)).unwrap();
+        commit_files(&git);
+        let output = find(&git, "-book list\n+book list --long", &[]).unwrap();
+        assert_eq!(
+            output.lines().skip(1).collect::<Vec<_>>(),
+            [
+                "a.sh:1:book list",
+                "b.ts:1:book('list'); // café",
+                "c.sh:1:book list"
             ]
         );
     }
