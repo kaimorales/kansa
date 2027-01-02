@@ -237,6 +237,7 @@ pub(crate) fn production(path: &str) -> bool {
         "tests",
         "test",
         "__tests__",
+        "__mocks__",
         "fixtures",
         "vendor",
         "node_modules",

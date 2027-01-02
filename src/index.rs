@@ -2268,7 +2268,7 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let dir = repo.path();
         git(dir, &["init", "-b", "main"]);
-        for sub in ["lib/native", "other/pkg"] {
+        for sub in ["lib/native", "lib/__mocks__", "other/pkg"] {
             fs::create_dir_all(dir.join(sub)).unwrap();
         }
         let client_v1 = "class Client {\n  connect(cb) {\n    const helper = () => cb()\n    return helper()\n  }\n  query(sql) {\n    return sql\n  }\n}\n";
@@ -2276,6 +2276,7 @@ mod tests {
         for (path, text) in [
             ("lib/client.js", client_v1),
             ("lib/native/client.js", native),
+            ("lib/__mocks__/client.js", native),
             ("lib/client_gen.js", native),
             ("lib/client.types.ts", native),
             ("other/pkg/client.js", native),

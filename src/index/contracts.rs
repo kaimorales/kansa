@@ -30,7 +30,7 @@ struct Pair {
 
 pub(super) fn is_test(path: &str) -> bool {
     path.split('/').any(|s| {
-        matches!(s, "tests" | "test" | "__tests__" | "fixtures" | "mocks")
+        matches!(s, "tests" | "test" | "__tests__" | "__mocks__" | "fixtures" | "mocks")
             || s.starts_with("test_")
             || s.ends_with("_test.go")
             || s.contains(".test.")
