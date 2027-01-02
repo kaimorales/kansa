@@ -154,6 +154,26 @@ cargo build --release --locked
 python3 lab/bench.py --kansa target/release/kansa --config /path/to/lab.toml --json
 ```
 
+## Export a Standard review for GitHub ReviewBench
+
+Use this local converter with a [ReviewBench task](https://github.com/review-bench/ReviewBench/blob/5ad59ee61bcf2030fe0318090d27d31cd2d466d4/AGENT_CONTRACT.md). It prepares PR context and exports findings for offline evaluation. It does not run a judge or submit a leaderboard result.
+
+Start in the Kansa repository. Set `checkout` to an isolated snapshot at the task head with the base commit and common history available. Set `pr` to the absolute path of its `pr.json` and `config` to an absolute path to a Standard reviewer configuration. Keep reference findings outside the review environment. The `kansa check` step sends code to your configured provider and can incur charges.
+
+```sh
+set -eu
+run=$(mktemp -d)
+python3 -m lab.reviewbench --checkout "$checkout" --pr "$pr" "$run/context.json"
+base=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["merge_base_sha"])' "$run/context.json")
+repo=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["repo"])' "$run/context.json")
+(cd "$checkout" && kansa --config "$config" check --mode standard --repo "$repo" --base "$base" \
+  --pr-context "$run/context.json" --json) > "$run/decision.json"
+python3 -m lab.reviewbench --checkout "$checkout" --pr "$pr" \
+  --decision "$run/decision.json" --agent kansa "$run/findings.json"
+```
+
+Preparation requires a unique merge base. A missing or null PR body produces an empty description. Pass the prepared merge base to `--base` because Kansa records that exact revision in its decision. The exporter checks it against the common ancestor and preserves the original base tip in the output. Each visible finding needs a verified head line, including findings outside the diff. An unlocated finding fails the conversion so it cannot disappear from scoring. A completed review with no visible findings produces an empty array. Each conversion requires a new output path.
+
 ## Run Kansa on Validation Bench
 
 [Run one PR or the full suite](validation-bench.md) with Greptile's Harbor harness. The launcher builds Kansa once, runs each review inside the task image and writes the review for the grader.
