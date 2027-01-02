@@ -368,6 +368,46 @@ class SessionTests(unittest.TestCase):
         rows = [damaged, middle, leaf, fork]
         self.assertCountEqual(list(_observed_sessions(rows)), rows)
 
+    def test_anonymous_fork_depth_uses_the_known_parent_chain(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        damaged = ["model", 100, 0, 4, True, None, "x", None, None, None]
+        leaf = ["judge", 20, 0, 1, True, False, "leaf", "x", 2, "thread_spawn"]
+        root = ["judge", 80, 0, 2, True, True, "root", None, 0, "exec"]
+        fork = ["model", 30, 0, 1, True, False, None, "other", None, "exec"]
+        for depth, kind in [(1, "thread_spawn"), (None, "exec")]:
+            parent = ["judge", 10, 0, 1, True, False, "other", "root", depth, kind]
+            for rows in permutations([damaged, leaf, root, parent, fork]):
+                self.assertCountEqual(list(_observed_sessions(rows)), rows)
+        # For a fork from the root, the depth-one overlap is possible.
+        same = [*fork[:7], "root", None, "exec"]
+        self.assertCountEqual(list(_observed_sessions([root, damaged, leaf, same])), [root, damaged, leaf])
+
+    def test_anonymous_forks_cannot_make_each_other_ancestors(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        base = ["model", 100, 0, 1, True]
+        def damaged(name):
+            return [*base, None, name, None, None, None]
+        def fork(parent):
+            return [*base, False, None, parent, None, "exec"]
+
+        rows = [damaged("a"), damaged("b"), fork("a"), fork("b")]
+        for order in permutations(rows):
+            self.assertEqual(sum(r[1] for r in _observed_sessions(order)), 300)
+        # A third ID allows both overlaps without a cycle.
+        self.assertEqual(len(list(_observed_sessions([*rows, damaged("c")]))), 3)
+        # Three forks cannot all overlap if every ID would require a parent.
+        self.assertEqual(len(list(_observed_sessions([*rows, damaged("c"), fork("c")]))), 4)
+
+        # Across models the only spare ID can belong to the earlier fork.
+        cross = [damaged("a"), fork("b")]
+        cross += [["verifier", *row[1:]] for row in (damaged("b"), damaged("c"), fork("a"))]
+        for order in permutations(cross):
+            self.assertEqual(len(list(_observed_sessions(order))), 3)
+
     def test_turn_completion_replays_and_followups(self):
         def event(kind, **fields):
             return dict(type="event_msg", payload=dict(type=kind, **fields))

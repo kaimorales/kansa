@@ -106,12 +106,60 @@ def _augment(candidates, owners, starts, excluded=None) -> bool:
     return False
 
 
-def _match_sessions(candidates: dict) -> tuple[set, dict]:
-    """Prefer stronger overlap evidence, but update only uniquely assigned IDs."""
-    owners = {}
-    for group in candidates:
-        _augment(candidates, owners, [group])
+def _ancestors(parent, parents):
+    pending = [parent] if parent is not None else []
+    seen = set()
+    while pending:
+        ancestor = pending.pop()
+        if ancestor not in seen:
+            seen.add(ancestor)
+            pending.extend(parents.get(ancestor, ()))
+    return seen
 
+
+def _overlaps(candidates, parents):
+    """Keep inferred parent links acyclic, preferring stronger evidence."""
+    choices = {group: list(keys) for group, keys in candidates.items()}
+    while True:
+        owners = {}
+        for group in choices:
+            _augment(choices, owners, [group])
+        if parents is None:
+            return owners
+        links = {key: set(ids) for key, ids in parents.items()}
+        assignments = {group: key for key, group in owners.items()}
+        inferred = []
+        for group in choices:
+            if group not in assignments or group[2] is None:
+                continue
+            key = assignments[group]
+            identity, parent = key[0], group[2]
+            inferred.append(group)
+            path = _ancestors(parent, links)
+            if identity in path:
+                # An earlier link in this cycle may have a spare ID even
+                # when the closing link has no alternative. Prefer a swap
+                # that retains every matched group before dropping coverage.
+                discard = group
+                for other in reversed(inferred):
+                    other_key = assignments[other]
+                    if other_key[0] not in path or identity not in _ancestors(other[2], links):
+                        continue
+                    alternative = owners.copy()
+                    del alternative[other_key]
+                    if _augment(choices, alternative, [other], (other, other_key)):
+                        discard = other
+                        break
+                choices[discard].remove(assignments[discard])
+                break
+            links.setdefault(identity, set()).add(parent)
+        else:
+            return owners
+
+
+def _match_sessions(candidates: dict, parents=None) -> tuple[set, dict]:
+    """Prefer stronger overlap evidence, but update only uniquely assigned IDs."""
+    owners = _overlaps(candidates, parents)
     matched = set(owners.values())
     unmatched = candidates.keys() - matched
     forced = {}
@@ -147,7 +195,25 @@ def _parent_depths(sessions, parents):
             if len(ancestors) != 1:
                 break
             parent = next(iter(ancestors))
+    # A fork has no explicit depth, but each known edge from a named
+    # ancestor supplies one level, even when the ancestor used another model.
+    for row in sessions:
+        if row is not None and row[6] is not None and row[8] is not None:
+            depths.setdefault(row[6], set()).add(row[8])
     return depths
+
+
+def _fork_depth(parent, parents, depths):
+    seen = set()
+    while parent is not None and parent not in seen:
+        seen.add(parent)
+        if levels := depths.get(parent):
+            return next(iter(levels)) + len(seen) if len(levels) == 1 else None
+        ancestors = parents.get(parent, ())
+        if len(ancestors) != 1:
+            break
+        parent = next(iter(ancestors))
+    return None
 
 
 def _compatible_parent(depths, root, parent, depth):
@@ -200,18 +266,13 @@ def _observed_sessions(sessions: list):
     depths = _parent_depths(sessions, parents)
     for group in anonymous:
         model, root, parent, depth, *_ = group
+        if depth is None and parent is not None:
+            depth = _fork_depth(parent, parents, depths)
         matches = named.get(group, set()) | {
             identity for identity in unknown_roles.get(model, ())
             if identity not in depths or _compatible_parent(depths[identity], root, parent, depth)
         }
-        pending = [parent] if parent is not None else []
-        seen = set()
-        while matches and pending:
-            ancestor = pending.pop()
-            if ancestor not in seen:
-                seen.add(ancestor)
-                matches.discard(ancestor)
-                pending.extend(parents.get(ancestor, ()))
+        matches.difference_update(_ancestors(parent, parents))
         candidates[group] = sorted((identity, model) for identity in matches)
 
     # Conflicting snapshots without a cumulative measurement provide no
@@ -227,7 +288,7 @@ def _observed_sessions(sessions: list):
         return exact, row[1] + row[3], row[1], row[2], repr(group)
 
     groups = sorted((g for g in anonymous if measured[g] is not None), key=evidence, reverse=True)
-    matched, forced = _match_sessions({g: candidates[g] for g in groups})
+    matched, forced = _match_sessions({g: candidates[g] for g in groups}, parents)
     for group in groups:
         if group not in matched:
             snapshots[group, group[0]] = anonymous[group]
