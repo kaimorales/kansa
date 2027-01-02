@@ -355,6 +355,18 @@ class SessionTests(unittest.TestCase):
         for order in (shared_with_z, shared_with_z[::-1]):
             observed = sorted(row[1] for row in _observed_sessions(order))
             self.assertEqual(observed, [50, 100, 100])
+        # Incompatible role copies must not block a genuinely compatible forced update.
+        bad_compact = ["model", 90, 4, 4, True, False, None, None, None, "compact"]
+        single_mix = [review, compact, update, bad_compact]
+        for order in (single_mix, single_mix[::-1]):
+            self.assertEqual(sorted(row[1] for row in _observed_sessions(order)), [90, 120])
+        x_high = [["model", 120, 2, 4, True, False, "x", None, None, role] for role in ("review", "compact")]
+        y_low = [["model", 100, 2, 4, True, False, "y", None, None, role] for role in ("review", "compact")]
+        rev_140 = ["model", 140, 2, 4, True, False, None, None, None, "review"]
+        cmp_110 = ["model", 110, 4, 4, True, False, None, None, None, "compact"]
+        two_baselines = [*x_high, *y_low, rev_140, cmp_110]
+        for order in (two_baselines, two_baselines[::-1]):
+            self.assertEqual(sorted(row[1] for row in _observed_sessions(order)), [110, 140])
 
     def test_unique_recorded_updates_cover_shared_child_snapshots(self):
         from itertools import permutations
@@ -1144,6 +1156,29 @@ class SessionTests(unittest.TestCase):
                 ([tokens(100), closed, begin_b, tokens(105), start,
                   tokens(110, turn_id="c"), tokens(115), start, tokens(120), finish,
                   tokens(105, turn_id="a")], True),
+                # Recovered completion evidence stays live across later delayed counters.
+                ([tokens(100), closed, begin_b, tokens(105), start, tokens(110), end_b,
+                  refresh, tokens(115), finish, tokens(105, turn_id="a"),
+                  tokens(110, turn_id="a")], False),
+                # An explicit start confirming a new turn retires the displaced turn.
+                ([tokens(100), closed, begin_b, tokens(105), start, tokens(110, turn_id="c"),
+                  event("task_started", turn_id="c"), tokens(105, turn_id="a"),
+                  tokens(115, turn_id="c"), event("task_complete", turn_id="c")], True),
+                # Reopening a provisional turn clears stale refresh boundaries.
+                ([tokens(100), closed, context_b, tokens(105), start, tokens(110), finish,
+                  refresh, begin_b, end_b, tokens(115), finish,
+                  tokens(105, turn_id="a")], False),
+                ([tokens(100), closed, context_b, tokens(105), start, tokens(110), finish,
+                  refresh, begin_b, tokens(115), end_b,
+                  tokens(105, turn_id="a")], True),
+                # A second anonymous start records the closed foreign turn in laterIds.
+                ([tokens(100), closed, begin_b, tokens(105), start, tokens(110, turn_id="c"),
+                  start, tokens(120), finish, tokens(110, turn_id="c")], True),
+                # A tagged turn_context before counters advance clears priorCompletes.
+                ([tokens(100), closed, begin_b, tokens(105), end_b, refresh,
+                  dict(type="turn_context", payload=dict(model="model", turn_id="c")),
+                  tokens(110), event("task_complete", turn_id="c"),
+                  tokens(105, turn_id="a")], True),
                 ([tokens(100), start, tokens(105, turn_id="b"), begin_b, start,
                   tokens(110), closed, tokens(105, turn_id="b")], False),
                 ([tokens(100), closed, context_b, tokens(105), start, tokens(110), finish,
@@ -1380,6 +1415,24 @@ class SessionTests(unittest.TestCase):
                     )
                     report = subprocess.check_output(["node", ROOT / "lab/codex_usage.cjs"], cwd=directory)
                     self.assertEqual(json.loads(report)["loose"][0][4], expected)
+            # A delayed closed-turn snapshot incomparable with an earlier snapshot corrupts the rollout.
+            incomparable = [
+                context,
+                event("token_count", info=dict(total_token_usage=dict(
+                    input_tokens=100, cached_input_tokens=0, output_tokens=4))),
+                closed,
+                begin_b,
+                event("token_count", info=dict(total_token_usage=dict(
+                    input_tokens=200, cached_input_tokens=50, output_tokens=8))),
+                end_b,
+                event("token_count", turn_id="a", info=dict(total_token_usage=dict(
+                    input_tokens=110, cached_input_tokens=50, output_tokens=4))),
+            ]
+            (sessions / "rollout-turns.jsonl").write_text(
+                "".join(json.dumps(e) + "\n" for e in incomparable)
+            )
+            report = subprocess.check_output(["node", ROOT / "lab/codex_usage.cjs"], cwd=directory)
+            self.assertEqual(json.loads(report)["loose"], [None])
 
     def test_roleless_id_cannot_collapse_distinct_anonymous_groups(self):
         from itertools import permutations

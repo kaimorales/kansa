@@ -342,13 +342,28 @@ def _match_sessions(
     candidates: dict, parents=None, depths=None, recorded=None,
     snapshots=None, measured=None, updated=(),
 ) -> tuple[set, dict]:
+    key_has_compatible = set()
+    group_has_compatible = set()
+    if snapshots is not None and measured is not None:
+        for group, options in candidates.items():
+            for slot in options:
+                key = slot[:2]
+                if _cumulative_snapshot([*snapshots[key], measured[group]]) is not None:
+                    key_has_compatible.add(key)
+                    group_has_compatible.add(group)
+
     def find_conflict(owners):
         if snapshots is not None and measured is not None:
             by_key = {}
             for slot, group in owners.items():
                 by_key.setdefault(slot[:2], []).append((group, slot))
             for key, assigned in by_key.items():
-                if len(assigned) <= 1 and key not in updated:
+                if (
+                    len(assigned) <= 1
+                    and key not in updated
+                    and key not in key_has_compatible
+                    and assigned[0][0] not in group_has_compatible
+                ):
                     continue
                 if _cumulative_snapshot([*snapshots[key], *(measured[g] for g, _ in assigned)]) is None:
                     for i, first in enumerate(assigned):
@@ -623,11 +638,13 @@ def _observed_sessions(sessions: list):
         if named.get(group) and len(candidates[group]) == 1:
             updates.setdefault(candidates[group][0], []).append(group)
     for key, roles in updates.items():
-        latest = _cumulative_snapshot([*snapshots[key], *(measured[g] for g in roles)])
-        if latest is not None:
-            snapshots[key].append(latest)
-            counters[key].add(_token_counters(latest))
-            updated.add(key)
+        compatible = [g for g in roles if _cumulative_snapshot([*snapshots[key], measured[g]]) is not None]
+        if compatible:
+            latest = _cumulative_snapshot([*snapshots[key], *(measured[g] for g in compatible)])
+            if latest is not None:
+                snapshots[key].append(latest)
+                counters[key].add(_token_counters(latest))
+                updated.add(key)
     groups = [g for g in groups if not covered(g, measured[g])]
     # A damaged ID can explain only one inferred role. An ID already
     # recorded in several roles can explain compatible updates when one

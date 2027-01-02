@@ -51,6 +51,20 @@ async function usage(file) {
   const closedTurns = new Set();
   const covers = (a, b) => a.every((n, i) => n >= b[i]) && a[0] - a[1] >= b[0] - b[1];
   const closedBefore = exclude => new Set([...closedTurns].filter(id => id !== exclude));
+  const snapshots = [];
+  const recordSnapshot = counts => {
+    let lo = 0;
+    let hi = snapshots.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (covers(counts, snapshots[mid])) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0 && !covers(counts, snapshots[lo - 1])) return false;
+    if (lo < snapshots.length && !covers(snapshots[lo], counts)) return false;
+    if (lo === 0 || !covers(snapshots[lo - 1], counts)) snapshots.splice(lo, 0, counts);
+    return true;
+  };
   const revokeUsage = () => {
     // Any counter that invalidates a closed turn requires a fresh start
     // or turn ID. A context refresh alone cannot certify the new usage.
@@ -81,7 +95,9 @@ async function usage(file) {
         // a foreign counter arrived since the previous start, the
         // displaced turn never earned new credit and keeps its boundary.
         const keepBoundary = prior.foreign && covers(prior.foreign, prev);
-        pendingStart = { ...prior, at: keepBoundary ? prior.at : prev };
+        const laterIds = new Set(prior.laterIds);
+        if (typeof turnId === "string") laterIds.add(turnId);
+        pendingStart = { ...prior, at: keepBoundary ? prior.at : prev, laterIds };
       } else if (turnOpen && typeof turnId === "string" && taskCounted) {
         // If the increase belongs to an older turn, the start was a
         // repeat. Preserve both the identity and how it was established.
@@ -142,7 +158,10 @@ async function usage(file) {
     // Context can precede task_started. An explicit start for the same
     // turn strengthens the completion requirement without resetting usage.
     if (turnOpen && typeof id === "string" && turnId === id) {
-      if (!isContext) taskHasTurnId = true;
+      if (!isContext) {
+        taskHasTurnId = true;
+        if (pendingStart && pendingStart.id !== id) pendingStart = undefined;
+      }
       return;
     }
     // Before counters advance, repeated untagged starts provide no
@@ -165,6 +184,7 @@ async function usage(file) {
     }
     if (typeof id === "string" && turnId === undefined && !taskCounted) {
       pendingStart = undefined;
+      priorCompletes = [];
       turnId = closedTurns.has(id) ? null : id;
       return;
     }
@@ -245,7 +265,12 @@ async function usage(file) {
         // Only a tagged end settles a provisional turn. An explicit
         // start after an anonymous end still needs its own completion.
         if (pendingStart.end === "untagged") {
+          if (pendingStart.refresh && !covers(pendingStart.refresh, prev)) {
+            pendingStart.foreign = prev;
+          }
           pendingStart.end = undefined;
+          pendingStart.refresh = undefined;
+          pendingStart.confirmed = undefined;
           pendingStart.requiresId = true;
           continue;
         }
@@ -340,6 +365,12 @@ async function usage(file) {
       const raw = payload.info?.total_token_usage;
       const counts = raw ? [raw.input_tokens, raw.cached_input_tokens, raw.output_tokens] : null;
       const valid = counts && counts.every(n => Number.isSafeInteger(n) && n >= 0) && counts[1] <= counts[0];
+      if (!valid || !recordSnapshot(counts)) {
+        revokeUsage();
+        corrupt = true;
+        totals = undefined;
+        continue;
+      }
       // If a late snapshot accounts for all usage seen at the first
       // tagged start, that start belongs to the open turn. Keep any
       // subsequent increase, but require the matching completion.
@@ -374,6 +405,16 @@ async function usage(file) {
           // task had earned credit before its matching end.
           const validEnd = pending.end === "matched" && covers(pending.refresh, originalBase)
             && !covers(originalBase, pending.refresh);
+          if (validEnd) {
+            priorCompletes.push({
+              id: pending.id,
+              base: originalBase,
+              at: pending.refresh,
+              closedBefore: new Set(
+                [...closedTurns].filter(cid => cid !== pending.id && !pending.laterIds?.has(cid))
+              ),
+            });
+          }
           if (covers(pending.refresh, turnBase)) turnBase = pending.refresh;
           turnOpen &&= validEnd;
           taskCounted &&= validEnd && !covers(turnBase, prev);
