@@ -249,7 +249,8 @@ async function usage(file) {
         if (turnOpen && turnId === undefined && typeof id === "string" && !closedTurns.has(id)) {
           turnId = id;
         }
-        if (id !== undefined && (id === null || id !== turnId || closedTurns.has(id))) {
+        // A closed turn still contributes observed totals, never new credit.
+        if (!turnOpen || (id !== undefined && (id === null || id !== turnId || closedTurns.has(id)))) {
           turnBase = counts;
         } else {
           taskCounted = counts.some((n, i) => n > turnBase[i]);
