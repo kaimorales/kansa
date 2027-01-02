@@ -1629,7 +1629,9 @@ impl CodeMask {
                 after_jsx = markup && c == '>';
             }
             if javascript && !markup && !c.is_whitespace() {
-                if update {
+                // Consume both shift characters so the second '<' cannot
+                // start a JSX tag when followed immediately by an identifier.
+                if update || rest.starts_with("<<") {
                     chars.next();
                     code.push(c);
                 }
@@ -2652,6 +2654,36 @@ mod tests {
             masked.source_offset(call),
             source.rfind("Checkout").unwrap()
         );
+    }
+
+    #[test]
+    fn js_left_shifts_do_not_open_jsx_tags() {
+        let shift = "const scaled = value<<bits>>1;";
+        let source = format!("{shift}\nworker('pause');\nworker('resume');");
+        let calls = crate::syntax::parse("app.js", source.as_bytes())
+            .unwrap()
+            .direct_calls();
+        let patch =
+            format!("+++ b/app.js\n@@ -1 +1,3 @@\n {shift}\n+worker('pause');\n+worker('resume');");
+        let tasks = super::plan_with_source(
+            &patch,
+            &DirectCalls::from([("app.js".into(), calls)]),
+            &[],
+            |_| Some(source.clone()),
+        );
+        assert!(tasks.iter().any(|task| task.name == "callable"));
+        for path in ["app.js", "app.jsx", "app.tsx"] {
+            let mut mask = CodeMask::new(path);
+            assert_eq!(mask.line(shift).code, shift);
+            assert_eq!(mask.line("next();").code, "next();");
+            let node = "const view = <p>{value<<bits>>1}hidden()</p>;";
+            assert_eq!(
+                mask.line(node).code,
+                "const view = <p>{value<<bits>>1}</p>;"
+            );
+            let rhs = "const n = value << <Bit>hidden()</Bit>;";
+            assert_eq!(mask.line(rhs).code, "const n = value << <Bit></Bit>;");
+        }
     }
 
     #[test]
