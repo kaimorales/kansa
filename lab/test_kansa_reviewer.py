@@ -393,6 +393,25 @@ class SessionTests(unittest.TestCase):
         rows = [damaged, deeper, parent, fork]
         self.assertCountEqual(list(_observed_sessions(rows)), rows[:-1])
 
+    def test_inferred_forks_must_preserve_known_depths_together(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        common = ["model", 100, 0, 1, True]
+        root = [*common, True, "root", None, 0, "exec"]
+        a = [*common, None, "a", None, None, None]
+        b = [*common, None, "b", None, None, None]
+        leaf = [*common, False, "leaf", "a", 2, "thread_spawn"]
+        fork_b = [*common, False, None, "b", None, "exec"]
+        fork_root = [*common, False, None, "root", None, "exec"]
+        # The leaf pins a at depth one. Combining both overlaps would
+        # put a below b, two levels away from the root.
+        for order in permutations([root, a, b, leaf, fork_b, fork_root]):
+            self.assertEqual(len(list(_observed_sessions(order))), 5)
+        # A deeper leaf permits both assignments.
+        deeper = [*leaf[:8], 3, "thread_spawn"]
+        self.assertEqual(len(list(_observed_sessions([root, a, b, deeper, fork_b, fork_root]))), 4)
+
     def test_anonymous_forks_cannot_make_each_other_ancestors(self):
         from itertools import permutations
         from lab.kansa_reviewer import _observed_sessions

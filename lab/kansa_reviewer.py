@@ -117,8 +117,8 @@ def _ancestors(parent, parents):
     return seen
 
 
-def _inferred_cycle(owners, parents):
-    """Return inferred edges on a cycle, ignoring pre-existing damaged links."""
+def _assignment_conflict(owners, parents, depths):
+    """Find a set of inferred links that cannot all be true together."""
     if parents is None:
         return []
     links = {key: set(ids) for key, ids in parents.items()}
@@ -132,10 +132,36 @@ def _inferred_cycle(owners, parents):
         if identity in path:
             return [(g, k) for g, k in inferred if k[0] in path and identity in _ancestors(g[2], links)]
         links.setdefault(identity, set()).add(parent)
+    if depths is not None and inferred:
+        # An assignment can join two previously disconnected chains. Carry
+        # fixed levels up the combined graph, remembering which inferred
+        # links must change to avoid a contradiction.
+        edges = {(k[0], g[2]): (g, k) for g, k in inferred}
+        levels = {name: (next(iter(ds)), ()) for name, ds in depths.items() if len(ds) == 1}
+        pending = list(levels)
+        for key, group in owners.items():
+            if group[3] is not None and key[0] not in levels:
+                levels[key[0]] = group[3], ((group, key),)
+                pending.append(key[0])
+        for child in pending:
+            depth, reason = levels[child]
+            for parent in links.get(child, ()):
+                edge = edges.get((child, parent))
+                path = (*reason, edge) if edge else reason
+                if parent in levels:
+                    known, other = levels[parent]
+                    if known != depth - 1 and (path or other):
+                        return [*path, *other]
+                elif depth == 0:
+                    if path:
+                        return path
+                else:
+                    levels[parent] = depth - 1, path
+                    pending.append(parent)
     return []
 
 
-def _overlaps(candidates, parents, excluded=(), target=None):
+def _overlaps(candidates, parents, depths, excluded=(), target=None):
     """Find a maximum acyclic matching, favoring earlier groups on ties."""
     # If every possible parent is also a candidate ID, assigning every
     # ID would necessarily close a cycle. Reserve at least one root.
@@ -176,21 +202,21 @@ def _overlaps(candidates, parents, excluded=(), target=None):
             first = next((g for g in candidates if g in changed), None)
             if first not in current:
                 continue
-        cycle = _inferred_cycle(owners, parents)
-        if not cycle:
+        conflict = _assignment_conflict(owners, parents, depths)
+        if not conflict:
             if target is not None:
                 return owners
             best = owners
         else:
             # Every valid alternative omits at least one edge of this
-            # cycle. A greedy deletion can eliminate the only valid swap.
-            pending.extend(blocked | {edge} for edge in cycle)
+            # conflict. A greedy deletion can eliminate the only valid swap.
+            pending.extend(blocked | {edge} for edge in conflict)
     return best
 
 
-def _match_component(candidates: dict, parents=None) -> tuple[set, dict]:
+def _match_component(candidates: dict, parents=None, depths=None) -> tuple[set, dict]:
     """Prefer stronger overlap evidence, but update only uniquely assigned IDs."""
-    owners = _overlaps(candidates, parents)
+    owners = _overlaps(candidates, parents, depths)
     if owners is None:
         # On ambiguity keep named measurements and unquestionably distinct
         # anonymous groups, without crediting possible copies twice.
@@ -203,18 +229,18 @@ def _match_component(candidates: dict, parents=None) -> tuple[set, dict]:
         del alternative[key]
         excluded = [(group, key)]
         if _augment(candidates, alternative, [group, *unmatched], excluded):
-            if not _inferred_cycle(alternative, parents):
+            if not _assignment_conflict(alternative, parents, depths):
                 continue
-            # The first replacement was cyclic. Search for another of
+            # The first replacement was invalid. Search for another of
             # the same size before attributing this update to a single ID.
-            other = _overlaps(candidates, parents, excluded, len(owners))
+            other = _overlaps(candidates, parents, depths, excluded, len(owners))
             if other is None or len(other) >= len(owners):
                 continue
         forced[group] = key
     return matched, forced
 
 
-def _match_sessions(candidates: dict, parents=None) -> tuple[set, dict]:
+def _match_sessions(candidates: dict, parents=None, depths=None) -> tuple[set, dict]:
     if parents is None:
         return _match_component(candidates)
 
@@ -242,7 +268,7 @@ def _match_sessions(candidates: dict, parents=None) -> tuple[set, dict]:
             components.setdefault(families[group], {})[group] = keys
     matched, forced = set(), {}
     for component in components.values():
-        moves, fixed = _match_component(component, parents)
+        moves, fixed = _match_component(component, parents, depths)
         matched.update(moves)
         forced.update(fixed)
     return matched, forced
@@ -369,7 +395,7 @@ def _observed_sessions(sessions: list):
         return exact, row[1] + row[3], row[1], row[2], repr(group)
 
     groups = sorted((g for g in anonymous if measured[g] is not None), key=evidence, reverse=True)
-    matched, forced = _match_sessions({g: candidates[g] for g in groups}, parents)
+    matched, forced = _match_sessions({g: candidates[g] for g in groups}, parents, depths)
     for group in groups:
         if group not in matched:
             snapshots[group, group[0]] = anonymous[group]
