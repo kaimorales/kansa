@@ -274,6 +274,7 @@ enum StringStyle {
     ComponentMarkup,
     ComponentStyle,
     CSharp,
+    Cpp,
     Go,
     Dart,
     Java,
@@ -331,6 +332,7 @@ fn comment_style(path: &str) -> CommentStyle {
             _ if javascript => StringStyle::JavaScript,
             "vue" | "svelte" => StringStyle::Component,
             "cs" => StringStyle::CSharp,
+            "cc" | "cpp" | "cxx" | "hh" | "hpp" | "h" | "mm" => StringStyle::Cpp,
             "go" => StringStyle::Go,
             "dart" => StringStyle::Dart,
             "java" => StringStyle::Java,
@@ -776,6 +778,7 @@ enum MultilineQuote {
     JsString(char),
     CSharpVerbatim { interpolated: bool },
     CSharpRaw { quotes: usize, dollars: usize },
+    CppRaw(String),
     GoRaw,
     Dart { quote: char, raw: bool },
     Java,
@@ -803,6 +806,22 @@ impl MultilineQuote {
                 quotes: rest.len() - rest.trim_start_matches('"').len(),
                 dollars: prefix.len() - prefix.trim_end_matches('$').len(),
             }),
+            StringStyle::Cpp if quote == '"' && prefix.ends_with('R') => {
+                let token = prefix.rsplit(|c| !word(c)).next()?;
+                if !matches!(token, "R" | "u8R" | "uR" | "UR" | "LR") {
+                    return None;
+                }
+                // A raw delimiter contains at most 16 basic source characters.
+                let delimiter = rest[1..].bytes().take(17).position(|b| b == b'(')?;
+                let tag = rest.get(1..=delimiter)?;
+                if !tag
+                    .bytes()
+                    .all(|b| b.is_ascii_graphic() && !matches!(b, b')' | b'\\'))
+                {
+                    return None;
+                }
+                Some(Self::CppRaw(format!("{tag}\"")))
+            }
             StringStyle::Go if quote == '`' => Some(Self::GoRaw),
             StringStyle::Java if rest.trim_end() == "\"\"\"" => Some(Self::Java),
             StringStyle::Kotlin if rest.starts_with("\"\"\"") => Some(Self::Kotlin),
@@ -854,6 +873,21 @@ impl MultilineQuote {
                 | Self::Java
         );
         let (quote, suffix, count) = match self {
+            Self::CppRaw(ref end) => {
+                while let Some((_, ch)) = chars.next() {
+                    if ch == ')'
+                        && chars
+                            .clone()
+                            .map(|(_, c)| c)
+                            .take(end.len())
+                            .eq(end.chars())
+                    {
+                        chars.nth(end.len() - 1);
+                        return None;
+                    }
+                }
+                return Some(self);
+            }
             Self::Template | Self::GoRaw => ('`', '`', 0),
             Self::JsString(quote) => (quote, quote, 0),
             Self::Dart { quote, .. } => (quote, quote, 2),
@@ -2143,6 +2177,29 @@ mod tests {
             .direct_calls();
         let patch = "+++ b/app.ts\n@@ -2,2 +2,4 @@\n `\n+retry(1) ${render()}\n+parse(value)\n `";
         assert!(super::plan(patch, &DirectCalls::from([("app.ts".into(), calls)]), &[]).is_empty());
+    }
+
+    #[test]
+    fn cpp_raw_strings_close_only_at_the_matching_delimiter() {
+        let patch = r#"+++ b/main.cpp
+@@ -1,3 +1,4 @@
+ auto paths = R"globs(
+ src/*.cpp
+ )globs";
++return retry(parse(data));"#;
+        let checks = names(patch);
+        assert!(checks.contains(&"recovery") && checks.contains(&"boundaries"));
+        for prefix in ["R", "u8R", "uR", "UR", "LR"] {
+            let mut mask = CodeMask::new("lib.hpp");
+            mask.line(&format!(r#"auto paths = {prefix}"data("#));
+            assert!(mask.line(r#")dat" retry(1); /*"#).code.is_empty());
+            assert_eq!(mask.line(r#"))data"; run();"#).code, "; run();");
+            assert_eq!(mask.line(r#"R"(x)"; next();"#).code, "R_; next();");
+            assert!(mask
+                .line(r#"labelR"(abc"; next();"#)
+                .code
+                .contains("next()"));
+        }
     }
 
     #[test]
