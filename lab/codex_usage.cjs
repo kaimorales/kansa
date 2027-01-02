@@ -41,13 +41,16 @@ async function usage(file) {
   let taskHasTurnId = false;
   let taskCounted = false;
   let complete = false;
-  let provisionalId, pendingStart, replayThrough, priorComplete;
+  let provisionalId, pendingStart, replayThrough;
+  let priorCompletes = [];
   let corrupt = false;
   let meta = null;
   let metaCorrupt = false;
   // A bad source prevents certification but a consistent ID still identifies copies.
   const sessionIds = new Set();
   const closedTurns = new Set();
+  const covers = (a, b) => a.every((n, i) => n >= b[i]) && a[0] - a[1] >= b[0] - b[1];
+  const closedBefore = exclude => new Set([...closedTurns].filter(id => id !== exclude));
   const revokeUsage = () => {
     // Any counter that invalidates a closed turn requires a fresh start
     // or turn ID. A context refresh alone cannot certify the new usage.
@@ -65,16 +68,20 @@ async function usage(file) {
     // An untagged start resets the baseline, but the next tagged start
     // can still identify the provisional task until new work is observed.
     replayThrough = undefined;
-    priorComplete = undefined;
+    priorCompletes = [];
     const prior = pendingStart;
     pendingStart = undefined;
     if (fromTaskStart && id === undefined) {
       if (provisionalId !== undefined) {
         pendingStart = { id: provisionalId, requiresId: true };
-      } else if (turnOpen && turnId === undefined && taskCounted && prior?.at && !prior.end) {
+      } else if (turnOpen && taskCounted && prior?.at && !prior.end &&
+                 (turnId === undefined || (prior.foreign && !taskHasTurnId))) {
         // Another anonymous start is also a replay if the earlier
-        // snapshot covers all work up to this newer boundary.
-        pendingStart = { ...prior, at: prev };
+        // snapshot covers all work up to this newer boundary. If only
+        // a foreign counter arrived since the previous start, the
+        // displaced turn never earned new credit and keeps its boundary.
+        const keepBoundary = prior.foreign && covers(prior.foreign, prev);
+        pendingStart = { ...prior, at: keepBoundary ? prior.at : prev };
       } else if (turnOpen && typeof turnId === "string" && taskCounted) {
         // If the increase belongs to an older turn, the start was a
         // repeat. Preserve both the identity and how it was established.
@@ -106,6 +113,10 @@ async function usage(file) {
       // task. Keep both interpretations until a counter resolves it.
       if (!turnOpen && complete) {
         const prior = pendingStart;
+        const savedCompletes = [
+          ...priorCompletes,
+          { id: completedId, base: turnBase, at: prev, closedBefore: closedBefore(completedId) },
+        ];
         // Keep the anonymous path live without losing a pending rejection
         // or a follow-up that never advanced beyond its own start.
         if (prior.refresh) {
@@ -116,6 +127,7 @@ async function usage(file) {
           }
         }
         openNewTurn(undefined, false);
+        priorCompletes = savedCompletes;
         pendingStart = prior;
         pendingStart.refresh ??= prev;
       } else {
@@ -137,12 +149,15 @@ async function usage(file) {
     // evidence of a new turn. Preserve both ID and completion policy.
     if (!isContext && turnOpen && !taskCounted && id === undefined && !pendingStart?.end) return;
     if (!isContext || !turnOpen) {
-      const savedComplete =
+      const savedCompletes =
         isContext && !turnOpen && complete && id === undefined && !pendingStart
-          ? { id: completedId, base: turnBase, at: prev }
-          : undefined;
+          ? [
+              ...priorCompletes,
+              { id: completedId, base: turnBase, at: prev, closedBefore: closedBefore(completedId) },
+            ]
+          : [];
       openNewTurn(id, !isContext);
-      priorComplete = savedComplete;
+      priorCompletes = savedCompletes;
       return;
     }
     if (id === undefined) {
@@ -325,7 +340,6 @@ async function usage(file) {
       const raw = payload.info?.total_token_usage;
       const counts = raw ? [raw.input_tokens, raw.cached_input_tokens, raw.output_tokens] : null;
       const valid = counts && counts.every(n => Number.isSafeInteger(n) && n >= 0) && counts[1] <= counts[0];
-      const covers = (a, b) => a.every((n, i) => n >= b[i]) && a[0] - a[1] >= b[0] - b[1];
       // If a late snapshot accounts for all usage seen at the first
       // tagged start, that start belongs to the open turn. Keep any
       // subsequent increase, but require the matching completion.
@@ -382,22 +396,38 @@ async function usage(file) {
       // Only an exact repeat is inert. New usage still needs a completion.
       if ((complete || provisionalId !== undefined) && id === undefined && valid && prev &&
           counts.every((n, i) => n === prev[i])) continue;
+      // A delayed snapshot from a turn already closed before an untagged
+      // refresh chain invalidates that chain even if it advances prev.
+      if (
+        valid &&
+        wasClosed &&
+        id !== completedId &&
+        priorCompletes.some(
+          p => p.closedBefore.has(id) && covers(counts, p.base) && covers(counts, p.at)
+        )
+      ) {
+        turnId = null;
+        turnOpen = false;
+        complete = false;
+        taskCounted = false;
+        taskHasTurnId = false;
+        completedId = undefined;
+        provisionalId = undefined;
+        priorCompletes = [];
+        if (!prev || covers(counts, prev)) {
+          prev = counts;
+          totals = counts;
+          turnBase = counts;
+        } else if (!covers(prev, counts)) {
+          corrupt = true;
+          totals = undefined;
+        }
+        continue;
+      }
       // A delayed snapshot from an earlier turn raises the baseline even
       // if its untagged copy arrived first. A replay of the completed
       // turn's own counters cannot revoke that turn's credit.
       if (valid && prev && wasClosed && covers(prev, counts)) {
-        if (
-          priorComplete &&
-          id !== priorComplete.id &&
-          covers(counts, priorComplete.base) &&
-          covers(counts, priorComplete.at)
-        ) {
-          turnId = null;
-          complete = false;
-          taskCounted = false;
-          priorComplete = undefined;
-          continue;
-        }
         if ((turnOpen || complete || provisionalId !== undefined) && id !== completedId && covers(counts, turnBase)) {
           turnBase = counts;
           if (covers(counts, prev)) revokeUsage();

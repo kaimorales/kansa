@@ -343,6 +343,18 @@ class SessionTests(unittest.TestCase):
         for order in (with_damaged, with_damaged[::-1]):
             observed = sorted(row[1] for row in _observed_sessions(order))
             self.assertEqual(observed, [50, 110, 120])
+        # Two named IDs jointly cover compatible and conflicting roles without inventing a third.
+        peer_rows = [[*r[:6], "y", *r[7:]] for r in (review, compact, memory)]
+        both = [*rows, *peer_rows]
+        for order in (both, both[::-1]):
+            observed = sorted(row[1] for row in _observed_sessions(order))
+            self.assertEqual(observed, [100, 100])
+        # A damaged session must not be forced to absorb a role another recorded ID can cover.
+        damaged_z = ["model", 50, 2, 4, True, None, "z", None, None, None]
+        shared_with_z = [*rows, *peer_rows[:2], damaged_z]
+        for order in (shared_with_z, shared_with_z[::-1]):
+            observed = sorted(row[1] for row in _observed_sessions(order))
+            self.assertEqual(observed, [50, 100, 100])
 
     def test_unique_recorded_updates_cover_shared_child_snapshots(self):
         from itertools import permutations
@@ -1114,6 +1126,24 @@ class SessionTests(unittest.TestCase):
                   refresh, end_b, tokens(105, turn_id="a")], True),
                 ([tokens(100), closed, begin_b, tokens(105), end_b, refresh,
                   tokens(105, turn_id="a"), tokens(110), finish], False),
+                ([tokens(100), closed, begin_b, tokens(105), end_b, refresh,
+                  tokens(106, turn_id="a"), tokens(110), finish], False),
+                ([tokens(100), closed, begin_b, tokens(105), end_b, refresh,
+                  tokens(105, turn_id="a"), start, tokens(110), finish], True),
+                ([tokens(100), closed, refresh, tokens(110, turn_id="b"), end_b,
+                  tokens(110, turn_id="b")], True),
+                ([tokens(100), closed, begin_b, tokens(105), end_b, refresh,
+                  tokens(110), finish, refresh, tokens(115), finish,
+                  tokens(105, turn_id="a")], False),
+                ([tokens(100), closed, begin_b, tokens(105), start, tokens(110), end_b,
+                  refresh, tokens(115), finish, refresh, tokens(120), finish,
+                  tokens(105, turn_id="a"), tokens(115, turn_id="b")], False),
+                ([tokens(100), closed, begin_b, tokens(105), start,
+                  tokens(110, turn_id="c"), start, tokens(115), finish,
+                  tokens(105, turn_id="a")], False),
+                ([tokens(100), closed, begin_b, tokens(105), start,
+                  tokens(110, turn_id="c"), tokens(115), start, tokens(120), finish,
+                  tokens(105, turn_id="a")], True),
                 ([tokens(100), start, tokens(105, turn_id="b"), begin_b, start,
                   tokens(110), closed, tokens(105, turn_id="b")], False),
                 ([tokens(100), closed, context_b, tokens(105), start, tokens(110), finish,

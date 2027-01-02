@@ -338,8 +338,24 @@ def _match_component(candidates: dict, parents, find_conflict) -> tuple[set, dic
     return matched, forced
 
 
-def _match_sessions(candidates: dict, parents=None, depths=None, recorded=None) -> tuple[set, dict]:
+def _match_sessions(
+    candidates: dict, parents=None, depths=None, recorded=None,
+    snapshots=None, measured=None, updated=(),
+) -> tuple[set, dict]:
     def find_conflict(owners):
+        if snapshots is not None and measured is not None:
+            by_key = {}
+            for slot, group in owners.items():
+                by_key.setdefault(slot[:2], []).append((group, slot))
+            for key, assigned in by_key.items():
+                if len(assigned) <= 1 and key not in updated:
+                    continue
+                if _cumulative_snapshot([*snapshots[key], *(measured[g] for g, _ in assigned)]) is None:
+                    for i, first in enumerate(assigned):
+                        for second in assigned[i + 1:]:
+                            if _cumulative_snapshot([*snapshots[key], measured[first[0]], measured[second[0]]]) is None:
+                                return [first, second]
+                    return assigned
         # Exact copies occupy a slot but introduce no new constraints.
         # In particular, a fork depth derived from its parent is not an
         # independent declaration about an ID with conflicting records.
@@ -598,23 +614,6 @@ def _observed_sessions(sessions: list):
         (g for g, row in measured.items() if row is not None and not covered(g, row)),
         key=evidence, reverse=True,
     )
-    def compatible_subset(key, roles):
-        best = []
-        best_score = None
-        for anchor in roles:
-            if _cumulative_snapshot([*snapshots[key], measured[anchor]]) is None:
-                continue
-            top = _token_counters(measured[anchor])
-            subset = [
-                g for g in roles
-                if all(a <= b for a, b in zip(_token_counters(measured[g]), top))
-            ]
-            if len(subset) > 1:
-                score = (len(subset), evidence(anchor))
-                if best_score is None or score > best_score:
-                    best, best_score = subset, score
-        return best
-
     # Apply unambiguous recorded-role updates before assigning any
     # shared copies. A later total can also cover a different role
     # recorded for the same ID, even when several IDs share that role.
@@ -625,10 +624,6 @@ def _observed_sessions(sessions: list):
             updates.setdefault(candidates[group][0], []).append(group)
     for key, roles in updates.items():
         latest = _cumulative_snapshot([*snapshots[key], *(measured[g] for g in roles)])
-        if latest is None and len(roles) > 1:
-            subset = compatible_subset(key, roles)
-            if subset:
-                latest = _cumulative_snapshot([*snapshots[key], *(measured[g] for g in subset)])
         if latest is not None:
             snapshots[key].append(latest)
             counters[key].add(_token_counters(latest))
@@ -637,27 +632,19 @@ def _observed_sessions(sessions: list):
     # A damaged ID can explain only one inferred role. An ID already
     # recorded in several roles can explain compatible updates when one
     # actual snapshot covers those counters, leaving incomparable updates
-    # separate. Give each compatible role a matching slot on that ID.
+    # to other IDs or separate sessions during joint matching.
     recorded = {}
     for group in groups:
         for identity in named.get(group, ()):
             recorded.setdefault((identity, group[0]), []).append(group)
-    shared = {}
-    for key, roles in recorded.items():
-        if len(roles) > 1:
-            subset = compatible_subset(key, roles)
-            if subset:
-                shared[key] = set(subset)
     slots = {
         g: [
-            (*key, g) if key in shared and g in shared[key] else key
+            (*key, g) if len(recorded.get(key, ())) > 1 and key[0] in named.get(g, ()) else key
             for key in candidates[g]
-            if (key not in shared or g in shared[key])
-            and (key not in updated or _cumulative_snapshot([*snapshots[key], measured[g]]) is not None)
         ]
         for g in groups
     }
-    matched, forced = _match_sessions(slots, parents, depths, named)
+    matched, forced = _match_sessions(slots, parents, depths, named, snapshots, measured, updated)
     for group, slot in forced.items():
         snapshots[slot[:2]].extend(anonymous[group])
     # Recheck coverage only after all updates to each ID are in place.
