@@ -695,8 +695,8 @@ fn find_siblings(
             for &name in &source.edited {
                 if let Some(&sib_line) = other_defs.get(name) {
                     count += 1;
-                    line = line.min(sib_line);
                     if names.len() < 4 {
+                        line = line.min(sib_line);
                         names.push(name.to_owned());
                     }
                 }
@@ -2047,6 +2047,23 @@ mod tests {
             diff,
             Instant::now(),
         )
+    }
+
+    #[test]
+    fn sibling_anchor_identifies_a_displayed_method_even_when_names_are_capped() {
+        let old = ["writeData", "connect", "decode", "encode", "query"]
+            .map(|name| format!("function {name}() {{ return 1; }}"))
+            .join("\n");
+        let head = old.replace("return 1", "return 2");
+        let diff = DiffMap::parse(&format!(
+            "--- a/client.js\n+++ b/client.js\n@@ -1,5 +1,5 @@\n-{}\n+{}",
+            old.replace('\n', "\n-"),
+            head.replace('\n', "\n+")
+        ));
+        let leads = sibling_leads("js", Some(&old), &head, &old, &diff);
+        assert_eq!(leads.len(), 1);
+        assert_eq!(leads[0].shared, ["connect", "decode", "encode", "query"]);
+        assert_eq!(leads[0].line, 2);
     }
 
     #[test]
