@@ -240,8 +240,8 @@ pub(crate) fn production(path: &str) -> bool {
     ];
     const SOURCE: &[&str] = &[
         "rs", "go", "py", "pyw", "ts", "mts", "cts", "js", "tsx", "jsx", "mjs", "cjs", "vue",
-        "svelte", "css", "scss", "html", "rb", "php", "java", "kt", "swift", "cs", "c", "h", "cpp",
-        "hpp", "dart", "sql", "ex", "scala",
+        "svelte", "css", "scss", "html", "htm", "rb", "php", "java", "kt", "swift", "cs", "c", "h",
+        "cpp", "hpp", "dart", "sql", "ex", "scala",
     ];
     SOURCE.contains(&ext)
         && !name
@@ -298,6 +298,7 @@ struct CommentStyle {
     jsx: bool,
     tsx: bool,
     svelte: bool,
+    html: bool,
     hash: HashComments,
     line_slash: bool,
     blocks: BlockComments,
@@ -315,7 +316,8 @@ fn comment_style(path: &str) -> CommentStyle {
     );
     let (hash, line_slash, blocks) = match ext {
         "sql" => (Sql, false, Flat),
-        "html" | "htm" | "xml" | "svg" => (Never, false, None),
+        "xml" | "svg" => (Never, false, None),
+        "html" | "htm" => (Never, false, Flat),
         "php" => (Always, true, Flat),
         "rs" | "kt" | "kts" | "swift" | "scala" | "dart" => (Never, true, Nested),
         "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "m" | "mm" | "java" | "go" | "cs"
@@ -335,12 +337,14 @@ fn comment_style(path: &str) -> CommentStyle {
         jsx: matches!(ext, "js" | "jsx" | "tsx" | "mjs" | "cjs"),
         tsx: ext == "tsx",
         svelte: ext == "svelte",
+        html: matches!(ext, "html" | "htm"),
         hash,
         line_slash,
         blocks,
         strings: match ext {
             _ if javascript => StringStyle::JavaScript,
             "vue" | "svelte" => StringStyle::Component,
+            "html" | "htm" => StringStyle::ComponentText,
             "css" | "scss" => StringStyle::Css,
             "c" | "m" => StringStyle::C,
             "cs" => StringStyle::CSharp,
@@ -546,6 +550,13 @@ fn js_ends_value(code: &str) -> bool {
         && (head.ends_with('.') || !matches!(word, "break" | "continue"))
 }
 
+fn starts_tag(rest: &str, name: &str) -> bool {
+    rest.get(..name.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(name))
+        && (rest.len() == name.len()
+            || rest[name.len()..].starts_with(|c: char| c == '>' || c.is_whitespace()))
+}
+
 impl StringStyle {
     fn javascript(&self) -> bool {
         matches!(
@@ -600,12 +611,7 @@ impl StringStyle {
         use StringStyle::{
             Component, ComponentScript, ComponentStyle, ComponentTag, ComponentText,
         };
-        let tag = |name: &str| {
-            rest.get(..name.len())
-                .is_some_and(|s| s.eq_ignore_ascii_case(name))
-                && (rest.len() == name.len()
-                    || rest[name.len()..].starts_with(|c: char| c == '>' || c.is_whitespace()))
-        };
+        let tag = |name| starts_tag(rest, name);
         *self = match self {
             Component | ComponentText if tag("<script") => ComponentScript,
             Component | ComponentText if tag("<style") => ComponentStyle,
@@ -1413,10 +1419,13 @@ impl CodeMask {
     }
 
     fn after_gap(path: &str) -> Self {
-        Self {
-            missing_template_opener: true,
-            ..Self::new(path)
+        let mut mask = Self::new(path);
+        mask.missing_template_opener = true;
+        if mask.style.html {
+            // A hunk without its prefix can begin inside a script.
+            mask.style.strings = StringStyle::Component;
         }
+        mask
     }
 
     pub(crate) fn has_block_comments(&self) -> bool {
@@ -1567,6 +1576,8 @@ impl CodeMask {
         let trimmed = text.trim_start();
         // Only real openers persist across lines, not a guessed continuation at a hunk edge.
         let mut continuation = block_slash
+            // A leading '*' can be a CSS universal selector.
+            && !(self.style.html && self.style.strings == StringStyle::ComponentStyle)
             && !matches!(
                 self.style.strings,
                 StringStyle::ComponentText
@@ -1604,6 +1615,18 @@ impl CodeMask {
         let mut after_jsx = false;
         while let Some((i, c)) = chars.next() {
             let rest = &text[i..];
+            // HTML end tags terminate embedded data even inside a comment.
+            if self.depth > 0
+                && self.style.html
+                && c == '<'
+                && match self.style.strings {
+                    StringStyle::ComponentScript => starts_tag(rest, "</script"),
+                    StringStyle::ComponentStyle => starts_tag(rest, "</style"),
+                    _ => false,
+                }
+            {
+                self.depth = 0;
+            }
             if self.depth > 0 {
                 if rest.starts_with("*/") {
                     self.depth -= 1;
@@ -1641,7 +1664,9 @@ impl CodeMask {
                 let tag = if c == '<' {
                     self.style.strings.component_tag(rest, start.is_none())
                 } else {
-                    self.style.strings.component_brace(rest, self.style.svelte);
+                    if !self.style.html {
+                        self.style.strings.component_brace(rest, self.style.svelte);
+                    }
                     None
                 };
                 if tag.is_some() || javascript != self.style.strings.javascript() {
@@ -1764,7 +1789,19 @@ impl CodeMask {
                     break;
                 }
             }
-            if !slash_text && self.style.line_slash && rest.starts_with("//") {
+            if !slash_text
+                && (self.style.line_slash || (self.style.html && javascript))
+                && rest.starts_with("//")
+            {
+                // HTML ends script data even in a JS line comment. Leave
+                // the closing tag for the normal transition to markup.
+                if self.style.html {
+                    while chars
+                        .next_if(|(pos, c)| *c != '<' || !starts_tag(&text[*pos..], "</script"))
+                        .is_some()
+                    {}
+                    continue;
+                }
                 self.spliced_comment =
                     matches!(self.style.strings, StringStyle::C | StringStyle::Cpp)
                         && text.ends_with('\\');
@@ -2434,6 +2471,72 @@ mod tests {
 
     fn names(diff: &str) -> Vec<&'static str> {
         plan(diff).into_iter().map(|t| t.name).collect()
+    }
+
+    #[test]
+    fn html_scripts_and_styles_apply_local_comment_rules() {
+        for path in ["index.html", "index.htm"] {
+            let patch = |tag: &str, line: &str| {
+                format!("+++ b/{path}\n@@ -1,2 +1,3 @@\n <{tag}>\n+{line}\n </{tag}>")
+            };
+            for line in ["// retry(parse(raw));", "/* retry(parse(raw)); */"] {
+                assert!(plan(&patch("script", line)).is_empty(), "{path} {line}");
+            }
+            let checks = names(&patch("script", "retry(parse(raw)); // real"));
+            assert!(
+                checks.contains(&"recovery") && checks.contains(&"boundaries"),
+                "{path}"
+            );
+            assert!(plan(&patch("style", "/* .box { position: fixed; } */")).is_empty());
+            let style = ".box { background: url(https://cdn/logo); position: fixed; }";
+            assert!(names(&patch("style", style)).contains(&"navigation"));
+            assert_eq!(
+                names(&patch("style", "* { position: fixed; }")),
+                ["navigation"]
+            );
+
+            let source = "<!doctype html>\n<SCRIPT type='module'>\n/*\nretry(parse(fake));\n*/\nretry(parse(raw));\n</script>";
+            let diff = format!(
+                "+++ b/{path}\n@@ -4 +4,3 @@\n+retry(parse(fake));\n */\n+retry(parse(raw));"
+            );
+            let tasks =
+                super::plan_with_source(&diff, &DirectCalls::new(), &[], |_| Some(source.into()));
+            assert_eq!(tasks.len(), 2, "{path}: {tasks:?}");
+            assert!(
+                tasks.iter().all(|t| t.brief.contains(&format!("{path}:6"))),
+                "{tasks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn html_markup_does_not_enter_script_comments_or_template_expressions() {
+        let mut mask = CodeMask::new("index.html");
+        let markup = "<a href=https://example.com/path>src/*.js {{retry(parse(fake))}}</a>";
+        assert_eq!(
+            mask.line(markup).code,
+            "<a href=https://example.com/path></a>"
+        );
+        assert!(mask
+            .line("<!-- <script>retry(parse(fake))</script> -->")
+            .code
+            .is_empty());
+        assert_eq!(
+            mask.line("<script>const glob = /[/*]/; run();</script>")
+                .code,
+            "const glob = _; run();"
+        );
+        for hidden in [
+            "<script>// hidden()</script>",
+            "<script>/* hidden()</SCRIPT>",
+            "<style>/* hidden()</style>",
+        ] {
+            let line = format!("{hidden} <script>real()</script>");
+            let masked = mask.line(&line);
+            assert_eq!(masked.code, "real()", "{line}");
+            assert_eq!(masked.source_offset(0), line.find("real").unwrap());
+        }
+        assert!(mask.line("retry(parse(fake))").code.is_empty());
     }
 
     #[test]
