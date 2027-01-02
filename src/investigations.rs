@@ -319,13 +319,11 @@ fn comment_style(path: &str) -> CommentStyle {
     let (hash, line_slash, blocks) = match ext {
         "sql" => (Sql, false, Nested),
         "xml" | "svg" => (Never, false, None),
-        "html" | "htm" => (Never, false, Flat),
+        "html" | "htm" | "css" => (Never, false, Flat),
         "php" => (Always, true, Flat),
         "rs" | "kt" | "kts" | "swift" | "scala" | "dart" => (Never, true, Nested),
         "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "m" | "mm" | "java" | "go" | "cs"
-        | "zig" | "v" | "groovy" | "gradle" | "css" | "scss" | "less" | "proto" => {
-            (Never, true, Flat)
-        }
+        | "zig" | "v" | "groovy" | "gradle" | "scss" | "less" | "proto" => (Never, true, Flat),
         _ if javascript => (Never, true, Flat),
         "py" | "pyi" | "pyw" | "rb" | "ex" | "exs" | "sh" | "bash" | "zsh" | "yaml" | "yml"
         | "mk" | "dockerfile" => (Always, false, None),
@@ -552,6 +550,36 @@ fn js_ends_value(code: &str) -> bool {
         && (head.ends_with('.') || !matches!(word, "break" | "continue"))
 }
 
+// Keep URL text for statement comparison, but never scan the slashes
+// in an unquoted CSS URL as comments or the URL as a function call.
+fn css_url_len(prefix: &str, rest: &str) -> Option<usize> {
+    if !rest.get(..4)?.eq_ignore_ascii_case("url(")
+        || prefix.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return None;
+    }
+    let body = rest[4..].trim_start();
+    let mut chars = body.char_indices();
+    let mut quote = body.chars().next().filter(|c| matches!(c, '\'' | '"'));
+    if quote.is_some() {
+        chars.next();
+    }
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' {
+            chars.next()?;
+        } else if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() {
+            match c {
+                ')' => return Some(rest.len() - body.len() + i + 1),
+                '(' | '\'' | '"' => return None,
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 fn starts_tag(rest: &str, name: &str) -> bool {
     rest.get(..name.len())
         .is_some_and(|s| s.eq_ignore_ascii_case(name))
@@ -560,6 +588,10 @@ fn starts_tag(rest: &str, name: &str) -> bool {
 }
 
 impl StringStyle {
+    fn stylesheet(&self) -> bool {
+        matches!(self, Self::Css | Self::ComponentStyle)
+    }
+
     fn javascript(&self) -> bool {
         matches!(
             self,
@@ -1626,7 +1658,7 @@ impl CodeMask {
             // Only guess a comment when the hunk's prefix was unavailable.
             && (self.style.strings != StringStyle::Sql || self.missing_sql_opener)
             // A leading '*' can be a CSS universal selector.
-            && !(self.style.html && self.style.strings == StringStyle::ComponentStyle)
+            && (!self.style.strings.stylesheet() || trimmed.starts_with("*/"))
             && !matches!(
                 self.style.strings,
                 StringStyle::ComponentText
@@ -1830,10 +1862,7 @@ impl CodeMask {
                     self.style.tsx,
                     code.is_empty() && self.js_after_value,
                 );
-            let stylesheet = matches!(
-                self.style.strings,
-                StringStyle::Css | StringStyle::ComponentStyle
-            );
+            let stylesheet = self.style.strings.stylesheet();
             let slash_text = markup || self.style.strings == StringStyle::ComponentTag;
             if !slash_text && block_slash && rest.starts_with("/*") && !escaped(&text[..i]) {
                 self.depth = 1;
@@ -1915,6 +1944,15 @@ impl CodeMask {
                 clean.push(' ');
                 code.push(' ');
                 continue;
+            }
+            if stylesheet && matches!(c, 'u' | 'U') {
+                if let Some(len) = css_url_len(&text[..i], rest) {
+                    literal_starts.push(clean.len());
+                    clean.push_str(&rest[..len]);
+                    code.push('_');
+                    while chars.next_if(|(pos, _)| *pos < i + len).is_some() {}
+                    continue;
+                }
             }
             if c == '#' {
                 match self.style.hash {
@@ -4541,6 +4579,74 @@ mod tests {
                 "--- a/main.ts\n+++ b/main.ts\n@@ -1 +1 @@\n-return {{ total: {old} }};\n+return {{ total: /* units */ {new} }};"
             );
             assert!(names(&diff).contains(&"contracts"), "{diff}");
+        }
+    }
+
+    #[test]
+    fn stylesheet_urls_do_not_hide_later_declarations() {
+        for path in [
+            "main.css",
+            "main.scss",
+            "App.vue",
+            "App.svelte",
+            "index.html",
+        ] {
+            let (open, close) = if path.starts_with("main.") {
+                ("", "")
+            } else {
+                ("<style>", "</style>")
+            };
+            for url in [
+                "url(https://cdn/logo)",
+                "URL(//cdn/logo)",
+                r"url(https://cdn/a\)b)",
+                "url( https://cdn/café/*.png )",
+                r#"url("https://cdn/fi(le).png")"#,
+            ] {
+                let rule = |value| {
+                    format!("{open}.box {{ background: {url}; position: {value}; }}{close}")
+                };
+                let patch = format!(
+                    "--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-{}\n+{}",
+                    rule("static"),
+                    rule("fixed")
+                );
+                assert_eq!(names(&patch), ["navigation"], "{patch}");
+                let source = rule("fixed");
+                let line = code_only_for(&source, path);
+                assert_eq!(
+                    line.source_offset(line.code.find("fixed").unwrap()),
+                    source.find("fixed").unwrap()
+                );
+            }
+        }
+        assert!(plan("+++ b/main.scss\n@@ -0,0 +1 @@\n+// position: fixed;").is_empty());
+    }
+
+    #[test]
+    fn universal_selectors_are_not_comment_continuations() {
+        for path in [
+            "main.css",
+            "main.scss",
+            "App.vue",
+            "App.svelte",
+            "index.html",
+        ] {
+            for rule in ["* { position: fixed; }", "* > .panel { z-index: 999; }"] {
+                let patch = if path.starts_with("main.") {
+                    format!("+++ b/{path}\n@@ -0,0 +1 @@\n+{rule}")
+                } else {
+                    format!("+++ b/{path}\n@@ -1,2 +1,3 @@\n <style>\n+{rule}\n </style>")
+                };
+                assert_eq!(names(&patch), ["navigation"], "{patch}");
+                let mut mask = CodeMask::new(path);
+                if !path.starts_with("main.") {
+                    mask.line("<style>");
+                }
+                mask.line("/* example");
+                assert!(mask.line(rule).code.is_empty());
+                assert_eq!(mask.line(&format!("*/ {rule}")).code, rule);
+            }
         }
     }
 
