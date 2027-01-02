@@ -208,7 +208,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v25:{}:{}", self.grammar, self.oid)
+        format!("v26:{}:{}", self.grammar, self.oid)
     }
 }
 pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, usize)>>;
@@ -2393,6 +2393,36 @@ mod tests {
                 sibling_leads("js", Some(&old), &reordered, sibling, &DiffMap::default())
                     .is_empty()
             );
+        }
+    }
+
+    #[test]
+    fn python_sibling_edits_distinguish_conditional_branches() {
+        let sibling = "def connect(): pass\ndef query(): pass\n";
+        let branch = |number| {
+            format!("    def connect(): return {number}\n    def query(): return {number}\n")
+        };
+        for (first, second) in [
+            ("if use_native:", "else:"),
+            ("if use_native:", "if use_remote:"),
+            ("if use_native:", "elif use_remote:"),
+            ("if disabled: pass\nelif use_native:", "elif use_remote:"),
+            ("if disabled: pass\nelif use_native:", "else:"),
+        ] {
+            let source = |a, b| format!("{first}\n{}{second}\n{}", branch(a), branch(b));
+            let old = source(1, 2);
+            let leads =
+                |head: &str| sibling_leads("py", Some(&old), head, sibling, &DiffMap::default());
+            let swapped = leads(&source(2, 1));
+            assert_eq!(swapped.len(), 1, "{old}");
+            assert_eq!(swapped[0].shared, ["connect", "query"]);
+
+            let reordered = old.replace(
+                &branch(1),
+                "    def query(): return 1\n    flag = True\n    def connect(): return 1\n",
+            );
+            assert!(leads(&format!("# note\n{reordered}")).is_empty(), "{old}");
+            assert!(leads(&old.replacen("return 1", "return 3", 1)).is_empty());
         }
     }
 

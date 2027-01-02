@@ -56,7 +56,7 @@ pub struct Definition {
     pub callable: bool,
     pub nested: bool,
     pub test_only: bool,
-    /// Enclosing named scopes for comparing this file with its base revision.
+    /// Enclosing scopes for comparing this file with its base revision.
     pub owner_hash: u64,
     exported: bool,
     pub body_hash: u64,
@@ -454,13 +454,25 @@ fn introduces_owner(value: Node<'_>, source: &str) -> bool {
     matches!(value.kind(), "object" | "class")
 }
 
-// Fold only owner names into the path. Hashing a whole class would make
-// one changed method appear to change every other method in the class.
+// Fold only scope identifiers into the path. Hashing a whole class would
+// make one changed method appear to change every other method in the class.
 fn owner_scope(parent: u64, node: Node<'_>, source: &str) -> u64 {
     let extend = |scope, name| hash_bytes(scope, &syntax_hash(name, source, false).to_le_bytes());
     let field = |key| node.child_by_field_name(key);
     let owns_methods = |key| field(key).is_some_and(|value| introduces_owner(value, source));
     let name = match node.kind() {
+        // Python alternatives are children of the initial if. Extend its
+        // guard with each alternative's own kind and guard, never its suite.
+        "if_statement" | "elif_clause" if node.language().name() == Some("python") => {
+            let branch = hash_bytes(parent, node.kind().as_bytes());
+            return field("condition").map_or(branch, |guard| extend(branch, guard));
+        }
+        "else_clause"
+            if node.language().name() == Some("python")
+                && node.parent().is_some_and(|p| p.kind() == "if_statement") =>
+        {
+            return hash_bytes(parent, b"else_clause");
+        }
         "class"
         | "class_declaration"
         | "abstract_class_declaration"
