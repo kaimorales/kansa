@@ -317,7 +317,7 @@ fn comment_style(path: &str) -> CommentStyle {
         "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx"
     );
     let (hash, line_slash, blocks) = match ext {
-        "sql" => (Sql, false, Flat),
+        "sql" => (Sql, false, Nested),
         "xml" | "svg" => (Never, false, None),
         "html" | "htm" => (Never, false, Flat),
         "php" => (Always, true, Flat),
@@ -1410,6 +1410,7 @@ pub(crate) struct CodeMask {
     pending_return_method: bool,
     multiline: Option<MultilineQuote>,
     missing_template_opener: bool,
+    missing_sql_opener: bool,
     js_after_value: bool,
     js_after_keyword: bool,
     // Track whether closing delimiters permit a new statement or finish a value.
@@ -1434,6 +1435,7 @@ impl CodeMask {
             pending_return_method: false,
             multiline: None,
             missing_template_opener: false,
+            missing_sql_opener: false,
             js_after_value: false,
             js_after_keyword: false,
             js_statement_start: true,
@@ -1450,6 +1452,7 @@ impl CodeMask {
     fn after_gap(path: &str) -> Self {
         let mut mask = Self::new(path);
         mask.missing_template_opener = true;
+        mask.missing_sql_opener = mask.style.strings == StringStyle::Sql;
         if mask.style.html {
             // A hunk without its prefix can begin inside a script.
             mask.style.strings = StringStyle::Component;
@@ -1487,6 +1490,7 @@ impl CodeMask {
             && self.spliced_comment == other.spliced_comment
             && self.multiline == other.multiline
             && self.missing_template_opener == other.missing_template_opener
+            && self.missing_sql_opener == other.missing_sql_opener
             && self.js_after_value == other.js_after_value
             && self.js_after_keyword == other.js_after_keyword
             && self.js_statement_start == other.js_statement_start
@@ -1615,6 +1619,9 @@ impl CodeMask {
         }
         // Only real openers persist across lines, not a guessed continuation at a hunk edge.
         let mut continuation = block_slash
+            // In SQL a leading '*' can select columns or multiply operands.
+            // Only guess a comment when the hunk's prefix was unavailable.
+            && (self.style.strings != StringStyle::Sql || self.missing_sql_opener)
             // A leading '*' can be a CSS universal selector.
             && !(self.style.html && self.style.strings == StringStyle::ComponentStyle)
             && !matches!(
@@ -2048,6 +2055,10 @@ impl CodeMask {
             }
             let end = chars.peek().map_or(text.len(), |&(pos, _)| pos);
             clean.push_str(&text[i..end]);
+        }
+        if self.missing_sql_opener && !trimmed.is_empty() {
+            // Keep guessing only across consecutive comment-body lines.
+            self.missing_sql_opener = continuation;
         }
         if continuation {
             self.depth = 0;
@@ -4080,6 +4091,42 @@ mod tests {
         ] {
             assert_eq!(code_only_for(sql, "query.sql").code, sql);
         }
+    }
+
+    #[test]
+    fn sql_wildcards_preserve_literals_and_calls_after_a_known_prefix() {
+        let patch = "+++ b/query.sql\n@@ -1,3 +1,4 @@\n SELECT\n   * FROM notes WHERE body = $q$\n $q$;\n+SELECT ROUND(amount / 100) FROM totals;";
+        assert!(names(patch).contains(&"boundaries"));
+
+        let source = "SELECT\n  * FROM notes WHERE body = $q$\n$q$;\nSELECT ROUND(amount / 100) FROM totals;";
+        let patch = "+++ b/query.sql\n@@ -2,2 +2,3 @@\n   * FROM notes WHERE body = $q$\n $q$;\n+SELECT ROUND(amount / 100) FROM totals;";
+        let tasks =
+            super::plan_with_source(patch, &DirectCalls::new(), &[], |_| Some(source.into()));
+        assert!(tasks.iter().any(|task| task.name == "boundaries"));
+
+        let mut mask = CodeMask::after_gap("query.sql");
+        assert!(mask.line(" * retry(parse(fake))").code.is_empty());
+        assert!(mask.line(" * example */").code.is_empty());
+        assert_eq!(mask.line("  * FROM totals;").code, "* FROM totals;");
+        let mut mask = CodeMask::after_gap("query.sql");
+        mask.line("SELECT");
+        assert_eq!(mask.line("  *").code, "*");
+    }
+
+    #[test]
+    fn sql_nested_comments_hide_examples_until_the_outer_terminator() {
+        let patch =
+            "+++ b/query.sql\n@@ -0,0 +1 @@\n+/* outer /* inner */ SELECT retry(parse(fake)); */";
+        assert!(plan(patch).is_empty());
+        let mut mask = CodeMask::new("query.sql");
+        mask.line("/* outer /* inner");
+        assert!(mask.line("*/ SELECT retry(parse(fake));").code.is_empty());
+        let line = "*/ SELECT ROUND(amount / 100) FROM totals;";
+        let visible = mask.line(line);
+        assert_eq!(visible.code, &line[3..]);
+        assert_eq!(visible.column, 3);
+        assert_eq!(mask.line("SELECT '/*', $$/*$$;").code, "SELECT _, _;");
+        assert_eq!(mask.line("SELECT 1;").code, "SELECT 1;");
     }
 
     #[test]
