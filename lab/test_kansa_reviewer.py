@@ -257,6 +257,19 @@ class LocalTask:
 
 
 class SessionTests(unittest.TestCase):
+    def test_duplicate_recorded_roles_do_not_consume_inferred_identities(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        root = ["model", 100, 2, 4, True, True, "session", None, 0, "exec"]
+        fork = [*root[:5], False, "session", "parent", None, "exec"]
+        copies = [[*row[:6], None, *row[7:]] for row in (root, fork)]
+        for rows in permutations([root, fork, *copies]):
+            self.assertEqual([r[1] for r in _observed_sessions(rows)], [100])
+        later = ["model", 120, 2, 4, *copies[1][4:]]
+        for rows in permutations([root, fork, copies[0], later]):
+            self.assertEqual([r[1] for r in _observed_sessions(rows)], [120])
+
     def test_metadata_free_copies_do_not_add_same_model_usage(self):
         from lab.kansa_reviewer import _observed_sessions
 

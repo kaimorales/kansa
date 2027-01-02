@@ -403,7 +403,16 @@ def _observed_sessions(sessions: list):
         # A stable final key makes tied groups independent of file order.
         return exact, row[1] + row[3], row[1], row[2], repr(group)
 
-    groups = sorted((g for g in anonymous if measured[g] is not None), key=evidence, reverse=True)
+    # An identical copy of an explicitly recorded role needs no inference.
+    # One damaged session can have copies both with and without a parent.
+    recorded = {
+        (r[0], r[5], *r[7:], *r[1:4])
+        for copies in snapshots.values() for r in copies if r[5] is not None
+    }
+    groups = sorted(
+        (g for g, row in measured.items() if row is not None and (*g, *row[1:4]) not in recorded),
+        key=evidence, reverse=True,
+    )
     matched, forced = _match_sessions({g: candidates[g] for g in groups}, parents, depths)
     for group in groups:
         if group not in matched:
