@@ -295,12 +295,22 @@ def _observed_sessions(sessions: list):
         elif group in forced:
             snapshots[forced[group]].extend(anonymous[group])
 
+    # Conflicting counters cannot advance a named session, but a distinct
+    # role still rules out attributing a metadata-free copy to that session.
+    for group, row in measured.items():
+        if row is None and not candidates[group]:
+            snapshots[group, group[0]] = anonymous[group]
+
     # Without metadata a rollout could be a copy of any session of this
     # model. Only add it to a unique group, never as a second measurement.
     by_model = {}
     for key in snapshots:
         by_model.setdefault(key[1], []).append(key)
+    # Even a role with conflicting counters needs its own session.
+    roles = Counter(group[0] for group in anonymous)
     for model, rows in unidentified.items():
+        if roles[model] > 1:
+            continue
         keys = by_model.get(model, [])
         if not keys:
             snapshots[(None, model)] = rows

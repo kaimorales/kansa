@@ -512,6 +512,24 @@ class SessionTests(unittest.TestCase):
         for rows in permutations([damaged, root, review, conflicting]):
             self.assertEqual(list(_observed_sessions(rows)), [root])
 
+    def test_conflicting_anonymous_copies_still_distinguish_sessions(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        root = ["model", 100, 2, 4, True, True, "root", None, 0, "exec"]
+        review = ["model", 50, 0, 1, True, False, None, None, None, "review"]
+        conflict = ["model", 40, 10, *review[3:]]
+        unknown = ["model", 150, 10, 6, True, None, None, None, None, None]
+        for rows in permutations([root, review, conflict, unknown]):
+            self.assertEqual(list(_observed_sessions(rows)), [root])
+        # A damaged ID already covering a root cannot also cover a review.
+        damaged = ["model", 20, 0, 1, True, None, "x", None, None, None]
+        unnamed = [*root[:6], None, *root[7:]]
+        rows = [damaged, unnamed, review, conflict, unknown]
+        self.assertEqual(list(_observed_sessions(rows)), [unnamed])
+        # A single consistent identity can still advance from a later copy.
+        self.assertEqual(list(_observed_sessions([root, unknown])), [unknown])
+
     def test_standalone_kinds_distinguish_sessions_and_conflicting_metadata(self):
         from lab.kansa_reviewer import _observed_sessions
 
