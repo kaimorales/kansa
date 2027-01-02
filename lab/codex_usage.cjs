@@ -187,6 +187,10 @@ async function usage(file) {
       const counts = raw ? [raw.input_tokens, raw.cached_input_tokens, raw.output_tokens] : null;
       const valid = counts && counts.every(n => Number.isSafeInteger(n) && n >= 0) && counts[1] <= counts[0];
       const covers = (a, b) => a.every((n, i) => n >= b[i]) && a[0] - a[1] >= b[0] - b[1];
+      // Replaying the completed turn can repeat its untagged counters.
+      // Only an exact repeat is inert. New usage still needs a completion.
+      if (complete && !turnOpen && id === undefined && valid && prev &&
+          counts.every((n, i) => n === prev[i])) continue;
       // A delayed snapshot from an earlier turn raises the baseline even
       // if its untagged copy arrived first. A replay of the completed
       // turn's own counters cannot revoke that turn's credit.
