@@ -126,6 +126,44 @@ def _session_role(group):
     return root, parent, None if kind in ("exec", "thread_spawn") else kind
 
 
+def _single_parent_children(parents):
+    children = {}
+    for child, ids in parents.items():
+        if len(ids) == 1:
+            children.setdefault(next(iter(ids)), []).append(child)
+    return children
+
+
+def _contradictory_parents(parents):
+    """Find recorded parent sets that contradict unambiguous fork distances."""
+    multiple = {child for child, ids in parents.items() if len(ids) > 1}
+    if not multiple:
+        return set()
+
+    # Start a separate tree at each missing, root or ambiguous parent.
+    # Single-parent cycles have no root and cannot supply a relative depth.
+    children = _single_parent_children(parents)
+    pending = [name for name in children if len(parents.get(name, ())) != 1]
+    offsets = {name: (name, 0) for name in pending}
+    for name in pending:
+        root, level = offsets[name]
+        for child in children.get(name, ()):
+            offsets[child] = root, level + 1
+            pending.append(child)
+
+    # Parents in the same tree must be peers. Comparing only recorded
+    # paths keeps a proposed link from invalidating its own constraints.
+    rejected = set()
+    for child in multiple:
+        peers = {}
+        for parent in parents[child]:
+            root, level = offsets.get(parent, (parent, 0))
+            if root == child or peers.setdefault(root, level) != level:
+                rejected.add(child)
+                break
+    return rejected
+
+
 def _assignment_conflict(owners, parents, depths):
     """Find a set of inferred links that cannot all be true together."""
     if parents is None:
@@ -173,9 +211,12 @@ def _assignment_conflict(owners, parents, depths):
 
     # A known parent fixes its children's depths just as a known child
     # fixes its parent's. Only challenge links introduced by this matching.
+    rejected = _contradictory_parents(parents)
     adjacent = {}
     for child in sorted(links):
         for parent in sorted(links[child]):
+            if child in rejected and parent in parents[child]:
+                continue
             edge = (child, parent) if (child, parent) in proposals else None
             adjacent.setdefault(child, []).append((parent, -1, edge))
             adjacent.setdefault(parent, []).append((child, 1, edge))
@@ -344,10 +385,7 @@ def _parent_depths(sessions, parents, declared_depths):
     """Infer parent roles across models, including intervening forks without depth."""
     # A named fork inherits its depth from a recorded ancestor. Resolve
     # these edges first, before less reliable child or anonymous evidence.
-    children = {}
-    for child, ids in parents.items():
-        if len(ids) == 1:
-            children.setdefault(next(iter(ids)), []).append(child)
+    children = _single_parent_children(parents)
     fixed = dict(declared_depths)
     pending = list(fixed)
     for parent in pending:

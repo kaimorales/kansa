@@ -863,6 +863,39 @@ class SessionTests(unittest.TestCase):
         rows = [*family, leaf, a, b, first, other]
         self.assertCountEqual(list(_observed_sessions(rows)), rows[:-1])
 
+    def test_conflicting_parent_shortcuts_do_not_override_recorded_fork_distances(self):
+        from lab.kansa_reviewer import _observed_sessions
+
+        def record(name, parent, depth=None):
+            kind = "exec" if parent is None or depth is None else "thread_spawn"
+            return ["judge", 10, 0, 1, True, parent is None, name, parent, depth, kind]
+
+        chain = [record("r", None, 0), record("u", "r", 1), record("q", "v"), record("p", "q")]
+        for model, name, parent in [("m1", "v", "u"), ("m2", "a", "p")]:
+            chain.append([model, 50, 0, 1, True, None, name, None, None, None])
+            chain.append([model, 100, 0, 1, True, False, None, parent, None, "exec"])
+
+        # The two inferred links fit together only when the leaf is at
+        # depth six. A damaged child cannot make p and v peers.
+        for depth, expected in [(4, [50, 50, 100]), (6, [100, 100])]:
+            for name in ("w", "b"):
+                rows = [*chain, record("leaf", "a", depth), record(name, "p"), record(name, "v")]
+                for order in (rows, rows[::-1]):
+                    with self.subTest(depth=depth, name=name, first=order[0][6]):
+                        usage = [row[1] for row in _observed_sessions(order) if row[0] != "judge"]
+                        self.assertEqual(sorted(usage), expected)
+
+    def test_only_contradictory_recorded_parents_lose_their_depth_constraint(self):
+        from lab.kansa_reviewer import _contradictory_parents
+
+        parents = {
+            "p": {"root"}, "q": {"root"}, "child": {"p"},
+            "peers": {"p", "q"}, "unrelated": {"child", "other"},
+            "shortcut": {"p", "q", "child"},
+            "cycle": {"root", "descendant"}, "descendant": {"cycle"},
+        }
+        self.assertEqual(_contradictory_parents(parents), {"shortcut", "cycle"})
+
     def test_fixed_depth_and_inferred_parent_are_distinct_constraints(self):
         from lab.kansa_reviewer import _assignment_conflict
 
