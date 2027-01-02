@@ -208,7 +208,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v28:{}:{}", self.grammar, self.oid)
+        format!("v29:{}:{}", self.grammar, self.oid)
     }
 }
 pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, usize)>>;
@@ -545,7 +545,7 @@ fn sibling_names<'a>(name: &'a str, aliases: &'a [String]) -> impl Iterator<Item
 
 // Compare revisions by local binding and owner. Expand only unmatched
 // definitions into names that an independent implementation may share.
-type CallableHashes<'a> = BTreeMap<(&'a str, u64, u64), (usize, &'a [String])>;
+type CallableHashes<'a> = BTreeMap<(&'a str, u64, u64), (usize, u64, &'a [String])>;
 type Binding<'a> = (&'a str, u64);
 type EditedNames<'a> = BTreeMap<&'a str, BTreeSet<Binding<'a>>>;
 type SiblingNames<'a> = HashMap<&'a str, BTreeMap<Binding<'a>, (bool, u32)>>;
@@ -555,7 +555,9 @@ fn callable_hashes(facts: &Facts) -> CallableHashes<'_> {
     for d in &facts.definitions {
         if runtime_callable(d) {
             let key = (d.name.as_str(), d.owner_hash, d.body_hash);
-            let (count, _) = map.entry(key).or_insert_with(|| (0, facts.aliases(d)));
+            let (count, _, _) = map
+                .entry(key)
+                .or_insert_with(|| (0, d.binding_owner_hash, facts.aliases(d)));
             *count += 1;
         }
     }
@@ -564,13 +566,19 @@ fn callable_hashes(facts: &Facts) -> CallableHashes<'_> {
 
 fn changed_names<'a>(side: &CallableHashes<'a>, other: &CallableHashes<'_>) -> EditedNames<'a> {
     let mut edited = EditedNames::new();
-    for (key, &(count, aliases)) in side {
-        if other.get(key).is_some_and(|&(copies, _)| copies >= count) {
+    for (key, &(count, binding_owner, aliases)) in side {
+        if other
+            .get(key)
+            .is_some_and(|&(copies, _, _)| copies >= count)
+        {
             continue;
         }
-        let &(local, owner, _) = key;
+        let &(local, _, _) = key;
         for name in sibling_names(local, aliases) {
-            edited.entry(name).or_default().insert((local, owner));
+            edited
+                .entry(name)
+                .or_default()
+                .insert((local, binding_owner));
         }
     }
     edited
@@ -771,7 +779,7 @@ fn find_siblings(
                     other_defs
                         .entry(name)
                         .or_default()
-                        .entry((&d.name, d.owner_hash))
+                        .entry((&d.name, d.binding_owner_hash))
                         .and_modify(|prev| {
                             if candidate < *prev {
                                 *prev = candidate;
@@ -797,23 +805,32 @@ fn find_siblings(
             if count < 2 {
                 continue;
             }
-            let line = shared
-                .values()
+            let mut selected: Vec<(&str, bool, u32)> = shared
+                .iter()
                 .take(4)
-                .filter(|&&(unverifiable, _)| !unverifiable)
-                .map(|&(_, line)| line)
-                .min()
-                .or_else(|| {
-                    shared
-                        .values()
-                        .filter(|&&(unverifiable, _)| !unverifiable)
-                        .map(|&(_, line)| line)
-                        .min()
-                });
-            let names = shared
-                .keys()
-                .take(4)
-                .map(|name| (*name).to_owned())
+                .map(|(&name, &(unverifiable, line))| (name, unverifiable, line))
+                .collect();
+            let mut line = selected
+                .iter()
+                .filter(|&&(_, unverifiable, _)| !unverifiable)
+                .map(|&(_, _, line)| line)
+                .min();
+            if line.is_none() {
+                if let Some((&anchor_name, &(_, anchor_line))) = shared
+                    .iter()
+                    .skip(4)
+                    .filter(|(_, &(unverifiable, _))| !unverifiable)
+                    .min_by_key(|(&name, &(_, line))| (line, name))
+                {
+                    if let Some(last) = selected.last_mut() {
+                        *last = (anchor_name, false, anchor_line);
+                    }
+                    line = Some(anchor_line);
+                }
+            }
+            let names = selected
+                .into_iter()
+                .map(|(name, _, _)| name.to_owned())
                 .collect();
             let same_name = file_basename(source.path) == file_basename(sib);
             let replace = best.as_ref().is_none_or(|(prev_same, prev_count, prev)| {
@@ -2175,6 +2192,19 @@ mod tests {
         assert_eq!(leads.len(), 1);
         assert_eq!(leads[0].shared, ["connect", "decode", "encode", "query"]);
         assert_eq!(leads[0].line, Some(2));
+        // When the first four displayed names sit on an unverifiable >128 KiB line,
+        // the fallback verifiable anchor must be included among the displayed names.
+        let long = "x".repeat(128 * 1024);
+        let long_first_four = format!(
+            "function connect() {{}} function decode() {{}} function encode() {{}} function query() {{}} // {long}\nfunction writeData() {{}}\n"
+        );
+        let leads = sibling_leads("js", Some(&old), &head, &long_first_four, &diff);
+        assert_eq!(leads.len(), 1);
+        assert_eq!(
+            leads[0].shared,
+            ["connect", "decode", "encode", "writeData"]
+        );
+        assert_eq!(leads[0].line, Some(2));
     }
 
     #[test]
@@ -2273,6 +2303,11 @@ mod tests {
         let single = format!("{local}export {{ dial as connect, dial as query }};");
         assert!(leads(local, &single, direct).is_empty());
         assert!(leads("", direct, &single).is_empty());
+        // Conditional assignments to one module binding still represent a single variable.
+        let cond_old = "let dial; if (native) { dial = () => 1; } else { dial = () => 2; } export { dial as connect, dial as query };";
+        let cond_head = "let dial; if (native) { dial = () => 3; } else { dial = () => 4; } export { dial as connect, dial as query };";
+        assert!(leads(cond_old, cond_head, direct).is_empty());
+        assert!(leads("", direct, cond_head).is_empty());
         let default = format!("{local}export {{ dial as default, run as query }};");
         assert!(leads(
             local,
@@ -2316,10 +2351,22 @@ mod tests {
                 "let dial, execute; api.dial = () => 1; api.execute = () => 2;",
                 "let dial, execute; { let dial, execute; dial = () => 1; execute = () => 2; }",
                 "let dial, execute; if (native) { let dial, execute; dial = () => 1; execute = () => 2; }",
+                "let dial, execute; { let { dial, execute } = handlers; dial = () => 1; execute = () => 2; }",
+                "let dial, execute; { let { dial = fallback, execute } = handlers; dial = () => 1; execute = () => 2; }",
+                "let dial, execute; try {} catch ({ dial, execute }) { dial = () => 1; execute = () => 2; }",
+                "let dial, execute; for (let { dial, execute } of items) { dial = () => 1; execute = () => 2; }",
+                "let dial, execute; switch (mode) { case 1: const dial = () => 1; const execute = () => 2; break; }",
             ] {
                 let before = format!("{unrelated} {exports}");
-                assert!(leads(&before, unrelated, direct).is_empty());
+                assert!(leads(&before, unrelated, direct).is_empty(), "{ext}: {unrelated}");
             }
+            // Deeply nested destructuring patterns must not exhaust the call stack.
+            let deep = format!(
+                "let dial; {{ let {}dial{} = src; }} export {{ dial as connect }};",
+                "[".repeat(2000),
+                "]".repeat(2000)
+            );
+            assert!(syntax::parse(&format!("deep.{ext}"), deep.as_bytes()).is_some());
         }
     }
 
@@ -2405,7 +2452,7 @@ mod tests {
     #[test]
     fn changed_names_consumes_each_matching_hash_once() {
         let hashes = |copies| -> CallableHashes<'static> {
-            BTreeMap::from([(("fetchUser", 0, 2), (copies, &[][..]))])
+            BTreeMap::from([(("fetchUser", 0, 2), (copies, 0, &[][..]))])
         };
         let before = hashes(2);
         let after = hashes(1);
@@ -2483,6 +2530,8 @@ mod tests {
                 "if (native) { FIRST } if (remote) { SECOND }",
                 "if (disabled) {} else if (native) { FIRST } else { SECOND }",
                 "if (native) { if (ready) { FIRST } } else { if (ready) { SECOND } }",
+                "switch (native) { case 1: FIRST break; default: SECOND }",
+                "switch (native) { case 'a': FIRST break; case 'b': SECOND break; }",
             ] {
                 let source = |a, b| {
                     let body = branches

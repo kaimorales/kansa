@@ -646,8 +646,39 @@ fn js_block_keyword(prefix: &str) -> bool {
     }
 }
 
+fn has_closing_angle(chars: &[char], start: usize) -> bool {
+    let mut depth = 0usize;
+    let mut angle = 1usize;
+    let mut idx = start + 1;
+    while idx < chars.len() {
+        match chars[idx] {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            '=' if chars.get(idx + 1) == Some(&'>') => {
+                idx += 1;
+            }
+            '=' if depth == 0 => return false,
+            '<' if depth == 0 => angle += 1,
+            '>' if depth == 0 => {
+                angle -= 1;
+                if angle == 0 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    false
+}
+
 // A bare binding ends at a line break before a slash. An initializer
-// can continue with division, including inside a call or an array.
+// can continue with division, including inside a call, array, or generic.
 fn js_uninitialized_binding(code: &str) -> bool {
     let mut words = js_header(code).peekable();
     if !matches!(words.next(), Some("let" | "var"))
@@ -658,18 +689,27 @@ fn js_uninitialized_binding(code: &str) -> bool {
     {
         return false;
     }
+    let rest: Vec<char> = words.flat_map(str::chars).collect();
     let mut depth: usize = 0;
+    let mut angle: usize = 0;
     let mut initialized = false;
-    for c in words.flat_map(str::chars) {
-        match c {
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => initialized = false,
-            '=' if depth == 0 => initialized = true,
+    let mut idx = 0;
+    while idx < rest.len() {
+        match rest[idx] {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            '=' if rest.get(idx + 1) == Some(&'>') => {
+                idx += 1;
+            }
+            '<' if depth == 0 && (angle > 0 || has_closing_angle(&rest, idx)) => angle += 1,
+            '>' if depth == 0 => angle = angle.saturating_sub(1),
+            ',' if depth == 0 && angle == 0 => initialized = false,
+            '=' if depth == 0 && angle == 0 => initialized = true,
             _ => {}
         }
+        idx += 1;
     }
-    depth == 0 && !initialized
+    depth == 0 && angle == 0 && !initialized
 }
 
 fn js_type_alias(code: &str) -> bool {
@@ -1881,7 +1921,7 @@ impl CodeMask {
             && self.multiline.is_none()
             && text.contains("\\'");
         let saved = mysql_candidate.then(|| self.clone());
-        let result = self.line_inner(text, false);
+        let (result, unclosed_sql_quote) = self.line_inner(text, false);
         if let Some(mut retry) = saved {
             if matches!(
                 self.multiline,
@@ -1889,8 +1929,9 @@ impl CodeMask {
                     quote: '\'',
                     escapes: false
                 })
-            ) {
-                let alt = retry.line_inner(text, true);
+            ) && unclosed_sql_quote.is_some_and(|pos| mysql_closing_quote(text, pos))
+            {
+                let (alt, _) = retry.line_inner(text, true);
                 if retry.multiline.is_none() {
                     *self = retry;
                     return alt;
@@ -1900,7 +1941,7 @@ impl CodeMask {
         result
     }
 
-    fn line_inner(&mut self, text: &str, mysql_escapes: bool) -> MaskedLine {
+    fn line_inner(&mut self, text: &str, mysql_escapes: bool) -> (MaskedLine, Option<usize>) {
         // C splices backslash-newline before lexing, even for an even
         // number of trailing backslashes. Ignore every continued line in
         // full, including any apparent block comment delimiters.
@@ -1949,6 +1990,7 @@ impl CodeMask {
         let mut literal_starts = Vec::new();
         let mut comment_gaps = Vec::new();
         let mut shifts = Vec::new();
+        let mut unclosed_sql_quote = None;
         let mut chars = text.char_indices().peekable();
         let literal_prefix = self.multiline.take().map(|literal| {
             self.multiline = literal.scan(&mut chars, &mut self.interpolations);
@@ -2348,6 +2390,15 @@ impl CodeMask {
                         && rest.trim_end() == "`;";
                     if !terminator {
                         self.multiline = literal.scan(&mut chars, &mut self.interpolations);
+                        if matches!(
+                            self.multiline,
+                            Some(MultilineQuote::Sql {
+                                quote: '\'',
+                                escapes: false
+                            })
+                        ) {
+                            unclosed_sql_quote = Some(i);
+                        }
                     }
                 } else {
                     while let Some((_, next)) = chars.next() {
@@ -2484,17 +2535,62 @@ impl CodeMask {
                     && !self.svelte_directive(&code)
                     && (code.ends_with('}') || js_ends_value(&code)));
         }
-        MaskedLine {
-            in_return: self.return_shape(&code),
-            column: start.unwrap_or_default(),
-            clean,
-            code,
-            literal_prefix,
-            literal_starts,
-            comment_gaps,
-            shifts,
-        }
+        (
+            MaskedLine {
+                in_return: self.return_shape(&code),
+                column: start.unwrap_or_default(),
+                clean,
+                code,
+                literal_prefix,
+                literal_starts,
+                comment_gaps,
+                shifts,
+            },
+            unclosed_sql_quote,
+        )
     }
+}
+
+fn mysql_closing_quote(text: &str, pos: usize) -> bool {
+    let before = text[..pos].trim_end();
+    let after = &text[pos + 1..];
+    if after
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    {
+        return false;
+    }
+    let after_delim = before.ends_with([
+        ',', '(', '=', '<', '>', '!', '+', '-', '*', '/', '|', '&', ':',
+    ]) || before
+        .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .is_some_and(|word| {
+            matches!(
+                word.to_ascii_uppercase().as_str(),
+                "SELECT"
+                    | "WHERE"
+                    | "AND"
+                    | "OR"
+                    | "NOT"
+                    | "THEN"
+                    | "ELSE"
+                    | "WHEN"
+                    | "SET"
+                    | "VALUES"
+                    | "RETURN"
+                    | "LIKE"
+                    | "ILIKE"
+                    | "IN"
+                    | "CASE"
+                    | "HAVING"
+                    | "ON"
+                    | "DEFAULT"
+                    | "IS"
+            )
+        });
+    !after_delim || matches!(after.trim(), ";" | ")" | ");")
 }
 
 // Match whole words across camelCase and snake_case spellings.
@@ -4789,6 +4885,23 @@ mod tests {
             )
         });
         assert!(tasks.iter().any(|t| t.name == "boundaries"), "{tasks:?}");
+        // Standard SQL multiline strings after a backslash-ended literal must keep their quote parity.
+        for first in [
+            "SELECT 'C:\\', 'line 1",
+            "SELECT 'C:\\', ' line 1",
+            "SELECT 'C:\\', '",
+            "SELECT 'C:\\' UNION SELECT ' line 1",
+        ] {
+            let source = format!("{first}\nline 2';\nSELECT ROUND(amount / 100, 2) FROM totals;");
+            let multiline_patch = "+++ b/query.sql\n@@ -2 +2,2 @@\n line 2';\n+SELECT ROUND(amount / 100, 2) FROM totals;";
+            let tasks = super::plan_with_source(multiline_patch, &DirectCalls::new(), &[], |_| {
+                Some(source.clone())
+            });
+            assert!(
+                tasks.iter().any(|t| t.name == "boundaries"),
+                "{first}: {tasks:?}"
+            );
+        }
     }
 
     #[test]
@@ -4971,6 +5084,8 @@ mod tests {
             "var /* initial */ matched // later",
             "export let first, matched",
             "let first = read(a, b), matched",
+            "let first = x < y, matched",
+            "let first: Map<string, number>",
             "setup(); let matched",
             "let matched: string | undefined",
         ] {
@@ -4988,6 +5103,9 @@ mod tests {
             "let matched = total",
             "var first, matched = total",
             "export let matched: number = total",
+            "let matched = parse<Input, number>(raw)",
+            "let matched = new Map<string, Array<number>>()",
+            "let matched = { first: 1, total: 2 }",
             "let matched = calculate(first, total",
             "let matched = [first, total",
             "let matched = ready ? first : total",

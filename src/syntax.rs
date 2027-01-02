@@ -60,6 +60,8 @@ pub struct Definition {
     pub line_verifiable: bool,
     /// Enclosing scopes for comparing this file with its base revision.
     pub owner_hash: u64,
+    /// Structural owner without control-flow branches, for deduplicating aliases.
+    pub binding_owner_hash: u64,
     exported: bool,
     pub body_hash: u64,
 }
@@ -72,63 +74,79 @@ fn line_verifiable(source: &str, start_byte: usize) -> bool {
 }
 
 fn collect_pattern_names<'a>(node: Node<'a>, source: &'a str, out: &mut Vec<&'a str>) {
-    if let Some(name) = identifier(node, source) {
-        out.push(name);
-        return;
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        if let Some(name) = identifier(current, source) {
+            out.push(name);
+            continue;
+        }
+        match current.kind() {
+            "shorthand_property_identifier_pattern" => {
+                if let Some(name) = source
+                    .get(current.byte_range())
+                    .filter(|name| (1..=128).contains(&name.len()) && *name != "_")
+                {
+                    out.push(name);
+                }
+            }
+            "pair_pattern" => {
+                if let Some(value) = current.child_by_field_name("value") {
+                    stack.push(value);
+                }
+            }
+            "assignment_pattern" | "object_assignment_pattern" => {
+                if let Some(left) = current.child_by_field_name("left") {
+                    stack.push(left);
+                }
+            }
+            "array_pattern" | "object_pattern" | "rest_pattern" => {
+                let mut cursor = current.walk();
+                stack.extend(current.named_children(&mut cursor));
+            }
+            _ => {}
+        }
     }
-    match node.kind() {
-        "pair_pattern" => {
-            if let Some(value) = node.child_by_field_name("value") {
-                collect_pattern_names(value, source, out);
+}
+
+fn collect_block_declarations<'a>(node: Node<'a>, source: &'a str, names: &mut Vec<&'a str>) {
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        match child.kind() {
+            "lexical_declaration" => {
+                let mut dc = child.walk();
+                for decl in child.named_children(&mut dc) {
+                    if decl.kind() == "variable_declarator" {
+                        if let Some(name) = decl.child_by_field_name("name") {
+                            collect_pattern_names(name, source, names);
+                        }
+                    }
+                }
             }
-        }
-        "assignment_pattern" | "object_assignment_pattern" => {
-            if let Some(left) = node.child_by_field_name("left") {
-                collect_pattern_names(left, source, out);
+            "function_declaration"
+            | "generator_function_declaration"
+            | "class_declaration"
+            | "abstract_class_declaration" => {
+                if let Some(id) = child
+                    .child_by_field_name("name")
+                    .and_then(|n| identifier(n, source))
+                {
+                    names.push(id);
+                }
             }
+            _ => {}
         }
-        "array_pattern"
-        | "object_pattern"
-        | "rest_pattern"
-        | "shorthand_property_identifier_pattern" => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                collect_pattern_names(child, source, out);
-            }
-        }
-        _ => {}
     }
 }
 
 fn block_shadowed_names<'a>(node: Node<'a>, source: &'a str) -> Vec<&'a str> {
     let mut names = Vec::new();
     match node.kind() {
-        "statement_block" | "switch_body" => {
+        "statement_block" => collect_block_declarations(node, source, &mut names),
+        "switch_body" => {
             let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                match child.kind() {
-                    "lexical_declaration" => {
-                        let mut dc = child.walk();
-                        for decl in child.named_children(&mut dc) {
-                            if decl.kind() == "variable_declarator" {
-                                if let Some(name) = decl.child_by_field_name("name") {
-                                    collect_pattern_names(name, source, &mut names);
-                                }
-                            }
-                        }
-                    }
-                    "function_declaration"
-                    | "generator_function_declaration"
-                    | "class_declaration"
-                    | "abstract_class_declaration" => {
-                        if let Some(id) = child
-                            .child_by_field_name("name")
-                            .and_then(|n| identifier(n, source))
-                        {
-                            names.push(id);
-                        }
-                    }
-                    _ => {}
+            for clause in node.named_children(&mut cursor) {
+                if matches!(clause.kind(), "switch_case" | "switch_default") {
+                    collect_block_declarations(clause, source, &mut names);
                 }
             }
         }
@@ -520,6 +538,7 @@ fn call_end(mut node: Node<'_>) -> u32 {
 #[derive(Clone, Copy, Default)]
 struct Scope<'a> {
     owner_hash: u64,
+    binding_owner_hash: u64,
     caller: Option<&'a str>,
     in_callable: bool,
     modifiers: Modifiers,
@@ -560,7 +579,7 @@ fn introduces_owner(value: Node<'_>, source: &str) -> bool {
 
 // Fold only scope identifiers into the path. Hashing a whole class would
 // make one changed method appear to change every other method in the class.
-fn owner_scope(parent: u64, node: Node<'_>, source: &str) -> u64 {
+fn owner_scope(parent: u64, node: Node<'_>, source: &str, include_branches: bool) -> u64 {
     let extend = |scope, name| hash_bytes(scope, &syntax_hash(name, source, false).to_le_bytes());
     let field = |key| node.child_by_field_name(key);
     let owns_methods = |key| field(key).is_some_and(|value| introduces_owner(value, source));
@@ -568,11 +587,39 @@ fn owner_scope(parent: u64, node: Node<'_>, source: &str) -> u64 {
         // Hash guards, never branch contents or positions. Python has
         // explicit elif clauses, while JS/TS nest an if under the else.
         "if_statement" | "elif_clause" => {
+            if !include_branches {
+                return parent;
+            }
             let branch = hash_bytes(parent, node.kind().as_bytes());
             return field("condition").map_or(branch, |guard| extend(branch, guard));
         }
         "else_clause" if node.parent().is_some_and(|p| p.kind() == "if_statement") => {
-            return hash_bytes(parent, b"else_clause");
+            return if include_branches {
+                hash_bytes(parent, b"else_clause")
+            } else {
+                parent
+            };
+        }
+        "switch_statement" => {
+            if !include_branches {
+                return parent;
+            }
+            let branch = hash_bytes(parent, b"switch_statement");
+            return field("value").map_or(branch, |disc| extend(branch, disc));
+        }
+        "switch_case" => {
+            if !include_branches {
+                return parent;
+            }
+            let branch = hash_bytes(parent, b"switch_case");
+            return field("value").map_or(branch, |val| extend(branch, val));
+        }
+        "switch_default" => {
+            return if include_branches {
+                hash_bytes(parent, b"switch_default")
+            } else {
+                parent
+            };
         }
         "class"
         | "class_declaration"
@@ -832,6 +879,7 @@ impl Facts {
     ) {
         let Scope {
             owner_hash,
+            binding_owner_hash,
             caller,
             in_callable,
             mut modifiers,
@@ -928,7 +976,12 @@ impl Facts {
         let owner_hash = if in_callable {
             owner_hash
         } else {
-            owner_scope(owner_hash, node, source)
+            owner_scope(owner_hash, node, source, true)
+        };
+        let binding_owner_hash = if in_callable {
+            binding_owner_hash
+        } else {
+            owner_scope(binding_owner_hash, node, source, false)
         };
         // Only module bindings receive the complete, normalized export set.
         // Their methods inherit it without matching unrelated namesakes.
@@ -982,6 +1035,7 @@ impl Facts {
                             || (kind == "function_item" && rust_inner_test(node, source)),
                         line_verifiable: line_verifiable(source, node.start_byte()),
                         owner_hash,
+                        binding_owner_hash,
                         body_hash: if callable && !in_callable {
                             let hash_node = if kind == "function_definition" {
                                 node.parent()
@@ -1073,6 +1127,7 @@ impl Facts {
                     _ => {
                         let child_scope = Scope {
                             owner_hash,
+                            binding_owner_hash,
                             caller: next_caller,
                             in_callable: next_in_callable,
                             modifiers: pending,
