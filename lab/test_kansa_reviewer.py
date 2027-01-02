@@ -417,6 +417,59 @@ class SessionTests(unittest.TestCase):
         for order in permutations(cross):
             self.assertEqual(len(list(_observed_sessions(order))), 3)
 
+    def test_only_acyclic_alternatives_can_make_usage_ambiguous(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        def damaged(model, name):
+            return [model, 100, 0, 1, True, None, name, None, None, None]
+
+        def fork(model, parent, tokens):
+            return [model, tokens, 0, 1, True, False, None, parent, None, "exec"]
+
+        a, b = damaged("model", "a"), damaged("model", "b")
+        original = ["verifier", 100, 0, 1, True, True, "r", None, 0, "exec"]
+        newer = ["verifier", 500, 0, 5, True, True, None, None, 0, "exec"]
+        cyclic = [a, b, fork("model", "a", 100), fork("model", "b", 100)]
+        # Dropping a cyclic edge cannot suppress an unrelated update.
+        with self.subTest(case="independent"):
+            rows = [*cyclic, original, newer]
+            self.assertIn(newer, list(_observed_sessions(rows)))
+        # Assigning b to the verifier fork would make b its own ancestor.
+        named = [damaged("verifier", name) for name in ("b", "c")]
+        cross = [a, fork("model", "b", 100), *named, fork("verifier", "a", 150)]
+        for order in permutations(cross):
+            self.assertEqual(sum(r[1] for r in _observed_sessions(order) if r[0] == "verifier"), 250)
+        # Adding a third candidate makes the update ambiguous again.
+        cross.append(damaged("verifier", "d"))
+        self.assertEqual(sum(r[1] for r in _observed_sessions(cross) if r[0] == "verifier"), 300)
+
+    def test_breaking_a_cycle_may_require_replacing_a_different_group(self):
+        from lab.kansa_reviewer import _match_sessions
+
+        a, b, c = [(name, "model") for name in "abc"]
+        first, spare, last = [("model", False, name) for name in "abc"]
+        # The preferred first and last assignments would imply a <-> c.
+        # Only replacing first with spare covers both IDs without a cycle.
+        candidates = {first: [c], spare: [c], last: [a]}
+        matched, forced = _match_sessions(candidates, {})
+        self.assertEqual(matched, {spare, last})
+        self.assertEqual(forced, {spare: c, last: a})
+        # A second valid way to break the cycle leaves both IDs ambiguous.
+        candidates[last].append(b)
+        self.assertEqual(_match_sessions(candidates, {}), ({first, last}, {}))
+
+    def test_dense_fork_family_cannot_erase_an_independent_update(self):
+        from lab.kansa_reviewer import _match_sessions
+
+        names = "abcdef"
+        forks = {("model", False, parent): [(name, "model") for name in names if name != parent]
+                 for parent in names}
+        root, key = ("verifier", True, None), ("root", "verifier")
+        matched, forced = _match_sessions({**forks, root: [key]}, {})
+        self.assertEqual(matched, {*list(forks)[:-1], root})
+        self.assertEqual(forced, {root: key})
+
     def test_turn_completion_replays_and_followups(self):
         def event(kind, **fields):
             return dict(type="event_msg", payload=dict(type=kind, **fields))

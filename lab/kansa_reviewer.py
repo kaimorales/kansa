@@ -85,13 +85,13 @@ class KansaOptions(InstalledAgentOptions):
         return value
 
 
-def _augment(candidates, owners, starts, excluded=None) -> bool:
+def _augment(candidates, owners, starts, excluded=()) -> bool:
     """Find one more group an ID, reassigning other groups if needed."""
     queue = list(starts)
     via = dict.fromkeys(queue)
     for group in queue:
         for key in candidates[group]:
-            if (group, key) == excluded:
+            if (group, key) in excluded:
                 continue
             if key not in owners:
                 while True:
@@ -117,59 +117,134 @@ def _ancestors(parent, parents):
     return seen
 
 
-def _overlaps(candidates, parents):
-    """Keep inferred parent links acyclic, preferring stronger evidence."""
-    choices = {group: list(keys) for group, keys in candidates.items()}
-    while True:
+def _inferred_cycle(owners, parents):
+    """Return inferred edges on a cycle, ignoring pre-existing damaged links."""
+    if parents is None:
+        return []
+    links = {key: set(ids) for key, ids in parents.items()}
+    inferred = []
+    for key, group in owners.items():
+        identity, parent = key[0], group[2]
+        if parent is None or parent in links.get(identity, ()):
+            continue
+        inferred.append((group, key))
+        path = _ancestors(parent, links)
+        if identity in path:
+            return [(g, k) for g, k in inferred if k[0] in path and identity in _ancestors(g[2], links)]
+        links.setdefault(identity, set()).add(parent)
+    return []
+
+
+def _overlaps(candidates, parents, excluded=(), target=None):
+    """Find a maximum acyclic matching, favoring earlier groups on ties."""
+    # If every possible parent is also a candidate ID, assigning every
+    # ID would necessarily close a cycle. Reserve at least one root.
+    limit = len(candidates)
+    if parents is not None:
+        keys = {key for options in candidates.values() for key in options}
+        ids = {key[0] for key in keys}
+        if keys and all(group[2] in ids for group in candidates):
+            limit = min(limit, len(keys) - 1)
+    if target is not None and target > limit:
+        return {}
+    best = {}
+    pending = [frozenset(excluded)]
+    seen = set()
+    while pending:
+        blocked = pending.pop()
+        if blocked in seen:
+            continue
+        # Bound work on badly damaged rollouts. An incomplete search is
+        # never evidence that an assignment is forced.
+        if len(seen) >= 512:
+            return None
+        seen.add(blocked)
         owners = {}
-        for group in choices:
-            _augment(choices, owners, [group])
-        if parents is None:
-            return owners
-        links = {key: set(ids) for key, ids in parents.items()}
-        assignments = {group: key for key, group in owners.items()}
-        inferred = []
-        for group in choices:
-            if group not in assignments or group[2] is None:
-                continue
-            key = assignments[group]
-            identity, parent = key[0], group[2]
-            inferred.append(group)
-            path = _ancestors(parent, links)
-            if identity in path:
-                # An earlier link in this cycle may have a spare ID even
-                # when the closing link has no alternative. Prefer a swap
-                # that retains every matched group before dropping coverage.
-                discard = group
-                for other in reversed(inferred):
-                    other_key = assignments[other]
-                    if other_key[0] not in path or identity not in _ancestors(other[2], links):
-                        continue
-                    alternative = owners.copy()
-                    del alternative[other_key]
-                    if _augment(choices, alternative, [other], (other, other_key)):
-                        discard = other
-                        break
-                choices[discard].remove(assignments[discard])
+        for group in candidates:
+            if len(owners) >= limit:
                 break
-            links.setdefault(identity, set()).add(parent)
+            _augment(candidates, owners, [group], blocked)
+        # This unconstrained matching is an upper bound for every branch
+        # below it, including the preference for earlier groups.
+        if target is not None and len(owners) < target:
+            continue
+        if len(owners) < len(best):
+            continue
+        if len(owners) == len(best):
+            current, previous = set(owners.values()), set(best.values())
+            changed = current ^ previous
+            first = next((g for g in candidates if g in changed), None)
+            if first not in current:
+                continue
+        cycle = _inferred_cycle(owners, parents)
+        if not cycle:
+            if target is not None:
+                return owners
+            best = owners
         else:
-            return owners
+            # Every valid alternative omits at least one edge of this
+            # cycle. A greedy deletion can eliminate the only valid swap.
+            pending.extend(blocked | {edge} for edge in cycle)
+    return best
 
 
-def _match_sessions(candidates: dict, parents=None) -> tuple[set, dict]:
+def _match_component(candidates: dict, parents=None) -> tuple[set, dict]:
     """Prefer stronger overlap evidence, but update only uniquely assigned IDs."""
     owners = _overlaps(candidates, parents)
+    if owners is None:
+        # On ambiguity keep named measurements and unquestionably distinct
+        # anonymous groups, without crediting possible copies twice.
+        return {group for group, keys in candidates.items() if keys}, {}
     matched = set(owners.values())
     unmatched = candidates.keys() - matched
     forced = {}
     for key, group in owners.items():
-        # Removing one pair reduces the matching by one. If any now-unmatched
-        # group can restore its size without that pair, the ID is ambiguous.
         alternative = owners.copy()
         del alternative[key]
-        if not _augment(candidates, alternative, [group, *unmatched], (group, key)):
-            forced[group] = key
+        excluded = [(group, key)]
+        if _augment(candidates, alternative, [group, *unmatched], excluded):
+            if not _inferred_cycle(alternative, parents):
+                continue
+            # The first replacement was cyclic. Search for another of
+            # the same size before attributing this update to a single ID.
+            other = _overlaps(candidates, parents, excluded, len(owners))
+            if other is None or len(other) >= len(owners):
+                continue
+        forced[group] = key
+    return matched, forced
+
+
+def _match_sessions(candidates: dict, parents=None) -> tuple[set, dict]:
+    if parents is None:
+        return _match_component(candidates)
+
+    # Resolve disconnected families separately. A badly damaged family
+    # cannot consume the search budget for a different model's clean copy.
+    links = {}
+    def connect(a, b):
+        links.setdefault(a, set()).add(b)
+        links.setdefault(b, set()).add(a)
+
+    for child, ancestors in parents.items():
+        for parent in ancestors:
+            connect(child, parent)
+    for group, keys in candidates.items():
+        for key in keys:
+            connect(group, key[0])
+        if group[2] is not None:
+            connect(group, group[2])
+    families = {}
+    components = {}
+    for group, keys in candidates.items():
+        if keys:
+            if group not in families:
+                families.update(dict.fromkeys(_ancestors(group, links), group))
+            components.setdefault(families[group], {})[group] = keys
+    matched, forced = set(), {}
+    for component in components.values():
+        moves, fixed = _match_component(component, parents)
+        matched.update(moves)
+        forced.update(fixed)
     return matched, forced
 
 
