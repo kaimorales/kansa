@@ -244,13 +244,14 @@ async function usage(file) {
       }
       // A late counter may still resolve a seemingly anonymous task.
       // Keep its completion under both interpretations until then.
-      if (pendingStart?.at && !pendingStart.end) {
+      if (pendingStart?.at) {
         if (id !== undefined) {
-          pendingStart.end = "mismatch";
-          // This ID closed after the start. Its echoes cannot identify
-          // an earlier turn, even though it is now in closedTurns.
-          pendingStart.laterId = id;
-        } else if (!pendingStart.requiresId && prev.some((n, i) => n > pendingStart.at[i])) {
+          if (!pendingStart.refresh) pendingStart.end = "mismatch";
+          // These IDs closed after the start. Their echoes cannot
+          // resolve it, even though they are now in closedTurns.
+          (pendingStart.laterIds ??= new Set()).add(id);
+        } else if (!pendingStart.end && !pendingStart.requiresId
+                   && prev.some((n, i) => n > pendingStart.at[i])) {
           pendingStart.end = "untagged";
         }
       }
@@ -290,7 +291,7 @@ async function usage(file) {
       if (valid && replayThrough && typeof id === "string" && id === turnId &&
           covers(replayThrough, counts)) continue;
       const wasClosed = closedTurns.has(id);
-      if (pendingStart?.at && valid && wasClosed && id !== pendingStart.laterId &&
+      if (pendingStart?.at && valid && wasClosed && !pendingStart.laterIds?.has(id) &&
           covers(counts, pendingStart.at) &&
           !(pendingStart.displaced && id === pendingStart.id)) {
         // Recover the original task. Credit only work beyond both the
@@ -298,19 +299,20 @@ async function usage(file) {
         const pending = pendingStart;
         pendingStart = undefined;
         const floor = pending.foreign ?? counts;
-        turnBase = covers(counts, floor) ? counts : floor;
+        const originalBase = covers(counts, floor) ? counts : floor;
         if (pending.refresh) {
           // The live state describes the anonymous follow-up. It can
           // only claim usage after the refresh, and only if the earlier
           // task had earned credit before its matching end.
-          const validEnd = pending.end === "matched" && covers(pending.refresh, turnBase)
-            && !covers(turnBase, pending.refresh);
-          turnBase = pending.refresh;
+          const validEnd = pending.end === "matched" && covers(pending.refresh, originalBase)
+            && !covers(originalBase, pending.refresh);
+          if (covers(pending.refresh, turnBase)) turnBase = pending.refresh;
           turnOpen &&= validEnd;
           taskCounted &&= validEnd && !covers(turnBase, prev);
           complete &&= taskCounted;
           if (!turnOpen && !complete) turnId = null;
         } else {
+          turnBase = originalBase;
           taskCounted = covers(prev, turnBase) && !covers(turnBase, prev);
           replayThrough = counts;
           turnOpen = !pending.end;
@@ -351,7 +353,9 @@ async function usage(file) {
         // An explicit counter ID can identify an untagged start. Never
         // credit another turn's increase, even if a later event repeats it.
         if (turnOpen && turnId === undefined && typeof id === "string" && !closedTurns.has(id)) {
-          pendingStart = undefined;
+          // Identifying this counter does not settle whether a preceding
+          // completion had already closed the task that earned it.
+          if (!pendingStart?.end || pendingStart.refresh) pendingStart = undefined;
           turnId = id;
         }
         // A closed turn still contributes observed totals, never new credit.

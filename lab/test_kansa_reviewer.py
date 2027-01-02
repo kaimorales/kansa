@@ -1041,6 +1041,16 @@ class SessionTests(unittest.TestCase):
                   refresh, tokens(115), finish, tokens(105, turn_id="a")], True),
                 ([tokens(100), closed, begin_b, tokens(105), start, tokens(110), end_b,
                   refresh, finish, tokens(104, turn_id="a")], True),
+                # Only an earlier turn can resolve a displaced start. The
+                # follow-up's own echoed counter cannot take that role.
+                ([tokens(100), closed, begin_b, tokens(105), start, tokens(110), end_b,
+                  refresh, tokens(115), event("task_complete", turn_id="c"),
+                  tokens(115, turn_id="c"), tokens(105, turn_id="a")], True),
+                ([tokens(100), closed, begin_b, tokens(105), start, tokens(110), end_b,
+                  tokens(115, turn_id="c"), event("task_complete", turn_id="c"),
+                  tokens(105, turn_id="a")], False),
+                ([tokens(100), closed, begin_b, tokens(105), start, tokens(110), end_b,
+                  event("task_complete", turn_id="c"), tokens(105, turn_id="a")], False),
                 # A new start after a matching end is a separate task.
                 ([tokens(100), closed, begin_b, tokens(105), start, tokens(110, turn_id="b"),
                   end_b, start, tokens(105, turn_id="a")], False),
