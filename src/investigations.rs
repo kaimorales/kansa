@@ -93,10 +93,7 @@ impl HunkMasks {
                 let after = pair.1.line(line);
                 // The first prefix only establishes lexical state. Subsequent
                 // gaps can contain real changes caused by earlier delimiters.
-                if self.next != 0
-                    && line.trim().len() <= 1000
-                    && (before.code != after.code || before.clean != after.clean)
-                {
+                if self.next != 0 && line.trim().len() <= 1000 && !before.same_content(&after) {
                     changed(self.cursor, before, after);
                 }
             }
@@ -146,7 +143,7 @@ pub fn plan_with_source(
                 &mut read_head,
                 |number, before, after| {
                     if let Some(path) = path {
-                        record_lines(&mut rows, path, number, 0, Some(before), Some(after));
+                        record_lines(&mut rows, path, number, Some(before), Some(after));
                     }
                 },
             );
@@ -167,29 +164,28 @@ pub fn plan_with_source(
                 let Some(source) = raw.get(1..) else {
                     continue;
                 };
-                let input = source.trim_start();
                 let added = raw.starts_with('+');
-                let indent = source.len() - input.len();
+                // Leading spaces can be part of a continued literal. The
+                // scanner already skips indentation outside literals.
                 // If an indexed call proves a shared continuation was stale,
                 // repair both scanners before consuming this line. Effects
                 // of an added call (e.g. a trailing comment) belong only to HEAD.
                 let new_line = (!removed).then(|| {
                     let shared = new_mask.continued() && old_mask.same_state(new_mask);
-                    let (line, recovered) = new_mask.head_line(input, path, number, indent, calls);
+                    let (line, recovered) = new_mask.head_line(source, path, number, calls);
                     if recovered && shared {
                         *old_mask = CodeMask::new(old_path);
                     }
                     line
                 });
-                let old_line = (!added).then(|| old_mask.line(input));
-                if input.trim_end().len() > 1000 {
+                let old_line = (!added).then(|| old_mask.line(source));
+                if source.trim().len() > 1000 {
                     continue;
                 }
                 record_lines(
                     &mut rows,
                     if removed { old_path } else { path },
                     number,
-                    indent,
                     old_line,
                     new_line,
                 );
@@ -202,7 +198,7 @@ pub fn plan_with_source(
                         lines.clone(),
                         &mut read_head,
                         |number, before, after| {
-                            record_lines(&mut rows, path, number, 0, Some(before), Some(after));
+                            record_lines(&mut rows, path, number, Some(before), Some(after));
                         },
                     );
                 }
@@ -834,6 +830,9 @@ pub(crate) struct MaskedLine {
     pub column: usize,
     pub clean: String,
     pub code: String,
+    // Keep a continued literal separate from executable text and command
+    // matching. Even an empty physical line contributes to the literal.
+    literal_prefix: Option<Box<str>>,
     in_return: bool,
     // Byte offsets in clean of opening quotes scanned as code. Quotes in the
     // text of an enclosing literal or regular expression have no entry.
@@ -847,6 +846,12 @@ pub(crate) struct MaskedLine {
 }
 
 impl MaskedLine {
+    fn same_content(&self, other: &Self) -> bool {
+        self.code == other.code
+            && self.clean == other.clean
+            && self.literal_prefix == other.literal_prefix
+    }
+
     pub(crate) fn source_offset(&self, offset: usize) -> usize {
         let end = self.shifts.partition_point(|&(pos, _)| pos <= offset);
         offset
@@ -1286,7 +1291,6 @@ impl CodeMask {
         text: &str,
         path: &str,
         number: u32,
-        indent: usize,
         calls: &DirectCalls,
     ) -> (MaskedLine, bool) {
         // A hunk can begin at a closing backtick, or a wrapped TSX
@@ -1300,13 +1304,13 @@ impl CodeMask {
         }
         let Some(&(_, column)) = calls
             .get(path)
-            .and_then(|sites| sites.range((number, indent)..=(number, usize::MAX)).next())
+            .and_then(|sites| sites.range((number, 0)..=(number, usize::MAX)).next())
         else {
             return (masked, false);
         };
         let mut fresh = Self::new(path);
         let candidate = fresh.line(text);
-        if !candidate.code.is_empty() && indent + candidate.column == column {
+        if !candidate.code.is_empty() && candidate.column == column {
             *self = fresh;
             return (candidate, true);
         }
@@ -1393,9 +1397,11 @@ impl CodeMask {
         let mut comment_gaps = Vec::new();
         let mut shifts = Vec::new();
         let mut chars = text.char_indices().peekable();
-        if let Some(literal) = self.multiline.take() {
+        let literal_prefix = self.multiline.take().map(|literal| {
             self.multiline = literal.scan(&mut chars, &mut self.interpolations);
-        }
+            let end = chars.peek().map_or(text.len(), |&(pos, _)| pos);
+            Box::from(&text[..end])
+        });
         let mut start = None;
         let mut gap = false;
         let mut javascript = self.style.strings.javascript();
@@ -1690,7 +1696,9 @@ impl CodeMask {
         if continuation {
             self.depth = 0;
         }
-        clean.truncate(clean.trim_end().len());
+        if self.multiline.is_none() {
+            clean.truncate(clean.trim_end().len());
+        }
         code.truncate(code.trim_end().len());
         if javascript && !code.is_empty() {
             if self.style.tsx {
@@ -1720,6 +1728,7 @@ impl CodeMask {
             column: start.unwrap_or_default(),
             clean,
             code,
+            literal_prefix,
             literal_starts,
             comment_gaps,
             shifts,
@@ -1756,6 +1765,7 @@ struct Row<'a> {
     in_return: bool,
     changed: bool,
     text: String,
+    literal_prefix: Option<Box<str>>,
     comment_gaps: Vec<usize>,
     code: String,
     words: String,
@@ -1765,7 +1775,6 @@ fn record_lines<'a>(
     rows: &mut Vec<Row<'a>>,
     path: &'a str,
     number: u32,
-    indent: usize,
     old_line: Option<MaskedLine>,
     new_line: Option<MaskedLine>,
 ) {
@@ -1773,13 +1782,13 @@ fn record_lines<'a>(
     // Comment delimiters can change whether untouched lines execute.
     // Treat the two representations as edits only when they differ.
     let changed = match (&old_line, &new_line) {
-        (Some(a), Some(b)) => a.code != b.code || a.clean != b.clean,
+        (Some(a), Some(b)) => !a.same_content(b),
         _ => true,
     };
     let mut record = |masked: MaskedLine, old_side: bool| {
-        if !masked.code.is_empty() {
+        if !masked.code.is_empty() || (masked.in_return && masked.literal_prefix.is_some()) {
             rows.push(Row {
-                column: indent + masked.column,
+                column: masked.column,
                 path,
                 number,
                 removed: old_side,
@@ -1787,6 +1796,7 @@ fn record_lines<'a>(
                 in_return: masked.in_return,
                 changed,
                 text: masked.clean,
+                literal_prefix: masked.literal_prefix,
                 comment_gaps: masked.comment_gaps,
                 words: words(&masked.code),
                 code: masked.code,
@@ -1806,6 +1816,9 @@ impl Row<'_> {
     // Ignore that whitespace only at the corresponding gap in the other
     // revision. Compare literals, operators and all other spacing exactly.
     fn same_statement(&self, other: &Self) -> bool {
+        if self.literal_prefix != other.literal_prefix {
+            return false;
+        }
         if self.text == other.text {
             return true;
         }
@@ -4156,6 +4169,39 @@ mod tests {
         }
         let quiet = "+++ b/cart.js\n@@ -1,3 +1,5 @@\n return {\n+/*\n   // total,\n+*/\n }";
         assert!(names(quiet).is_empty());
+    }
+
+    #[test]
+    fn returned_template_keys_compare_literal_continuations_without_scoring_them_as_code() {
+        for (old, new, end) in [
+            ("v1`]: payload,", "v2`]: payload,", ""),
+            ("v1", "v2", "\n `]: payload,"),
+            ("  v1", " v1", "\n `]: payload,"),
+            ("v1", "v1 ", "\n `]: payload,"),
+            ("${tag}v1", "${tag}v1 ", "\n `]: payload,"),
+            ("old", "retry(parse(raw)) /*", "\n `]: payload,"),
+        ] {
+            let count = if end.is_empty() { 4 } else { 5 };
+            let patch = format!("--- a/events.js\n+++ b/events.js\n@@ -1,{count} +1,{count} @@\n return {{\n   [`event:\n-{old}\n+{new}{end}\n }};");
+            assert_eq!(names(&patch), ["contracts"], "{patch}");
+            assert!(plan(&patch)[0].brief.contains("events.js:3"));
+        }
+        let blank =
+            "+++ b/events.js\n@@ -1,4 +1,5 @@\n return {\n   [`event:\n+\n v1`]: payload,\n };";
+        assert_eq!(names(blank), ["contracts"]);
+        let patch =
+            "--- a/events.js\n+++ b/events.js\n@@ -3 +3 @@\n-v1`]: payload,\n+v2`]: payload,";
+        let tasks = super::plan_with_source(patch, &DirectCalls::new(), &[], |_| {
+            Some("return {\n  [`event:\nv2`]: payload,\n};".into())
+        });
+        assert_eq!(tasks[0].name, "contracts");
+        let comment = patch.replace("v2`]: payload,", "v1`]: /* note */ payload,");
+        assert!(
+            super::plan_with_source(&comment, &DirectCalls::new(), &[], |_| {
+                Some("return {\n  [`event:\nv1`]: /* note */ payload,\n};".into())
+            })
+            .is_empty()
+        );
     }
 
     #[test]
