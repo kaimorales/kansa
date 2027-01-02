@@ -58,6 +58,29 @@ jobs:
       - name: Export all three review modes with a local fixture reviewer
         if: runner.os == 'Linux'
         run: python3 lab/test_validation.py
+      - name: Check out the Validation Bench v0.1 harness
+        if: runner.os == 'Linux'
+        uses: actions/checkout@v4
+        with:
+          repository: greptileai/validation-bench
+          ref: 96e5d54709397244b9b21899fdb4e7fa8e823dd3
+          sparse-checkout: harness
+          path: target/validation-bench
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Linux'
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
+        with:
+          node-version: '22'
+      - name: Run the Harbor reviewer with a fixture Codex CLI
+        if: runner.os == 'Linux'
+        run: |
+          python -m venv target/harbor
+          target/harbor/bin/python -m pip install target/validation-bench/harness
+          target/harbor/bin/python -m unittest lab.test_kansa_reviewer
       - name: Exercise delivery recovery and polling on the release executable
         if: runner.os == 'Linux'
         run: python3 lab/soak.py --kansa target/release/kansa --cycles 8 --daemon-cycles 2

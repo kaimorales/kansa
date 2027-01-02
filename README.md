@@ -75,6 +75,8 @@ Use a dedicated environment for repositories you trust. The reviewer runs in a s
 
 Kansa found **25 of 31 high-priority issues** across 25 pull requests in 11 repositories. Estimated API cost averaged **$1.05 per review**. Our [v1 benchmark](docs/benchmark.md) explains the 86.14% F1 estimate and how to reproduce the scores and costs.
 
+[Run Kansa on Validation Bench](lab/validation-bench.md) with Greptile's Harbor harness. Start with one PR or run the full suite without changing the task images.
+
 ## Contributing
 
 [Open a pull request](https://github.com/kaimorales/kansa/compare) for a fix, a test case or a documentation improvement. You don't need to file an issue first.

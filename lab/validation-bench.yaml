@@ -1,0 +1,22 @@
+# Paths are relative to the Validation Bench checkout. Pass the task(s) with -p.
+environment:
+  type: docker
+agents:
+  - import_path: lab.kansa_reviewer:KansaReviewer
+    model_name: openai/gpt-6.2-astra
+    kwargs:
+      reasoning_effort: high
+      adaptive_effort: true
+      judge_model: gpt-6.2-sol
+      disable_web_search: true
+retry:
+  max_retries: 2
+override_error_policy:
+  ReviewInfraError:
+    should_retry: true
+    should_grade: false
+    has_valid_reward: false
+  RewardFileNotFoundError:
+    should_retry: true
+    should_grade: false
+    has_valid_reward: false

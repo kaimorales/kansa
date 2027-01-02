@@ -47,7 +47,7 @@ def comments(decision):
     return result
 
 
-def export(decision, context, mode, destination):
+def validated_comments(decision, context, mode):
     aliases = {"fast": "standard"}
     if mode not in ("standard", "fast", "verified", "deep") or (
         aliases.get(decision["mode"], decision["mode"]) != aliases.get(mode, mode)
@@ -67,7 +67,11 @@ def export(decision, context, mode, destination):
         or decision["title"] != context["title"]
     ):
         raise ValueError("decision does not match pinned PR context")
-    rows = comments(decision)
+    return comments(decision)
+
+
+def export(decision, context, mode, destination):
+    rows = validated_comments(decision, context, mode)
     # A grader must never see half a file or an overwritten previous attempt.
     with tempfile.NamedTemporaryFile(dir=destination.parent) as tmp:
         tmp.write(json.dumps({"comments": rows}, ensure_ascii=False, indent=2).encode())

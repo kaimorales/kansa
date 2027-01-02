@@ -154,6 +154,10 @@ cargo build --release --locked
 python3 lab/bench.py --kansa target/release/kansa --config /path/to/lab.toml --json
 ```
 
+## Run Kansa on Validation Bench
+
+[Run one PR or the full suite](validation-bench.md) with Greptile's Harbor harness. The launcher builds Kansa once, runs each review inside the task image and writes the review for the grader.
+
 ## Export a completed review for Validation Bench
 
 [Validation Bench v0.1](https://github.com/greptileai/validation-bench/blob/main/harness/README.md) accepts a JSON array of comments inside a review object. The offline exporter takes a successful `kansa check --json` decision and the same [PR context](../docs/operations.md#replaying-a-pull-request-locally) used to create it. Store each attempt outside the checkout in its own directory. Keep labels, later fixes and grading data out of the review environment.
