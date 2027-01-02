@@ -67,10 +67,10 @@ impl HunkMasks {
             return true;
         };
         let next = self.next.max(1);
-        if new.is_empty()
-            || !pair.1.has_block_comments()
-            || (stop.is_none() && pair.0.same_state(&pair.1))
-        {
+        if new.is_empty() || !pair.1.has_block_comments() {
+            return false;
+        }
+        if stop.is_none() && pair.0.same_state(&pair.1) {
             return true;
         }
         let prefix = self
@@ -770,6 +770,7 @@ pub(crate) struct MaskedLine {
     pub column: usize,
     pub clean: String,
     pub code: String,
+    in_return: bool,
     // Byte offsets in clean of opening quotes scanned as code. Quotes in the
     // text of an enclosing literal or regular expression have no entry.
     literal_starts: Vec<usize>,
@@ -1012,6 +1013,7 @@ impl MultilineQuote {
 pub(crate) struct CodeMask {
     style: CommentStyle,
     depth: usize,
+    return_depth: usize,
     multiline: Option<MultilineQuote>,
     js_after_value: bool,
     js_after_keyword: bool,
@@ -1029,6 +1031,7 @@ impl CodeMask {
         Self {
             style: comment_style(path),
             depth: 0,
+            return_depth: 0,
             multiline: None,
             js_after_value: false,
             js_after_keyword: false,
@@ -1104,6 +1107,31 @@ impl CodeMask {
             return (candidate, true);
         }
         (masked, false)
+    }
+
+    // Visit each revision's masked source, including unchanged replayed
+    // lines. A closing brace in a gap matters even when no row is emitted.
+    fn return_shape(&mut self, code: &str) -> bool {
+        let mut inside = self.return_depth != 0;
+        for (index, brace) in code.match_indices(['{', '}']) {
+            if brace == "}" {
+                self.return_depth = self.return_depth.saturating_sub(1);
+            } else {
+                let prefix = code[..index].trim_end();
+                if self.return_depth > 0
+                    || prefix.strip_suffix("return").is_some_and(|s| {
+                        !s.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'))
+                    })
+                    || prefix
+                        .strip_suffix('(')
+                        .is_some_and(|s| s.trim_end().ends_with("=>"))
+                {
+                    self.return_depth += 1;
+                    inside = true;
+                }
+            }
+        }
+        inside
     }
 
     pub(crate) fn line(&mut self, text: &str) -> MaskedLine {
@@ -1368,6 +1396,7 @@ impl CodeMask {
                 || (!self.js_after_keyword && !after_condition && js_ends_value(&code));
         }
         MaskedLine {
+            in_return: self.return_shape(&code),
             column: start.unwrap_or_default(),
             clean,
             code,
@@ -1403,6 +1432,7 @@ struct Row<'a> {
     // a physical deletion has a valid base citation.
     removed: bool,
     deleted: bool,
+    in_return: bool,
     changed: bool,
     text: String,
     code: String,
@@ -1432,6 +1462,7 @@ fn record_lines<'a>(
                 number,
                 removed: old_side,
                 deleted,
+                in_return: masked.in_return,
                 changed,
                 text: masked.clean,
                 words: words(&masked.code),
@@ -1540,20 +1571,12 @@ impl Leads {
         }
 
         // A property can change without editing the return keyword itself.
-        // Track each side separately so a removed brace cannot close a new object.
         for removed in [false, true] {
-            let mut depth = 0usize;
-            for row in rows.iter().filter(|r| !r.changed || r.removed == removed) {
-                let compact = row.code.split_whitespace().collect::<String>();
-                if depth == 0 && !(compact.contains("return{") || compact.contains("=>({")) {
-                    continue;
-                }
-                if row.changed {
-                    self.ask(row, "contracts", 10, "Trace the changed return shape into unchanged consumers. Follow each new or removed field through destructuring, forwarding and the next read. Check stored rows from before the change against cache keys, revision hashes, version gates and migrations. Report only a reachable failure.");
-                    break;
-                }
-                depth = (depth + compact.matches('{').count())
-                    .saturating_sub(compact.matches('}').count());
+            if let Some(row) = rows
+                .iter()
+                .find(|r| r.changed && r.in_return && r.removed == removed)
+            {
+                self.ask(row, "contracts", 10, "Trace the changed return shape into unchanged consumers. Follow each new or removed field through destructuring, forwarding and the next read. Check stored rows from before the change against cache keys, revision hashes, version gates and migrations. Report only a reachable failure.");
             }
         }
         for (i, row) in rows.iter().enumerate().filter(|(_, r)| r.changed) {
@@ -3306,6 +3329,33 @@ mod tests {
         }
         let quiet = "+++ b/cart.js\n@@ -1,3 +1,5 @@\n return {\n+/*\n   // total,\n+*/\n }";
         assert!(names(quiet).is_empty());
+    }
+
+    #[test]
+    fn return_fields_keep_context_across_hunks_and_replayed_source() {
+        let patch = "--- a/cart.js\n+++ b/cart.js\n@@ -1,5 +1,4 @@\n return {\n-/*\n // a\n // b\n // c\n@@ -7,5 +6,4 @@\n // d\n // e\n // f\n-*/\n };";
+        let source = "return {\n// a\n// b\n// c\n  total,\n// d\n// e\n// f\n};";
+        let run = |diff: &str, head: Option<&str>| {
+            super::plan_with_source(diff, &DirectCalls::new(), &[], |_| head.map(str::to_owned))
+                .into_iter()
+                .find(|task| task.name == "contracts")
+        };
+        assert!(run(patch, Some(source))
+            .unwrap()
+            .brief
+            .contains("cart.js:5"));
+        // The brace in an unchanged gap can also close the object.
+        let later = "--- a/cart.js\n+++ b/cart.js\n@@ -1 +1 @@\n return {\n@@ -4 +4,2 @@\n+  price,\n   total,";
+        assert!(run(later, Some("return {\n// note\n// more\n price,\n total,")).is_some());
+        assert!(run(
+            later,
+            Some("return {\n};\nconst other = {\n price,\n total,")
+        )
+        .is_none());
+        assert!(run(later, Some("return {\n")).is_none());
+        assert!(run(later, None).is_none());
+        let adjacent = later.replace("@@ -4 +4,2 @@", "@@ -2 +2,2 @@");
+        assert!(run(&adjacent, None).is_some());
     }
 
     #[test]
