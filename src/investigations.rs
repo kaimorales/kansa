@@ -288,7 +288,7 @@ enum StringStyle {
     Swift,
     Scala,
     Rust,
-    PhpStart,
+    PhpSnippet,
     PhpMarkup,
     Php,
     Sql,
@@ -360,7 +360,7 @@ fn comment_style(path: &str) -> CommentStyle {
             "rs" => StringStyle::Rust,
             // Blade attributes can span an entire embedded JS handler.
             // Keep their existing line-based quote handling.
-            "php" if !base.ends_with(".blade.php") => StringStyle::PhpStart,
+            "php" if !base.ends_with(".blade.php") => StringStyle::PhpMarkup,
             "sql" => StringStyle::Sql,
             _ => StringStyle::Other,
         },
@@ -1456,6 +1456,9 @@ impl CodeMask {
         if mask.style.html {
             // A hunk without its prefix can begin inside a script.
             mask.style.strings = StringStyle::Component;
+        } else if mask.style.strings == StringStyle::PhpMarkup {
+            // Only a missing prefix leaves the opening PHP tag uncertain.
+            mask.style.strings = StringStyle::PhpSnippet;
         }
         mask
     }
@@ -1481,7 +1484,7 @@ impl CodeMask {
                     | ComponentScript
                     | ComponentStyle
                     | ComponentExpression { .. }
-                    | StringStyle::PhpStart
+                    | StringStyle::PhpSnippet
                     | StringStyle::PhpMarkup
                     | StringStyle::Php
             )
@@ -1610,7 +1613,7 @@ impl CodeMask {
         };
         let block_slash = self.has_block_comments();
         let trimmed = text.trim_start();
-        if self.style.strings == StringStyle::PhpStart && !trimmed.is_empty() {
+        if self.style.strings == StringStyle::PhpSnippet && !trimmed.is_empty() {
             self.style.strings = if php_starts_in_markup(trimmed) {
                 StringStyle::PhpMarkup
             } else {
@@ -3950,6 +3953,27 @@ mod tests {
     }
 
     #[test]
+    fn complete_php_starts_in_markup_and_clipped_hunks_can_start_in_code() {
+        let patch =
+            "+++ b/view.php\n@@ -1,2 +1,3 @@\n Welcome, don't forget\n <?php\n+retry(parse($raw));";
+        let checks = names(patch);
+        assert!(checks.contains(&"recovery") && checks.contains(&"boundaries"));
+
+        let full = "+++ b/view.php\n@@ -0,0 +1 @@\n+retry(parse($raw));";
+        assert!(plan(full).is_empty());
+        let clipped = "+++ b/view.php\n@@ -2,0 +3 @@\n+retry(parse($raw));";
+        assert!(names(clipped).contains(&"recovery"));
+        let state = |prefix: &str| {
+            super::plan_with_source(clipped, &DirectCalls::new(), &[], |_| {
+                Some(format!("{prefix}\n\nretry(parse($raw));"))
+            })
+        };
+        assert!(state("Welcome, don't forget").is_empty());
+        let tasks = state("Welcome, don't forget <?php");
+        assert!(tasks.iter().any(|t| t.name == "recovery"));
+    }
+
+    #[test]
     fn php_tags_separate_markup_from_multiline_strings_and_comments() {
         let patch =
             "+++ b/view.php\n@@ -1,2 +1,3 @@\n <p>Don't forget</p>\n <?php\n+retry(parse($raw));";
@@ -4002,13 +4026,13 @@ mod tests {
             ("<<< \"GLOB\"", "  GLOB"),
             ("<<<'GLOB'", "\tGLOB"),
         ] {
-            let patch = format!("+++ b/view.php\n@@ -1,3 +1,4 @@\n $glob = {open}\n assets/*.png\n {close};\n+retry(parse($raw));");
+            let patch = format!("+++ b/view.php\n@@ -1,4 +1,5 @@\n <?php\n $glob = {open}\n assets/*.png\n {close};\n+retry(parse($raw));");
             let checks = names(&patch);
             assert!(
                 checks.contains(&"recovery") && checks.contains(&"boundaries"),
                 "{open}"
             );
-            let mut mask = CodeMask::new("view.php");
+            let mut mask = CodeMask::after_gap("view.php");
             mask.line(&format!("$glob = {open}"));
             assert!(mask.line("retry(parse($raw)); // /*").code.is_empty());
             if open.starts_with("<<<") {
@@ -4025,7 +4049,7 @@ mod tests {
             assert!(mask.line("retry(fake);").code.is_empty());
             assert_eq!(mask.line("*/ run();").code, "run();");
         }
-        let mut mask = CodeMask::new("view.php");
+        let mut mask = CodeMask::after_gap("view.php");
         mask.line("$n = $value << 2; // <<<HELP");
         mask.line("$text = '<<<HELP'; # <<<HELP");
         assert_eq!(mask.line("run();").code, "run();");
@@ -4057,40 +4081,6 @@ mod tests {
         }
         let example = "+++ b/query.sql\n@@ -1,2 +1,3 @@\n SELECT $Note$\n+$note$ retry(parse(fake)) /* -- #\n $Note$;";
         assert!(plan(example).is_empty());
-    }
-
-    #[test]
-    fn sql_dollar_quotes_resume_only_at_the_exact_delimiter() {
-        for tag in ["", "Note", "_x2", "café"] {
-            let delimiter = format!("${tag}$");
-            let mut mask = CodeMask::new("query.sql");
-            let sql = format!("SELECT {delimiter}it's /* retry(fake){delimiter}, $1;");
-            let line = mask.line(&sql);
-            assert_eq!(line.code, "SELECT _, $1;", "{tag}");
-            assert_eq!(line.clean, sql);
-            mask.line(&format!("SELECT {delimiter}"));
-            assert!(mask.line("$note$ retry(fake) /* -- #").code.is_empty());
-            let source = format!("café{delimiter}; SELECT ROUND(amount / 100);");
-            let resumed = mask.line(&source);
-            assert_eq!(resumed.code, "; SELECT ROUND(amount / 100);", "{tag}");
-            assert_eq!(
-                resumed.source_offset(resumed.code.find("ROUND").unwrap()),
-                source.find("ROUND").unwrap()
-            );
-        }
-        // The dollar after a partial match can itself start the closer.
-        let partial = "SELECT $label$it's $lab$label$, ROUND(amount);";
-        assert_eq!(
-            code_only_for(partial, "query.sql").code,
-            "SELECT _, ROUND(amount);"
-        );
-        for sql in [
-            "SELECT $1, $2, $10, ROUND(amount);",
-            "SELECT cost$usd$, foo$$, café$tag$, ROUND(amount);",
-            "SELECT $1$, $a-b$, $unfinished, ROUND(amount);",
-        ] {
-            assert_eq!(code_only_for(sql, "query.sql").code, sql);
-        }
     }
 
     #[test]
@@ -4127,6 +4117,40 @@ mod tests {
         assert_eq!(visible.column, 3);
         assert_eq!(mask.line("SELECT '/*', $$/*$$;").code, "SELECT _, _;");
         assert_eq!(mask.line("SELECT 1;").code, "SELECT 1;");
+    }
+
+    #[test]
+    fn sql_dollar_quotes_resume_only_at_the_exact_delimiter() {
+        for tag in ["", "Note", "_x2", "café"] {
+            let delimiter = format!("${tag}$");
+            let mut mask = CodeMask::new("query.sql");
+            let sql = format!("SELECT {delimiter}it's /* retry(fake){delimiter}, $1;");
+            let line = mask.line(&sql);
+            assert_eq!(line.code, "SELECT _, $1;", "{tag}");
+            assert_eq!(line.clean, sql);
+            mask.line(&format!("SELECT {delimiter}"));
+            assert!(mask.line("$note$ retry(fake) /* -- #").code.is_empty());
+            let source = format!("café{delimiter}; SELECT ROUND(amount / 100);");
+            let resumed = mask.line(&source);
+            assert_eq!(resumed.code, "; SELECT ROUND(amount / 100);", "{tag}");
+            assert_eq!(
+                resumed.source_offset(resumed.code.find("ROUND").unwrap()),
+                source.find("ROUND").unwrap()
+            );
+        }
+        // The dollar after a partial match can itself start the closer.
+        let partial = "SELECT $label$it's $lab$label$, ROUND(amount);";
+        assert_eq!(
+            code_only_for(partial, "query.sql").code,
+            "SELECT _, ROUND(amount);"
+        );
+        for sql in [
+            "SELECT $1, $2, $10, ROUND(amount);",
+            "SELECT cost$usd$, foo$$, café$tag$, ROUND(amount);",
+            "SELECT $1$, $a-b$, $unfinished, ROUND(amount);",
+        ] {
+            assert_eq!(code_only_for(sql, "query.sql").code, sql);
+        }
     }
 
     #[test]

@@ -805,6 +805,8 @@ mod tests {
         git.read(&["init", "-q"]).unwrap();
         for (path, source) in [
             ("view.php", "<p>Don't forget</p>\n<?php\nCheckout();"),
+            ("welcome.php", "Welcome, don't forget\n<?php\nCheckout();"),
+            ("example.php", "Checkout();\nCheckout();"),
             (
                 "mixed.php",
                 "<?php setup(); ?>\n<p>Checkout();</p>\n<?= Checkout() ?>",
@@ -816,7 +818,11 @@ mod tests {
         let names = BTreeSet::from(["Checkout".to_owned()]);
         assert_eq!(
             find(&git, &["model.php"], &names).unwrap(),
-            ["mixed.php:3:<?= Checkout() ?>", "view.php:3:Checkout();"]
+            [
+                "mixed.php:3:<?= Checkout() ?>",
+                "view.php:3:Checkout();",
+                "welcome.php:3:Checkout();",
+            ]
         );
     }
 
