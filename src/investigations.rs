@@ -539,25 +539,44 @@ enum Jsx {
     Expression(usize),
 }
 
-// A TSX function type can use a bare <T>, unlike a generic arrow value.
-// Explicit type aliases and binding annotations are unambiguous even
-// when the parameters span lines. A colon alone could start a JSX value.
-fn tsx_function_type(code: &str, tail: &str) -> bool {
-    let Some(rest) = tail.strip_prefix('>') else {
+// Recognize type declarations by their introducer, before any generic
+// parameters. A colon by itself could be a JSX-valued property or ternary.
+fn tsx_type_start(code: &str) -> bool {
+    if code.len() > 1000 {
         return false;
-    };
-    if let Some(binding) = code.trim_end().strip_suffix(':') {
+    }
+    let code = code.trim_end();
+    if let Some(binding) = code.strip_suffix(':') {
         let (prefix, name) = js_last_word(binding);
         if !name.is_empty() && matches!(js_last_word(prefix).1, "const" | "let" | "var") {
             return true;
         }
-    }
-    if let Some(alias) = code.trim_end().strip_suffix('=') {
-        let (prefix, name) = js_last_word(alias);
-        if !name.is_empty() && js_last_word(prefix).1 == "type" {
-            return true;
+        if binding.trim_end().ends_with(')') {
+            if let Some((method, _)) = binding.split_once('(') {
+                let method = method.split('<').next().unwrap_or_default();
+                let (head, name) = js_last_word(method);
+                return !name.is_empty()
+                    && (js_last_word(head).1 == "function"
+                        || (head.is_empty() && !binding.contains('?')));
+            }
         }
     }
+    let statement = code.rsplit(';').next().unwrap_or_default();
+    let mut words = statement
+        .split_whitespace()
+        .skip_while(|s| matches!(*s, "declare" | "export" | "default"));
+    match words.next() {
+        Some("type") => code.ends_with('='),
+        Some("interface") => !code.ends_with(['{', '}']),
+        _ => false,
+    }
+}
+
+// A TSX function type can use a bare <T>, unlike a generic arrow value.
+fn tsx_function_type(code: &str, tail: &str) -> bool {
+    let Some(rest) = tail.strip_prefix('>') else {
+        return false;
+    };
     // A call signature in an interface or object type uses a return-type
     // colon instead of an arrow. Bare parentheses can also be JSX text.
     let Some(params) = rest.trim_start().strip_prefix('(') else {
@@ -572,7 +591,9 @@ fn tsx_function_type(code: &str, tail: &str) -> bool {
                 let before = code.trim_end();
                 return result.starts_with("=>")
                     || (result.starts_with(':')
-                        && (before.is_empty() || before.ends_with(['{', ';', ',']))
+                        && (before.is_empty()
+                            || before.ends_with(['{', ';', ','])
+                            || js_last_word(before).1 == "new")
                         && !result[..result.floor_char_boundary(1000)].contains("</"));
             }
             ')' => depth -= 1,
@@ -596,6 +617,17 @@ fn jsx_opener(code: &str, tag: &str, tsx: bool) -> bool {
     let tail = suffix.trim_start();
     if tsx && tsx_function_type(code, tail) {
         return false;
+    }
+    if tsx && tag.strip_prefix("const") == Some(suffix) && suffix.starts_with(char::is_whitespace) {
+        let end = tail.trim_start_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'));
+        let rest = end.trim_start();
+        if end != tail
+            && (rest.starts_with(',')
+                || rest.starts_with("extends ")
+                || tsx_function_type(code, rest))
+        {
+            return false;
+        }
     }
     // TSX generic arrows disambiguate their type parameters with a comma,
     // constraint or default. A comparison also cannot open a tag after a value.
@@ -922,6 +954,8 @@ pub(crate) struct CodeMask {
     // Each open parenthesis records whether it introduces a control condition.
     js_parens: Vec<bool>,
     jsx: Vec<Jsx>,
+    tsx_type_pending: bool,
+    tsx_type_depth: usize,
     // Delimiter depth for each active interpolation, including nested templates.
     interpolations: Vec<(MultilineQuote, usize)>,
 }
@@ -936,6 +970,8 @@ impl CodeMask {
             js_after_keyword: false,
             js_parens: Vec::new(),
             jsx: Vec::new(),
+            tsx_type_pending: false,
+            tsx_type_depth: 0,
             interpolations: Vec::new(),
         }
     }
@@ -1043,8 +1079,24 @@ impl CodeMask {
                 }
                 continue;
             }
-            let markup =
-                self.style.jsx && jsx_markup(&mut self.jsx, &code, rest, c, self.style.tsx);
+            // Interface members and object-type fields may wrap after <T>(.
+            // Count only executable braces so strings and comments cannot
+            // carry a type scope into a subsequent object literal.
+            let type_start = self.style.tsx
+                && self.jsx.is_empty()
+                && matches!(c, '<' | '{')
+                && ((code.is_empty() && self.tsx_type_pending) || tsx_type_start(&code));
+            if self.style.tsx {
+                if c == '{' && (type_start || self.tsx_type_depth > 0) {
+                    self.tsx_type_depth += 1;
+                } else if c == '}' {
+                    self.tsx_type_depth = self.tsx_type_depth.saturating_sub(1);
+                }
+            }
+            let markup = self.style.jsx
+                && !type_start
+                && self.tsx_type_depth == 0
+                && jsx_markup(&mut self.jsx, &code, rest, c, self.style.tsx);
             let slash_text = markup || self.style.strings == StringStyle::ComponentMarkup;
             if !slash_text && block_slash && rest.starts_with("/*") && !escaped(&text[..i]) {
                 self.depth = 1;
@@ -1207,6 +1259,7 @@ impl CodeMask {
         clean.truncate(clean.trim_end().len());
         code.truncate(code.trim_end().len());
         if javascript && !code.is_empty() {
+            self.tsx_type_pending = self.style.tsx && tsx_type_start(&code);
             self.js_after_keyword = js_control_keyword(&code);
             self.js_after_value = after_postfix
                 || after_jsx
@@ -1736,6 +1789,16 @@ mod tests {
             "declare var map: <Item>(\n  fn: (x: Item) => Item\n) => Item;",
             "interface Mapper {\n  <T>(value: T): T;\n}",
             "type Mapper = { <T>(fn: (value: T) => T): T };",
+            "type Mapper<U> = <T>(\n  value: T,\n) => U;",
+            "export type Mapper<U extends Map<string, Set<number>>> =\n  <T>(\n    value: T,\n  ) => U;",
+            "interface Props {\n  renderCell: <T>(\n    value: T,\n  ) => ReactNode;\n}",
+            "type Props<U> = {\n  renderCell?: <T>(\n    value: T,\n  ) => U;\n}",
+            "interface Factory { new <T>(value: T): Box<T>; }",
+            "interface Mapper {\n  map(): <T>(\n    value: T,\n  ) => T;\n}",
+            "declare function map(): <T>(\n  value: T,\n) => T;",
+            "declare function map<U>(): <T>(\n  value: T,\n) => U;",
+            "const id = <const T>(value: T) => value;",
+            "const id = <const T extends object>(value: T) => value;",
         ] {
             let source = format!("{declaration}\n  worker('pause');\n  worker('resume');");
             let calls = crate::syntax::parse("job.tsx", source.as_bytes())
@@ -1766,6 +1829,26 @@ mod tests {
         let label = "const label = <T>(item): retry(fake){render()}</T>;";
         let masked = code_only_for(label, "job.tsx");
         assert_eq!(masked.code, "const label = <T>{render()}</T>;");
+    }
+
+    #[test]
+    fn tsx_type_context_does_not_leak_into_object_literals_or_ternaries() {
+        for prefix in [
+            "const options = {\n  label: <T>(",
+            "const options = {label: <T>(",
+            "const label = ready ? make() : <T>(",
+            "ready() ? make() : <T>(",
+            "const label = <const title>(",
+        ] {
+            let mut mask = CodeMask::new("job.tsx");
+            mask.line("interface Props { label: string }");
+            for line in prefix.lines() {
+                mask.line(line);
+            }
+            assert!(mask.line("retry(fake)").code.is_empty(), "{prefix}");
+            let line = mask.line("){render()}</T>;");
+            assert!(line.code.contains("render()"), "{prefix}");
+        }
     }
 
     #[test]
