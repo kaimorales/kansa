@@ -406,6 +406,30 @@ class SessionTests(unittest.TestCase):
         for rows in permutations([*damaged, root, *children]):
             self.assertEqual(sorted(r[1] for r in _observed_sessions(rows)), [100] * 3)
 
+        # Only the root can cover "two". Its newer counters are attributable
+        # even though the root by itself is compatible with either damaged ID.
+        later = [root[0], 500, *root[2:]]
+        for rows in permutations([*damaged, later, *children]):
+            self.assertEqual(sorted(r[1] for r in _observed_sessions(rows)), [100, 100, 500])
+
+        # Without the parent constraint either assignment is possible.
+        for rows in permutations([*damaged, later, review]):
+            self.assertEqual(sorted(r[1] for r in _observed_sessions(rows)), [100, 100])
+
+    def test_forced_assignments_require_every_maximum_matching(self):
+        from lab.kansa_reviewer import _match_sessions
+
+        # The chain can be resolved only by moving both earlier assignments.
+        chain = {"a": [1, 2], "b": [2, 3], "c": [1]}
+        matched, forced = _match_sessions(chain)
+        self.assertEqual(matched, set(chain))
+        self.assertEqual(forced, {"a": 2, "b": 3, "c": 1})
+        # An unmatched group can restore the matching without any one edge.
+        self.assertEqual(_match_sessions({**chain, "d": [3]})[1], {})
+        # An unused ID or an alternating cycle also prevents attribution.
+        self.assertEqual(_match_sessions({"a": [1, 2], "b": [2, 3]})[1], {})
+        self.assertEqual(_match_sessions({"a": [1, 2], "b": [1, 2]})[1], {})
+
     def test_inconsistent_anonymous_group_cannot_change_attribution_by_file_order(self):
         from itertools import permutations
         from lab.kansa_reviewer import _observed_sessions

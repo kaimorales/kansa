@@ -85,31 +85,44 @@ class KansaOptions(InstalledAgentOptions):
         return value
 
 
-def _match_sessions(candidates: dict) -> set:
-    """Match the most strongly supported groups first, using each ID once."""
-    owners = {}
-    for start in candidates:
-        # Find a free ID, possibly by moving a previously matched group
-        # to another candidate. Never evict that group to make room.
-        queue = [start]
-        via = {start: None}
-        for group in queue:
-            for key in candidates[group]:
-                if key not in owners:
-                    while True:
-                        owners[key] = group
-                        if group == start:
-                            break
-                        group, key = via[group]
-                    break
-                other = owners[key]
-                if other not in via:
-                    via[other] = (group, key)
-                    queue.append(other)
-            else:
+def _augment(candidates, owners, starts, excluded=None) -> bool:
+    """Find one more group an ID, reassigning other groups if needed."""
+    queue = list(starts)
+    via = dict.fromkeys(queue)
+    for group in queue:
+        for key in candidates[group]:
+            if (group, key) == excluded:
                 continue
-            break
-    return set(owners.values())
+            if key not in owners:
+                while True:
+                    owners[key] = group
+                    if via[group] is None:
+                        return True
+                    group, key = via[group]
+            other = owners[key]
+            if other not in via:
+                via[other] = (group, key)
+                queue.append(other)
+    return False
+
+
+def _match_sessions(candidates: dict) -> tuple[set, dict]:
+    """Prefer stronger overlap evidence, but update only uniquely assigned IDs."""
+    owners = {}
+    for group in candidates:
+        _augment(candidates, owners, [group])
+
+    matched = set(owners.values())
+    unmatched = candidates.keys() - matched
+    forced = {}
+    for key, group in owners.items():
+        # Removing one pair reduces the matching by one. If any now-unmatched
+        # group can restore its size without that pair, the ID is ambiguous.
+        alternative = owners.copy()
+        del alternative[key]
+        if not _augment(candidates, alternative, [group, *unmatched], (group, key)):
+            forced[group] = key
+    return matched, forced
 
 
 def _observed_sessions(sessions: list):
@@ -178,14 +191,12 @@ def _observed_sessions(sessions: list):
         return exact, row[1] + row[3], row[1], row[2], repr(group)
 
     groups = sorted((g for g in anonymous if measured[g] is not None), key=evidence, reverse=True)
-    matched = _match_sessions({g: candidates[g] for g in groups})
+    matched, forced = _match_sessions({g: candidates[g] for g in groups})
     for group in groups:
         if group not in matched:
             snapshots[group, group[0]] = anonymous[group]
-        elif len(candidates[group]) == 1:
-            snapshots[candidates[group][0]].extend(anonymous[group])
-        # Multiple possible IDs establish overlap but not which named
-        # measurement, if any, can safely advance to the anonymous counters.
+        elif group in forced:
+            snapshots[forced[group]].extend(anonymous[group])
 
     # Without metadata a rollout could be a copy of any session of this
     # model. Only add it to a unique group, never as a second measurement.
