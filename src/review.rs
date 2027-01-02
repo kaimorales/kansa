@@ -19,6 +19,24 @@ struct PendingReconcile {
     unconfirmed: usize,
 }
 
+fn oversized_pr_hint(limit: usize) -> String {
+    // GitHub diff capture stops at the limit. The full size is unknown.
+    let next = (limit as u64)
+        .saturating_mul(2)
+        .min(crate::github::PR_DIFF_CAP);
+    if next <= limit as u64 {
+        return "PR diff exceeds the 64 MiB process limit. Split the PR.".to_owned();
+    }
+    format!("PR diff exceeds max_diff_bytes ({limit}). Split the PR or try max_diff_bytes = {next} under [github] and rerun the review manually. The full size is unknown.")
+}
+
+#[test]
+fn pr_size_advice_respects_the_process_limit() {
+    let cap = crate::github::PR_DIFF_CAP as usize;
+    assert!(oversized_pr_hint(cap - 1).contains(&format!("max_diff_bytes = {cap} ")));
+    assert!(!oversized_pr_hint(cap).contains("max_diff_bytes ="));
+}
+
 fn is_repo_in_scope(cfg: &crate::config::GithubConfig, repo: &str) -> bool {
     let repo = repo.trim();
     let Some((owner, _)) = repo.split_once('/') else {
@@ -508,7 +526,7 @@ impl ReviewEngine {
 
         let limit = self.cfg.github.max_diff_bytes;
         let Some(diff) = self.gh.get_pr_diff(repo, detail.number, limit)? else {
-            let reason = format!("diff exceeds max_diff_bytes {limit}");
+            let reason = oversized_pr_hint(limit);
             warn!(repo, pr = detail.number, %reason, "skipping oversized PR");
             if !dry_run {
                 let current = self.gh.get_pr_detail(repo, detail.number)?;

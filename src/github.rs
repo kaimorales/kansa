@@ -7,6 +7,8 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+pub(crate) const PR_DIFF_CAP: u64 = 64 * 1024 * 1024;
+
 #[derive(Debug)]
 pub struct RateLimited;
 impl std::fmt::Display for RateLimited {
@@ -338,16 +340,15 @@ impl GithubClient {
         cmd.args(["pr", "diff", &pr_number.to_string(), "-R", repo])
             .env("GH_PROMPT_DISABLED", "1")
             .env("NO_COLOR", "1");
-        const HARD_LIMIT: u64 = 64 * 1024 * 1024;
         let cap = if limit == 0 {
-            HARD_LIMIT
+            PR_DIFF_CAP
         } else {
-            (limit as u64).min(HARD_LIMIT)
+            (limit as u64).min(PR_DIFF_CAP)
         };
         let (out, truncated) = crate::process::prefix(&mut cmd, Duration::from_secs(120), cap)?;
         if truncated {
             ensure!(
-                limit > 0 && limit as u64 <= HARD_LIMIT,
+                limit > 0 && limit as u64 <= PR_DIFF_CAP,
                 "PR diff exceeds the 64 MiB process limit"
             );
             return Ok(None);

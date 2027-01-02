@@ -411,7 +411,8 @@ def size(f):
     source.write_text(small + "# documentation\n" * 300)
     f.push("Add generated notes")
     check((f.path / "diff").stat().st_size > 4096, "Expected an oversized diff")
-    f.once()
+    result = f.once()
+    check("max_diff_bytes = 8192 under [github]" in result.stderr, result.stderr)
     check(f.state() == ("skipped",) and not f.count("models") and not f.count("posts"),
           "Oversized diff should skip inference")
     source.write_text(small)
