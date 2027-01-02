@@ -1179,6 +1179,7 @@ pub(crate) struct CodeMask {
     style: CommentStyle,
     depth: usize,
     return_scopes: Vec<bool>,
+    pending_return_method: bool,
     multiline: Option<MultilineQuote>,
     js_after_value: bool,
     js_after_keyword: bool,
@@ -1197,6 +1198,7 @@ impl CodeMask {
             style: comment_style(path),
             depth: 0,
             return_scopes: Vec::new(),
+            pending_return_method: false,
             multiline: None,
             js_after_value: false,
             js_after_keyword: false,
@@ -1289,7 +1291,19 @@ impl CodeMask {
         // A returned object can contain methods. Keep their executable
         // bodies separate from the enclosing fields, but still recognize
         // independent return objects inside those methods.
-        let mut inside = self.return_scopes.last() == Some(&true);
+        let javascript = self.style.strings.javascript();
+        let method = |prefix: &str| {
+            prefix.ends_with(')')
+                || prefix.ends_with("=>")
+                // A TypeScript return annotation can separate the parameter
+                // list from the body. A bare colon can instead be a ternary.
+                || javascript
+                    && prefix.len() <= 1000
+                    && prefix.ends_with(|c: char| c.is_alphanumeric() || "_$]>}".contains(c))
+                    && prefix.split(')').skip(1).any(|tail| tail.trim_start().starts_with(':'))
+        };
+        let opens_method = self.pending_return_method && code.starts_with('{');
+        let mut inside = self.return_scopes.last() == Some(&true) && !opens_method;
         for (index, brace) in code.match_indices(['{', '}']) {
             if brace == "}" {
                 self.return_scopes.pop();
@@ -1310,24 +1324,18 @@ impl CodeMask {
                 .strip_suffix('(')
                 .is_some_and(|s| s.trim_end().ends_with("=>"));
             if returned || !self.return_scopes.is_empty() {
-                // A TypeScript return annotation separates the parameter list
-                // from the method body. A bare colon after a call can instead
-                // introduce an object in the other branch of a ternary.
-                let typed_method = self.style.strings.javascript()
-                    && prefix.len() <= 1000
-                    && prefix.ends_with(|c: char| c.is_alphanumeric() || "_$]>}".contains(c))
-                    && prefix
-                        .split(')')
-                        .skip(1)
-                        .any(|tail| tail.trim_start().starts_with(':'));
                 let field = returned
                     || (self.return_scopes.last() == Some(&true)
-                        && !prefix.ends_with(')')
-                        && !typed_method
-                        && !prefix.ends_with("=>"));
+                        && !(index == 0 && opens_method)
+                        && !method(prefix));
                 self.return_scopes.push(field);
                 inside |= field;
             }
+        }
+        // Blank and comment-only lines do not consume a pending signature.
+        if !code.is_empty() {
+            self.pending_return_method =
+                javascript && self.return_scopes.last() == Some(&true) && method(code);
         }
         inside
     }
@@ -4048,37 +4056,60 @@ mod tests {
 
     #[test]
     fn typed_method_bodies_in_replayed_returns_are_not_fields() {
-        let patch =
-            "+++ b/cart.ts\n@@ -3,4 +3,5 @@\n a();\n b();\n c();\n+notify(retry(parse(raw)));\n },";
-        for signature in [
-            "save(): void",
-            "async save<T>(item: T): Promise<Result<T, Error>>",
-            "get saved(): boolean",
-            "render(): (index: number) => string",
-            "save(): { ok: boolean }",
+        for (path, opener) in [
+            ("cart.js", "save()\n{"),
+            ("cart.js", "save() // handler\n\n/* note */\n{"),
+            ("cart.js", "save: () =>\n{"),
+            ("cart.ts", "save(): void {"),
+            (
+                "cart.ts",
+                "async save<T>(item: T): Promise<Result<T, Error>> {",
+            ),
+            ("cart.ts", "get saved(): boolean {"),
+            ("cart.ts", "render(): (index: number) => string {"),
+            ("cart.ts", "save(): { ok: boolean } {"),
+            ("cart.ts", "save(): void\n{"),
+            (
+                "cart.ts",
+                "save(\n  item: Item\n): Promise<Result> /*\n note */\n{",
+            ),
+            ("cart.ts", "save(): { ok: boolean }\n{"),
         ] {
-            let source = format!("return {{\n  {signature} {{\na();\nb();\nc();\nnotify(retry(parse(raw)));\n}},\n}};");
-            let tasks =
-                super::plan_with_source(patch, &DirectCalls::new(), &[], |_| Some(source.clone()));
-            assert!(
-                !tasks.iter().any(|t| t.name == "contracts"),
-                "{signature}: {tasks:?}"
+            let first = opener.lines().count() + 2;
+            let patch = format!(
+                "--- a/{path}\n+++ b/{path}\n@@ -{first},4 +{first},5 @@\n a();\n b();\n c();\n+notify(retry(parse(raw)));\n }},"
             );
-            for expected in ["recovery", "boundaries", "propagation"] {
-                assert!(
-                    tasks.iter().any(|t| t.name == expected),
-                    "{signature}: {tasks:?}"
-                );
+            let source = format!(
+                "return {{\n{opener}\na();\nb();\nc();\nnotify(retry(parse(raw)));\n}},\n}};"
+            );
+            let tasks =
+                super::plan_with_source(&patch, &DirectCalls::new(), &[], |_| Some(source.clone()));
+            let checks: Vec<_> = tasks.iter().map(|t| t.name).collect();
+            assert_eq!(
+                checks,
+                ["recovery", "boundaries", "propagation"],
+                "{opener}"
+            );
+
+            let mut mask = CodeMask::new(path);
+            for line in source.lines().take(first - 1) {
+                mask.line(line);
             }
-            let mut mask = CodeMask::new("cart.ts");
-            mask.line("return {");
-            mask.line(&format!("{signature} {{"));
             assert!(mask.line("return {").in_return);
             assert!(mask.line("  total,").in_return);
             mask.line("};");
             assert!(!mask.line("notify();").in_return);
             mask.line("},");
             assert!(mask.line("  total,").in_return);
+        }
+        for field in ["data:", "data: ready ? read() :", "data: ready ? read()\n:"] {
+            let mut mask = CodeMask::new("cart.ts");
+            mask.line("return {");
+            for line in field.lines() {
+                mask.line(line);
+            }
+            mask.line("{");
+            assert!(mask.line("total,").in_return, "{field}");
         }
         let nested = "+++ b/cart.ts\n@@ -1,3 +1,4 @@\n return {\n   data: ready ? read() : {\n+    total,\n   },";
         assert!(names(nested).contains(&"contracts"));
