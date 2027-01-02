@@ -208,7 +208,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v29:{}:{}", self.grammar, self.oid)
+        format!("v30:{}:{}", self.grammar, self.oid)
     }
 }
 pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, usize)>>;
@@ -2304,10 +2304,19 @@ mod tests {
         assert!(leads(local, &single, direct).is_empty());
         assert!(leads("", direct, &single).is_empty());
         // Conditional assignments to one module binding still represent a single variable.
-        let cond_old = "let dial; if (native) { dial = () => 1; } else { dial = () => 2; } export { dial as connect, dial as query };";
-        let cond_head = "let dial; if (native) { dial = () => 3; } else { dial = () => 4; } export { dial as connect, dial as query };";
-        assert!(leads(cond_old, cond_head, direct).is_empty());
-        assert!(leads("", direct, cond_head).is_empty());
+        for (cond_old, cond_head) in [
+            (
+                "let dial; if (native) { dial = () => 1; } else { dial = () => 2; } export { dial as connect, dial as query };",
+                "let dial; if (native) { dial = () => 3; } else { dial = () => 4; } export { dial as connect, dial as query };",
+            ),
+            (
+                "let dial; native ? (dial = () => 1) : (dial = () => 2); export { dial as connect, dial as query };",
+                "let dial; native ? (dial = () => 3) : (dial = () => 4); export { dial as connect, dial as query };",
+            ),
+        ] {
+            assert!(leads(cond_old, cond_head, direct).is_empty());
+            assert!(leads("", direct, cond_head).is_empty());
+        }
         let default = format!("{local}export {{ dial as default, run as query }};");
         assert!(leads(
             local,
@@ -2553,6 +2562,17 @@ mod tests {
                 assert!(leads(&reordered).is_empty(), "{ext}: {old}");
                 assert!(leads(&old.replacen("=> 1", "=> 3", 1)).is_empty());
             }
+            let ternary_old = "const api = native ? { connect() { return 1 }, query() { return 1 } } : { connect() { return 2 }, query() { return 2 } };";
+            let ternary_swapped = "const api = native ? { connect() { return 2 }, query() { return 2 } } : { connect() { return 1 }, query() { return 1 } };";
+            let ternary_reordered = "const api = /* mode */ native ? { query() { return 1 }, connect() { return 1 } } : { connect() { return 2 }, query() { return 2 } };";
+            let leads = |head: &str| {
+                sibling_leads(ext, Some(ternary_old), head, sibling, &DiffMap::default())
+            };
+            let swapped = leads(ternary_swapped);
+            assert_eq!(swapped.len(), 1, "{ext}: ternary");
+            assert_eq!(swapped[0].shared, ["connect", "query"]);
+            assert!(leads(ternary_reordered).is_empty(), "{ext}: ternary");
+            assert!(leads(&ternary_old.replacen("return 1", "return 3", 1)).is_empty());
         }
     }
 

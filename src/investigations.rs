@@ -646,37 +646,6 @@ fn js_block_keyword(prefix: &str) -> bool {
     }
 }
 
-fn has_closing_angle(chars: &[char], start: usize) -> bool {
-    let mut depth = 0usize;
-    let mut angle = 1usize;
-    let mut idx = start + 1;
-    while idx < chars.len() {
-        match chars[idx] {
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => {
-                if depth == 0 {
-                    return false;
-                }
-                depth -= 1;
-            }
-            '=' if chars.get(idx + 1) == Some(&'>') => {
-                idx += 1;
-            }
-            '=' if depth == 0 => return false,
-            '<' if depth == 0 => angle += 1,
-            '>' if depth == 0 => {
-                angle -= 1;
-                if angle == 0 {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-        idx += 1;
-    }
-    false
-}
-
 // A bare binding ends at a line break before a slash. An initializer
 // can continue with division, including inside a call, array, or generic.
 fn js_uninitialized_binding(code: &str) -> bool {
@@ -690,6 +659,36 @@ fn js_uninitialized_binding(code: &str) -> bool {
         return false;
     }
     let rest: Vec<char> = words.flat_map(str::chars).collect();
+    // Match balanced '<...>' pairs in a single linear pass so long
+    // comparison chains like `let ok = a<b||a<b||...` stay O(n).
+    let mut open_angles: Vec<usize> = Vec::new();
+    let mut matched_angle = vec![false; rest.len()];
+    let mut depth: usize = 0;
+    let mut idx = 0;
+    while idx < rest.len() {
+        match rest[idx] {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                if depth == 0 {
+                    open_angles.clear();
+                } else {
+                    depth -= 1;
+                }
+            }
+            '=' if rest.get(idx + 1) == Some(&'>') => {
+                idx += 1;
+            }
+            '=' if depth == 0 => open_angles.clear(),
+            '<' if depth == 0 => open_angles.push(idx),
+            '>' if depth == 0 => {
+                if let Some(start) = open_angles.pop() {
+                    matched_angle[start] = true;
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
     let mut depth: usize = 0;
     let mut angle: usize = 0;
     let mut initialized = false;
@@ -701,8 +700,8 @@ fn js_uninitialized_binding(code: &str) -> bool {
             '=' if rest.get(idx + 1) == Some(&'>') => {
                 idx += 1;
             }
-            '<' if depth == 0 && (angle > 0 || has_closing_angle(&rest, idx)) => angle += 1,
-            '>' if depth == 0 => angle = angle.saturating_sub(1),
+            '<' if depth == 0 && matched_angle[idx] => angle += 1,
+            '>' if depth == 0 && angle > 0 => angle -= 1,
             ',' if depth == 0 && angle == 0 => initialized = false,
             '=' if depth == 0 && angle == 0 => initialized = true,
             _ => {}
@@ -2561,36 +2560,38 @@ fn mysql_closing_quote(text: &str, pos: usize) -> bool {
     {
         return false;
     }
-    let after_delim = before.ends_with([
-        ',', '(', '=', '<', '>', '!', '+', '-', '*', '/', '|', '&', ':',
-    ]) || before
-        .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .next()
-        .is_some_and(|word| {
-            matches!(
-                word.to_ascii_uppercase().as_str(),
-                "SELECT"
-                    | "WHERE"
-                    | "AND"
-                    | "OR"
-                    | "NOT"
-                    | "THEN"
-                    | "ELSE"
-                    | "WHEN"
-                    | "SET"
-                    | "VALUES"
-                    | "RETURN"
-                    | "LIKE"
-                    | "ILIKE"
-                    | "IN"
-                    | "CASE"
-                    | "HAVING"
-                    | "ON"
-                    | "DEFAULT"
-                    | "IS"
-            )
-        });
-    !after_delim || matches!(after.trim(), ";" | ")" | ");")
+    let after_delim = before.ends_with([',', '(', '=', '<', '>', '+', '|'])
+        || before
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .is_some_and(|word| {
+                matches!(
+                    word.to_ascii_uppercase().as_str(),
+                    "SELECT"
+                        | "WHERE"
+                        | "AND"
+                        | "OR"
+                        | "NOT"
+                        | "THEN"
+                        | "ELSE"
+                        | "WHEN"
+                        | "SET"
+                        | "VALUES"
+                        | "RETURN"
+                        | "LIKE"
+                        | "ILIKE"
+                        | "IN"
+                        | "CASE"
+                        | "HAVING"
+                        | "ON"
+                        | "DEFAULT"
+                        | "IS"
+                )
+            });
+    let trimmed = after.trim();
+    !after_delim
+        || trimmed.starts_with([';', ')'])
+        || (trimmed.starts_with(',') && trimmed.ends_with([';', ')']))
 }
 
 // Match whole words across camelCase and snake_case spellings.
@@ -4877,14 +4878,23 @@ mod tests {
             assert_eq!(mask.line("end'; SELECT real();").code, "; SELECT real();");
         }
         // MySQL backslash escapes inside single-quoted literals should not hide later statements.
-        let mysql_patch = "+++ b/query.sql\n@@ -1 +1,2 @@\n INSERT INTO t VALUES ('it\\'s');\n+SELECT ROUND(amount / 100, 2) FROM totals;";
-        let tasks = super::plan_with_source(mysql_patch, &DirectCalls::new(), &[], |_| {
-            Some(
-                "INSERT INTO t VALUES ('it\\'s');\nSELECT ROUND(amount / 100, 2) FROM totals;"
-                    .into(),
-            )
-        });
-        assert!(tasks.iter().any(|t| t.name == "boundaries"), "{tasks:?}");
+        for first in [
+            "INSERT INTO t VALUES ('it\\'s');",
+            "INSERT INTO notices VALUES ('Don\\'t panic!', 1);",
+            "INSERT INTO notices VALUES ('Don\\'t, ', 1);",
+        ] {
+            let mysql_patch = format!(
+                "+++ b/query.sql\n@@ -1 +1,2 @@\n {first}\n+SELECT ROUND(amount / 100, 2) FROM totals;"
+            );
+            let source = format!("{first}\nSELECT ROUND(amount / 100, 2) FROM totals;");
+            let tasks = super::plan_with_source(&mysql_patch, &DirectCalls::new(), &[], |_| {
+                Some(source.clone())
+            });
+            assert!(
+                tasks.iter().any(|t| t.name == "boundaries"),
+                "{first}: {tasks:?}"
+            );
+        }
         // Standard SQL multiline strings after a backslash-ended literal must keep their quote parity.
         for first in [
             "SELECT 'C:\\', 'line 1",
@@ -5070,6 +5080,8 @@ mod tests {
         assert!(super::js_before_generics(&comparison) == comparison);
         let source = "x>(0);".repeat(40_000);
         assert!(CodeMask::new("app.js").line(&source).code == source);
+        let comparisons = format!("let ok = {}a<b", "a<b||".repeat(40_000));
+        assert_eq!(CodeMask::new("app.js").line(&comparisons).code, comparisons);
         assert_eq!(
             super::js_before_generics("f<T extends { x: T; y: U }>"),
             "f"

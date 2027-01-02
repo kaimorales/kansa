@@ -579,14 +579,29 @@ fn introduces_owner(value: Node<'_>, source: &str) -> bool {
 
 // Fold only scope identifiers into the path. Hashing a whole class would
 // make one changed method appear to change every other method in the class.
-fn owner_scope(parent: u64, node: Node<'_>, source: &str, include_branches: bool) -> u64 {
+fn owner_scope(mut parent: u64, node: Node<'_>, source: &str, include_branches: bool) -> u64 {
+    if include_branches {
+        if let Some(enclosing) = node.parent().filter(|p| p.kind() == "ternary_expression") {
+            if enclosing
+                .child_by_field_name("consequence")
+                .is_some_and(|n| n.id() == node.id())
+            {
+                parent = hash_bytes(parent, b"ternary_consequence");
+            } else if enclosing
+                .child_by_field_name("alternative")
+                .is_some_and(|n| n.id() == node.id())
+            {
+                parent = hash_bytes(parent, b"ternary_alternative");
+            }
+        }
+    }
     let extend = |scope, name| hash_bytes(scope, &syntax_hash(name, source, false).to_le_bytes());
     let field = |key| node.child_by_field_name(key);
     let owns_methods = |key| field(key).is_some_and(|value| introduces_owner(value, source));
     let name = match node.kind() {
         // Hash guards, never branch contents or positions. Python has
         // explicit elif clauses, while JS/TS nest an if under the else.
-        "if_statement" | "elif_clause" => {
+        "if_statement" | "elif_clause" | "ternary_expression" => {
             if !include_branches {
                 return parent;
             }
