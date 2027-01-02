@@ -540,11 +540,18 @@ enum Jsx {
 }
 
 // A TSX function type can use a bare <T>, unlike a generic arrow value.
-// A type alias gives enough context even if the parameters span lines.
+// Explicit type aliases and binding annotations are unambiguous even
+// when the parameters span lines. A colon alone could start a JSX value.
 fn tsx_function_type(code: &str, tail: &str) -> bool {
     let Some(rest) = tail.strip_prefix('>') else {
         return false;
     };
+    if let Some(binding) = code.trim_end().strip_suffix(':') {
+        let (prefix, name) = js_last_word(binding);
+        if !name.is_empty() && matches!(js_last_word(prefix).1, "const" | "let" | "var") {
+            return true;
+        }
+    }
     if let Some(alias) = code.trim_end().strip_suffix('=') {
         let (prefix, name) = js_last_word(alias);
         if !name.is_empty() && js_last_word(prefix).1 == "type" {
@@ -1724,6 +1731,9 @@ mod tests {
             "export type Mapper = <Item> (\n  value: Item\n) => Item;",
             "type Mapper =\n  <T>(fn: (x: T) => T) => T;",
             "declare const map: <T>(value: T) => T;",
+            "declare const map: <T>(\n  value: T\n) => T;",
+            "export declare let map: <T>\n  (value: T) => T;",
+            "declare var map: <Item>(\n  fn: (x: Item) => Item\n) => Item;",
             "interface Mapper {\n  <T>(value: T): T;\n}",
             "type Mapper = { <T>(fn: (value: T) => T): T };",
         ] {
@@ -1748,6 +1758,11 @@ mod tests {
         let line = "const view = <T>(retry(parse(data))){render()}</T>;";
         let masked = code_only_for(line, "job.tsx");
         assert_eq!(masked.code, "const view = <T>{render()}</T>;");
+        let object = "const options = {label: <T>(retry(fake)){render()}</T>};";
+        assert_eq!(
+            code_only_for(object, "job.tsx").code,
+            "const options = {label: <T>{render()}</T>};"
+        );
         let label = "const label = <T>(item): retry(fake){render()}</T>;";
         let masked = code_only_for(label, "job.tsx");
         assert_eq!(masked.code, "const label = <T>{render()}</T>;");
