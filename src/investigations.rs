@@ -549,9 +549,16 @@ enum Jsx {
     Expression(usize),
 }
 
+#[derive(PartialEq)]
+enum TsxContinuation {
+    None,
+    Type,
+    Ternary,
+}
+
 // Recognize type declarations by their introducer, before any generic
 // parameters. A colon by itself could be a JSX-valued property or ternary.
-fn tsx_type_start(code: &str) -> bool {
+fn tsx_type_start(code: &str, previous: &TsxContinuation) -> bool {
     if code.len() > 1000 {
         return false;
     }
@@ -567,7 +574,9 @@ fn tsx_type_start(code: &str) -> bool {
                 let (head, name) = js_last_word(method);
                 return !name.is_empty()
                     && (js_last_word(head).1 == "function"
-                        || (head.is_empty() && !binding.contains('?')));
+                        || (head.is_empty()
+                            && *previous != TsxContinuation::Ternary
+                            && !binding.contains('?')));
             }
         }
     }
@@ -1009,7 +1018,7 @@ pub(crate) struct CodeMask {
     // Each open parenthesis records whether it introduces a control condition.
     js_parens: Vec<bool>,
     jsx: Vec<Jsx>,
-    tsx_type_pending: bool,
+    tsx_pending: TsxContinuation,
     tsx_type_depth: usize,
     // Delimiter depth for each active interpolation, including nested templates.
     interpolations: Vec<(MultilineQuote, usize)>,
@@ -1025,7 +1034,7 @@ impl CodeMask {
             js_after_keyword: false,
             js_parens: Vec::new(),
             jsx: Vec::new(),
-            tsx_type_pending: false,
+            tsx_pending: TsxContinuation::None,
             tsx_type_depth: 0,
             interpolations: Vec::new(),
         }
@@ -1051,7 +1060,7 @@ impl CodeMask {
             && self.js_after_keyword == other.js_after_keyword
             && self.js_parens == other.js_parens
             && self.jsx == other.jsx
-            && self.tsx_type_pending == other.tsx_type_pending
+            && self.tsx_pending == other.tsx_pending
             && self.tsx_type_depth == other.tsx_type_depth
             && self.interpolations == other.interpolations
             && (!component(&self.style.strings)
@@ -1167,7 +1176,8 @@ impl CodeMask {
             let type_start = self.style.tsx
                 && self.jsx.is_empty()
                 && matches!(c, '<' | '{')
-                && ((code.is_empty() && self.tsx_type_pending) || tsx_type_start(&code));
+                && ((code.is_empty() && self.tsx_pending == TsxContinuation::Type)
+                    || tsx_type_start(&code, &self.tsx_pending));
             if self.style.tsx {
                 if c == '{' && (type_start || self.tsx_type_depth > 0) {
                     self.tsx_type_depth += 1;
@@ -1341,7 +1351,17 @@ impl CodeMask {
         clean.truncate(clean.trim_end().len());
         code.truncate(code.trim_end().len());
         if javascript && !code.is_empty() {
-            self.tsx_type_pending = self.style.tsx && tsx_type_start(&code);
+            if self.style.tsx {
+                // After a trailing question mark, "fallback() :" separates
+                // ternary branches even when the call starts a fresh line.
+                self.tsx_pending = if code.ends_with('?') && !code.ends_with("??") {
+                    TsxContinuation::Ternary
+                } else if tsx_type_start(&code, &self.tsx_pending) {
+                    TsxContinuation::Type
+                } else {
+                    TsxContinuation::None
+                };
+            }
             self.js_after_keyword = js_control_keyword(&code);
             self.js_after_value = after_postfix
                 || after_jsx
@@ -1919,6 +1939,55 @@ mod tests {
         let label = "const label = <T>(item): retry(fake){render()}</T>;";
         let masked = code_only_for(label, "job.tsx");
         assert_eq!(masked.code, "const label = <T>{render()}</T>;");
+    }
+
+    #[test]
+    fn tsx_split_ternary_keeps_jsx_text_out_of_type_positions() {
+        for otherwise in [
+            "fallback() : <code>src/*.ts</code>;",
+            "fallback() :\n  <code>src/*.ts</code>;",
+            "fallback() : {\n  hint: <code>src/*.ts</code>,\n};",
+            "fallback() :\n  { hint: <code>src/*.ts</code> };",
+        ] {
+            let mut mask = CodeMask::new("job.tsx");
+            mask.line("const view = ready ? // choose");
+            mask.line("/* true branch */");
+            for line in otherwise.lines() {
+                mask.line(line);
+            }
+            let call = "return retry(parse(data));";
+            assert_eq!(mask.line(call).code, call, "{otherwise}");
+        }
+        let mut mask = CodeMask::new("job.tsx");
+        mask.line("const view = ready ?");
+        let line = mask.line("fallback() : <p>Checkout(){render()}</p>;");
+        assert_eq!(line.code, "fallback() : <p>{render()}</p>;");
+
+        let patch = "+++ b/job.tsx\n@@ -2 +2,2 @@\n fallback() : <code>src/*.ts</code>;\n+return retry(parse(data));";
+        let tasks = super::plan_with_source(patch, &DirectCalls::new(), &[], |_| {
+            Some("const view = ready ?\nfallback() : <code>src/*.ts</code>;\nreturn retry(parse(data));".into())
+        });
+        assert!(tasks.iter().any(|task| task.name == "recovery"));
+        assert!(tasks.iter().any(|task| task.name == "boundaries"));
+    }
+
+    #[test]
+    fn tsx_method_return_types_survive_a_preceding_ternary() {
+        let mut mask = CodeMask::new("job.tsx");
+        for line in [
+            "const label = ready ?",
+            "  fallback() : null;",
+            "class Factory {",
+            "  map(): <T>(",
+        ] {
+            mask.line(line);
+        }
+        assert_eq!(mask.line("    item: T,").code, "item: T,");
+        mask.line("  ) => T {");
+        assert_eq!(
+            mask.line("return makeMapper();").code,
+            "return makeMapper();"
+        );
     }
 
     #[test]
