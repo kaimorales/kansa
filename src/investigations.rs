@@ -750,7 +750,35 @@ enum TsxContinuation {
     None,
     Parameter,
     Type,
+    Alias,
+    AliasOperand,
     Ternary,
+}
+
+// A completed type can continue with a union or intersection. Only an
+// unfinished operand carries type context into an arbitrary next line.
+fn tsx_alias(code: &str, previous: &TsxContinuation) -> bool {
+    let statement = code.rsplit(';').next().unwrap_or_default().trim_start();
+    if statement.len() > 1000 {
+        return false;
+    }
+    let mut words = statement
+        .split_whitespace()
+        .skip_while(|s| matches!(*s, "declare" | "export"));
+    if words.next() == Some("type")
+        && words.next().is_some_and(|name| {
+            name.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '$'))
+        })
+        && statement.contains('=')
+    {
+        return true;
+    }
+    !code.contains(';')
+        && (*previous == TsxContinuation::AliasOperand
+            || (*previous == TsxContinuation::Alias
+                && statement.starts_with(['|', '&'])
+                && !statement.starts_with("||")
+                && !statement.starts_with("&&")))
 }
 
 // Recognize type declarations by their introducer, before any generic
@@ -758,6 +786,9 @@ enum TsxContinuation {
 fn tsx_type_start(code: &str, previous: &TsxContinuation, in_params: bool) -> bool {
     if code.len() > 1000 {
         return false;
+    }
+    if tsx_alias(code, previous) {
+        return true;
     }
     // Grouping and union/intersection separators can precede a generic
     // signature. Follow them back to the declaration, never through || or &&.
@@ -816,11 +847,7 @@ fn tsx_type_start(code: &str, previous: &TsxContinuation, in_params: bool) -> bo
     let mut words = statement
         .split_whitespace()
         .skip_while(|s| matches!(*s, "declare" | "export" | "default"));
-    match words.next() {
-        Some("type") => code.ends_with('='),
-        Some("interface") => !code.ends_with(['{', '}']),
-        _ => false,
-    }
+    words.next() == Some("interface") && !code.ends_with(['{', '}'])
 }
 
 // A TSX function type can use a bare <T>, unlike a generic arrow value.
@@ -2232,7 +2259,13 @@ impl CodeMask {
         code.truncate(code.trim_end().len());
         if javascript && !code.is_empty() {
             if self.style.tsx {
-                self.tsx_pending = if tsx_type_start(
+                self.tsx_pending = if tsx_alias(&code, &self.tsx_pending) {
+                    if code.ends_with(['=', '<', ',', '|', '&', '(', '[']) {
+                        TsxContinuation::AliasOperand
+                    } else {
+                        TsxContinuation::Alias
+                    }
+                } else if tsx_type_start(
                     &code,
                     &self.tsx_pending,
                     self.tsx_delimiters.last() == Some(&'('),
@@ -3114,6 +3147,25 @@ mod tests {
     }
 
     #[test]
+    fn tsx_aliases_keep_wrapped_function_types_out_of_markup() {
+        for alias in [
+            "type Handlers = Record<string, <T>(\n item: T,\n) => void>;",
+            "type Handlers = Record<\n string,\n <T>(\n item: T,\n) => void>;",
+            "type Fn =\n | null\n | <T>(\n item: T,\n) => void;",
+            "export type Fn = Base\n & Other\n & <T>(\n item: T,\n) => void",
+        ] {
+            let mut mask = CodeMask::new("job.tsx");
+            for line in alias.lines() {
+                mask.line(line);
+            }
+            let statement = "const value = retry(parse(raw));";
+            assert_eq!(mask.line(statement).code, statement, "{alias}");
+            let view = mask.line("const view = <T>(hidden()){render()}</T>;");
+            assert_eq!(view.code, "const view = <T>{render()}</T>;");
+        }
+    }
+
+    #[test]
     fn tsx_generic_function_types_keep_following_commands_visible() {
         for declaration in [
             "type Mapper = <T>(value: T) => T;",
@@ -3347,6 +3399,7 @@ mod tests {
     #[test]
     fn tsx_type_context_does_not_leak_into_object_literals_or_ternaries() {
         for prefix in [
+            "type = <T>(",
             "const options = {\n  label: <T>(",
             "const options = {label: <T>(",
             "const run = (view = <T>(",
