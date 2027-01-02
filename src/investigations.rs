@@ -27,23 +27,56 @@ impl HunkMasks {
         new: &str,
         start: u32,
         read_head: &mut impl FnMut(&str) -> Option<String>,
-        mut changed: impl FnMut(u32, MaskedLine, MaskedLine),
+        changed: impl FnMut(u32, MaskedLine, MaskedLine),
     ) -> &mut (CodeMask, CodeMask) {
-        let fresh = || (CodeMask::new(old), CodeMask::new(new));
-        let pair = self.pair.get_or_insert_with(fresh);
+        self.pair
+            .get_or_insert_with(|| (CodeMask::new(old), CodeMask::new(new)));
+        if start > self.next.max(1) && !self.replay(new, Some(start), read_head, changed) {
+            // The gap extends beyond the prefix. Use hunk-local evidence.
+            self.pair = Some((CodeMask::new(old), CodeMask::new(new)));
+        }
+        self.pair.as_mut().unwrap()
+    }
+
+    // After the final hunk, unchanged source can still switch between code
+    // and text. Replay only until the two scanners agree or the prefix ends.
+    pub(crate) fn finish(
+        &mut self,
+        new: &str,
+        mut remaining: std::str::Lines<'_>,
+        read_head: &mut impl FnMut(&str) -> Option<String>,
+        changed: impl FnMut(u32, MaskedLine, MaskedLine),
+    ) {
+        if self.next != 0
+            && !remaining
+                .find(|line| !line.starts_with(r"\ No newline"))
+                .is_some_and(|line| line.starts_with("@@ "))
+        {
+            self.replay(new, None, read_head, changed);
+        }
+    }
+
+    fn replay(
+        &mut self,
+        new: &str,
+        stop: Option<u32>,
+        read_head: &mut impl FnMut(&str) -> Option<String>,
+        mut changed: impl FnMut(u32, MaskedLine, MaskedLine),
+    ) -> bool {
+        let Some(pair) = self.pair.as_mut() else {
+            return true;
+        };
         let next = self.next.max(1);
-        if start <= next || new.is_empty() || !pair.1.has_block_comments() {
-            return pair;
+        if new.is_empty() || !pair.1.has_block_comments() || (stop.is_none() && pair.0 == pair.1) {
+            return true;
         }
         let prefix = self
             .prefix
             .get_or_insert_with(|| read_head(new).unwrap_or_default());
-        while self.cursor < start - 1 {
+        while stop.map_or_else(|| pair.0 != pair.1, |line| self.cursor < line - 1) {
             let rest = &prefix[self.offset..];
             if rest.is_empty() {
-                // The gap extends beyond the prefix. Use hunk-local evidence.
-                *pair = fresh();
-                break;
+                return false;
             }
             let len = rest.find('\n').map_or(rest.len(), |i| i + 1);
             self.offset += len;
@@ -62,7 +95,7 @@ impl HunkMasks {
                 }
             }
         }
-        pair
+        true
     }
 }
 
@@ -157,6 +190,16 @@ pub fn plan_with_source(
             }
             masks.next = hunk.next_new;
             if hunk.done() {
+                if let Some(path) = path.filter(|_| old.is_some() && new.is_some()) {
+                    masks.finish(
+                        path,
+                        lines.clone(),
+                        &mut read_head,
+                        |number, before, after| {
+                            record_lines(&mut rows, path, number, 0, Some(before), Some(after));
+                        },
+                    );
+                }
                 leads.inspect(&rows, calls, &mut previous_command);
             }
         }
@@ -2880,6 +2923,36 @@ mod tests {
         assert_eq!(tasks[0].name, "contracts");
         assert!(tasks[0].brief.contains("unchanged consumers"));
         assert!(tasks[0].brief.contains("version gates"));
+    }
+
+    #[test]
+    fn comment_state_after_the_last_hunk_reaches_the_unchanged_tail() {
+        let patch =
+            "--- a/store.js\n+++ b/store.js\n@@ -1,4 +1,4 @@\n-//*\n+/*\n a();\n b();\n c();";
+        let source = "/*\na();\nb();\nc();\n  fsync(fd);\n//*/\nretry(parse(x));";
+        for suffix in [
+            "",
+            "\ndiff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-a\n+b",
+        ] {
+            let tasks = super::plan_with_source(
+                &format!("{patch}{suffix}"),
+                &DirectCalls::new(),
+                &[],
+                |path| {
+                    assert_eq!(path, "store.js");
+                    Some(source.into())
+                },
+            );
+            assert!(
+                tasks
+                    .iter()
+                    .any(|t| t.name == "durability"
+                        && t.brief.contains("head location `store.js:5`")),
+                "{tasks:?}"
+            );
+            assert!(!tasks.iter().any(|t| t.name == "boundaries"));
+        }
+        assert!(super::plan_with_source(patch, &DirectCalls::new(), &[], |_| None).is_empty());
     }
 
     #[test]

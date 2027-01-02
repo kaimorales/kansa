@@ -171,6 +171,14 @@ pub(super) fn symbols_with_source(
                     }
                 }
                 masks.next = hunk.next_new;
+                if hunk.done() && names.len() < 10 && before_path.is_some() {
+                    if let Some(path) = after_path {
+                        masks.finish(path, lines.clone(), &mut read_head, |_, before, after| {
+                            record(&mut names, &before.clean, before.code);
+                            record(&mut names, &after.clean, after.code);
+                        });
+                    }
+                }
                 continue;
             }
         }
@@ -405,6 +413,16 @@ pub(super) fn find(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_hunk_exposes_declarations_only_until_the_comment_ends() {
+        let patch = "--- a/model.swift\n+++ b/model.swift\n@@ -1,4 +1,4 @@\n-/*\n+//*\n a\n b\n c";
+        let source = "//*\na\nb\nc\n    func loadOrder() {}\n// */\nfunc unchanged() {}";
+        assert_eq!(
+            symbols_with_source(patch, "", |_| Some(source.into())),
+            BTreeSet::from(["loadOrder".into()])
+        );
+    }
 
     #[test]
     fn gap_declarations_are_collected_only_when_their_executable_state_changes() {
