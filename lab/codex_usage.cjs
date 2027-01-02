@@ -201,9 +201,15 @@ async function usage(file) {
       // credit holds. A delayed tagged snapshot can revoke that credit.
       const reopening = typeof id === "string" && (id === provisionalId || id === pendingStart?.id);
       if (pendingStart && id === pendingStart.id) {
-        // A delayed start for an ended task is a replay.
+        // Only a tagged end settles a provisional turn. An explicit
+        // start after an anonymous end still needs its own completion.
+        if (pendingStart.end === "untagged") {
+          pendingStart.end = undefined;
+          pendingStart.requiresId = true;
+          continue;
+        }
         if (pendingStart.end) continue;
-        if (taskCounted) {
+        if (taskCounted || pendingStart.at) {
           pendingStart.at ??= prev;
           pendingStart.requiresId = true;
           continue;
@@ -230,7 +236,7 @@ async function usage(file) {
       if (pendingStart?.at && id === pendingStart.id) {
         // An older counter may still prove this start was a replay.
         // Remember the end in that interpretation only.
-        pendingStart.end ??= "matched";
+        if (pendingStart.end !== "mismatch") pendingStart.end = "matched";
         continue;
       }
       if (pendingStart && id === pendingStart.id) pendingStart = undefined;
@@ -247,9 +253,6 @@ async function usage(file) {
       if (pendingStart?.at) {
         if (id !== undefined) {
           if (!pendingStart.refresh) pendingStart.end = "mismatch";
-          // These IDs closed after the start. Their echoes cannot
-          // resolve it, even though they are now in closedTurns.
-          (pendingStart.laterIds ??= new Set()).add(id);
         } else if (!pendingStart.end && !pendingStart.requiresId
                    && prev.some((n, i) => n > pendingStart.at[i])) {
           pendingStart.end = "untagged";
@@ -270,8 +273,13 @@ async function usage(file) {
       turnOpen = false;
       if (!pendingStart?.at) pendingStart = undefined;
       taskHasTurnId = false;
-      if (typeof id === "string") closedTurns.add(id);
-      if (typeof turnId === "string") closedTurns.add(turnId);
+      // The end can inherit its ID from the counter. Neither form is
+      // evidence from a turn that was already closed at the start.
+      for (const ended of [id, turnId]) {
+        if (typeof ended !== "string") continue;
+        closedTurns.add(ended);
+        if (pendingStart) (pendingStart.laterIds ??= new Set()).add(ended);
+      }
       provisionalId = complete && id === undefined ? turnId : undefined;
       completedId = complete ? turnId ?? id : undefined;
       turnId = complete ? undefined : null;
@@ -355,7 +363,7 @@ async function usage(file) {
         if (turnOpen && turnId === undefined && typeof id === "string" && !closedTurns.has(id)) {
           // Identifying this counter does not settle whether a preceding
           // completion had already closed the task that earned it.
-          if (!pendingStart?.end || pendingStart.refresh) pendingStart = undefined;
+          if (!pendingStart?.end) pendingStart = undefined;
           turnId = id;
         }
         // A closed turn still contributes observed totals, never new credit.
