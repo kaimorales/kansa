@@ -67,13 +67,19 @@ impl HunkMasks {
             return true;
         };
         let next = self.next.max(1);
-        if new.is_empty() || !pair.1.has_block_comments() || (stop.is_none() && pair.0 == pair.1) {
+        if new.is_empty()
+            || !pair.1.has_block_comments()
+            || (stop.is_none() && pair.0.same_state(&pair.1))
+        {
             return true;
         }
         let prefix = self
             .prefix
             .get_or_insert_with(|| read_head(new).unwrap_or_default());
-        while stop.map_or_else(|| pair.0 != pair.1, |line| self.cursor < line - 1) {
+        while stop.map_or_else(
+            || !pair.0.same_state(&pair.1),
+            |line| self.cursor < line - 1,
+        ) {
             let rest = &prefix[self.offset..];
             if rest.is_empty() {
                 return false;
@@ -168,7 +174,7 @@ pub fn plan_with_source(
                 // repair both scanners before consuming this line. Effects
                 // of an added call (e.g. a trailing comment) belong only to HEAD.
                 let new_line = (!removed).then(|| {
-                    let shared = new_mask.continued() && old_mask == new_mask;
+                    let shared = new_mask.continued() && old_mask.same_state(new_mask);
                     let (line, recovered) = new_mask.head_line(input, path, number, indent, calls);
                     if recovered && shared {
                         *old_mask = CodeMask::new(old_path);
@@ -988,7 +994,6 @@ impl MultilineQuote {
     }
 }
 
-#[derive(PartialEq)]
 pub(crate) struct CodeMask {
     style: CommentStyle,
     depth: usize,
@@ -1022,6 +1027,30 @@ impl CodeMask {
 
     pub(crate) fn has_block_comments(&self) -> bool {
         !matches!(self.style.blocks, BlockComments::None)
+    }
+
+    // Renames may change the language flags. Compare what carries over
+    // from earlier lines, including mode switches within component files.
+    fn same_state(&self, other: &Self) -> bool {
+        use StringStyle::{Component, ComponentMarkup, ComponentScript, ComponentStyle};
+        let component = |style: &StringStyle| {
+            matches!(
+                style,
+                Component | ComponentMarkup | ComponentScript | ComponentStyle
+            )
+        };
+        self.depth == other.depth
+            && self.multiline == other.multiline
+            && self.js_after_value == other.js_after_value
+            && self.js_after_keyword == other.js_after_keyword
+            && self.js_parens == other.js_parens
+            && self.jsx == other.jsx
+            && self.tsx_type_pending == other.tsx_type_pending
+            && self.tsx_type_depth == other.tsx_type_depth
+            && self.interpolations == other.interpolations
+            && (!component(&self.style.strings)
+                || !component(&other.style.strings)
+                || self.style.strings == other.style.strings)
     }
 
     fn continued(&self) -> bool {
@@ -2134,6 +2163,18 @@ mod tests {
     }
 
     #[test]
+    fn renames_with_equivalent_state_do_not_spend_prefix_reads() {
+        for (old, new) in [("js", "ts"), ("jsx", "tsx"), ("ts", "tsx"), ("mjs", "mts")] {
+            let patch = format!(
+                "--- a/view.{old}\n+++ b/view.{new}\n@@ -1 +1 @@\n-const i = 1;\n+const i = 2;"
+            );
+            super::plan_with_source(&patch, &DirectCalls::new(), &[], |_| {
+                panic!("unexpected read: {old} -> {new}")
+            });
+        }
+    }
+
+    #[test]
     fn recovering_at_unchanged_calls_does_not_turn_them_into_edits() {
         let prefix = format!("const text = `{}\ncontinued\n", "x".repeat(128 * 1024));
         let source = format!("{prefix}end`;\n// new\nworker('pause');\nworker('resume');");
@@ -2155,15 +2196,17 @@ mod tests {
             .direct_calls();
         let calls = DirectCalls::from([("app.ts".into(), calls)]);
         let patch = "--- a/app.ts\n+++ b/app.ts\n@@ -2,4 +2,4 @@\n end`;\n+log('ok');\n retry(parse(data));\n-fsync(fd);\n done();";
-        let tasks = super::plan(patch, &calls, &[]);
-        assert!(
-            tasks.iter().any(|task| task.name == "durability"),
-            "{tasks:?}"
-        );
-        assert!(
-            !tasks.iter().any(|task| task.name == "boundaries"),
-            "{tasks:?}"
-        );
+        for patch in [patch.to_owned(), patch.replace("a/app.ts", "a/app.js")] {
+            let tasks = super::plan(&patch, &calls, &[]);
+            assert!(
+                tasks.iter().any(|task| task.name == "durability"),
+                "{tasks:?}"
+            );
+            assert!(
+                !tasks.iter().any(|task| task.name == "boundaries"),
+                "{tasks:?}"
+            );
+        }
 
         // A new call's opening comment only applies on the new side.
         let source = "const text = `example\nend`;\nlog('ok'); /*\nfsync(fd);\n*/\ndone();";
