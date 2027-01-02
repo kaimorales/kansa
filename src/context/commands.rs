@@ -5,6 +5,7 @@ use crate::investigations::{code_only_for, CodeMask, MaskedLine};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 struct Invocation<'a> {
@@ -148,7 +149,7 @@ fn scan_blob<T: Send + 'static>(
     if limit == 0 {
         return None;
     }
-    let (status, (matched, used), _, stopped) = crate::process::capture_with(
+    let result = crate::process::capture_with(
         &mut git.command(&["cat-file", "blob", &format!("HEAD:{path}")]),
         None,
         timeout,
@@ -187,8 +188,18 @@ fn scan_blob<T: Send + 'static>(
             let used = limit - reader.get_ref().limit() as usize + lookahead;
             Ok(((state, used), stopped))
         },
-    )
-    .ok()?;
+    );
+    let (status, (matched, used), _, stopped) = match result {
+        Ok(output) => output,
+        Err(error) => {
+            // Only a process that never started is known to have consumed
+            // no bytes. Other I/O failures leave the allowance exhausted.
+            if error.is::<crate::process::NotLaunched>() {
+                *bytes_left = budget;
+            }
+            return None;
+        }
+    };
     *bytes_left = budget.saturating_sub(used);
     (stopped || status.success()).then_some(matched)
 }
@@ -364,15 +375,23 @@ impl Patterns {
         let mut rows = Vec::new();
         let mut seen = BTreeSet::new();
         let mut bytes_left = 128 * 1024;
-        let mut grep = Grep {
+        // Keep ownership of the grep reader here. A failed cat-file must
+        // not discard queued rows or prevent reading subsequent batches.
+        let grep = Arc::new(Mutex::new(Grep {
             input,
             queued: VecDeque::new(),
             partial: Vec::new(),
             eof: false,
-        };
+        }));
         while rows.len() < 6 && start.elapsed() < TIMEOUT {
-            let Some((path, mut target, mut text)) = grep.next(&mut bytes_left)? else {
-                return Ok((rows, !grep.eof));
+            let (path, mut target, mut text) = {
+                let mut reader = grep
+                    .lock()
+                    .map_err(|_| io::Error::other("grep reader poisoned"))?;
+                let Some(row) = reader.next(&mut bytes_left)? else {
+                    return Ok((rows, !reader.eof));
+                };
+                row
             };
             if changed.contains(&path) || seen.contains(&path) || !self.candidate(&path, &text) {
                 continue;
@@ -392,14 +411,15 @@ impl Patterns {
             }
             let patterns = self.clone();
             let file = path.clone();
-            let Some((next, matched)) = scan_blob(
+            let stream = Arc::clone(&grep);
+            let matched = scan_blob(
                 git,
                 &path,
                 mask,
                 TIMEOUT.saturating_sub(start.elapsed()),
                 &mut bytes_left,
-                (grep, None),
-                move |(grep, matched), number, line, remaining| {
+                None,
+                move |matched, number, line, remaining| {
                     if number != target {
                         return Ok(false);
                     }
@@ -410,6 +430,9 @@ impl Patterns {
                     // Git emits each path contiguously. Keep the mask and
                     // source position until the first match or next file,
                     // even when its next hit falls in a later grep batch.
+                    let mut grep = stream
+                        .lock()
+                        .map_err(|_| io::Error::other("grep reader poisoned"))?;
                     while let Some(row) = grep.next(remaining)? {
                         if row.0 != file {
                             grep.queued.push_front(row);
@@ -422,13 +445,12 @@ impl Patterns {
                     }
                     Ok(true)
                 },
-            ) else {
-                break;
-            };
-            grep = next;
-            if let Some(row) = matched {
+            );
+            // Verification consumes a file's eligible hits in order. Do
+            // not retry an unavailable blob for every remaining grep row.
+            seen.insert(path);
+            if let Some(row) = matched.flatten() {
                 rows.push(row);
-                seen.insert(path);
             }
         }
         Ok((rows, true))
@@ -463,13 +485,21 @@ impl<R: Read> Grep<R> {
                     .rposition(|&b| b == b'\n')
                     .map_or(0, |i| i + 1)
             };
-            let hits = String::from_utf8_lossy(&self.partial[..end]);
-            self.queued
-                .extend(super::grep_rows(&hits).filter_map(|(path, number, text)| {
-                    let text = text.trim();
-                    (path.len() + text.len() <= 200 && !text.chars().any(char::is_control))
-                        .then(|| (path.to_owned(), number, text.to_owned()))
-                }));
+            self.queued.extend(
+                self.partial[..end]
+                    .split(|&b| b == b'\n')
+                    .filter_map(|line| {
+                        // A lossy filename can resolve to a different HEAD blob.
+                        // Only source text can safely use replacement characters.
+                        let nul = line.iter().position(|&b| b == 0)?;
+                        std::str::from_utf8(&line[..nul]).ok()?;
+                        let line = String::from_utf8_lossy(line);
+                        let (path, number, text) = super::grep_rows(&line).next()?;
+                        let text = text.trim();
+                        (path.len() + text.len() <= 200 && !text.chars().any(char::is_control))
+                            .then(|| (path.to_owned(), number, text.to_owned()))
+                    }),
+            );
             self.partial.drain(..end);
         }
         Ok(self.queued.pop_front())
@@ -662,6 +692,59 @@ mod tests {
                 "z.sh:2:book list"
             ]
         );
+    }
+
+    #[test]
+    fn failed_blob_verification_preserves_queued_and_later_grep_hits() {
+        let temp = tempfile::tempdir().unwrap();
+        let patterns = Patterns {
+            bare: "book list".into(),
+            wrappers: ["book('list')".into(), "book(\"list\")".into()],
+            argv: ["['book', 'list']".into(), "[\"book\", \"list\"]".into()],
+            tool_len: 4,
+        };
+        // A valid grep path whose blob cannot be resolved. The shell hit
+        // is queued, and the last caller needs a second batch from grep.
+        let mut input = b"HEAD:a.ts\x002\x00book('list');\nHEAD:b.sh\x001\x00book list\nHEAD:c.ts\x001\x00// book list ".to_vec();
+        input.resize(64 * 1024 - 1, b'x');
+        input.extend_from_slice(b"\nHEAD:z.js\x001\x00book('list');\n");
+        for bin in ["git", "missing-kansa-git-binary"] {
+            let git = Repo {
+                bin,
+                dir: temp.path(),
+            };
+            let (rows, _) = patterns
+                .collect(
+                    &git,
+                    &BTreeSet::new(),
+                    io::Cursor::new(input.clone()),
+                    Instant::now(),
+                )
+                .unwrap();
+            assert_eq!(rows, ["b.sh:1:book list", "z.js:1:book('list');"], "{bin}");
+        }
+    }
+
+    #[test]
+    fn grep_rejects_invalid_path_bytes_without_losing_other_rows() {
+        let input = b"HEAD:a\xff.ts\x002\x00book('list');\nHEAD:b\xff.sh\x001\x00book list\nHEAD:c\xef\xbf\xbd.js\x001\x00book('list'); // \xff\n";
+        let mut grep = Grep {
+            input: &input[..],
+            queued: VecDeque::new(),
+            partial: Vec::new(),
+            eof: false,
+        };
+        let mut left = 128 * 1024;
+        assert_eq!(
+            grep.next(&mut left).unwrap(),
+            Some((
+                "c\u{fffd}.js".to_owned(),
+                1,
+                "book('list'); // \u{fffd}".to_owned()
+            ))
+        );
+        assert_eq!(grep.next(&mut left).unwrap(), None);
+        assert_eq!(left, 128 * 1024 - input.len());
     }
 
     #[test]
