@@ -272,16 +272,22 @@ fn array_candidate(text: &str, path: &str, pattern: &str) -> bool {
         let Some((open, quote)) = prefix.rmatch_indices(['\'', '"', '`']).next() else {
             return true;
         };
-        // A quote from a continued string can instead close it before an
-        // operator or statement separator. Defer uncertain cases to HEAD.
-        let body = &prefix[open + 1..];
+        // A quote can close a continued string before punctuation or
+        // a word operator, including a TypeScript assertion. Only treat
+        // complete words as operators so examples like "inspect(...)" stay inert.
+        let body = prefix[open + 1..].trim_start();
+        let first = body
+            .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$'))
+            .next();
         !masked.starts_literal(open)
             || !text[end..].contains(quote)
             || body.contains("*/")
             || may_resume(path, &prefix[..open], body)
-            || body
-                .trim_start()
-                .starts_with(|c: char| c.is_ascii_punctuation() && !matches!(c, '_' | '$'))
+            || (!body.is_empty()
+                && matches!(
+                    first,
+                    Some("" | "as" | "satisfies" | "in" | "instanceof" | "is" | "when")
+                ))
     })
 }
 
@@ -1079,6 +1085,8 @@ mod tests {
             ("ad.js", r#"const help = 'run(["parcel", "pack"])';"#),
             ("ae.ts", "const help = `run(['parcel', 'pack'])`;"),
             ("af.dart", r#"final help = "run(['parcel', 'pack'])";"#),
+            ("ag.ts", r#"const help = "inspect(['parcel', 'pack'])";"#),
+            ("ah.ts", r#"const help = "['parcel', 'pack']";"#),
         ] {
             std::fs::write(
                 git.dir.join(path),
@@ -1118,6 +1126,30 @@ mod tests {
                 "g.ts:2:/ run(['parcel', 'pack']) / 2;",
             ]
         );
+    }
+
+    #[test]
+    fn command_arrays_following_multiline_literal_operators_reach_head_verification() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        let mut expected = Vec::new();
+        for (path, operator) in [
+            ("a.ts", "as const;"),
+            ("b.ts", "satisfies string;"),
+            ("c.js", "in"),
+            ("d.js", "instanceof"),
+        ] {
+            let line = format!("end` {operator} run(['parcel', 'pack']); log(`done`);");
+            std::fs::write(git.dir.join(path), format!("const note = `start\n{line}\n")).unwrap();
+            expected.push(format!("{path}:2:{line}"));
+        }
+        commit_files(&git);
+        let output = find(&git, "-parcel pack\n+parcel pack --receipt", &[]).unwrap();
+        assert_eq!(output.lines().skip(1).collect::<Vec<_>>(), expected);
     }
 
     #[test]
