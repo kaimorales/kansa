@@ -1217,9 +1217,20 @@ impl CodeMask {
                 .strip_suffix('(')
                 .is_some_and(|s| s.trim_end().ends_with("=>"));
             if returned || !self.return_scopes.is_empty() {
+                // A TypeScript return annotation separates the parameter list
+                // from the method body. A bare colon after a call can instead
+                // introduce an object in the other branch of a ternary.
+                let typed_method = self.style.strings.javascript()
+                    && prefix.len() <= 1000
+                    && prefix.ends_with(|c: char| c.is_alphanumeric() || "_$]>}".contains(c))
+                    && prefix
+                        .split(')')
+                        .skip(1)
+                        .any(|tail| tail.trim_start().starts_with(':'));
                 let field = returned
                     || (self.return_scopes.last() == Some(&true)
                         && !prefix.ends_with(')')
+                        && !typed_method
                         && !prefix.ends_with("=>"));
                 self.return_scopes.push(field);
                 inside |= field;
@@ -3592,6 +3603,44 @@ mod tests {
         assert!(run(later, None).is_none());
         let adjacent = later.replace("@@ -4 +4,2 @@", "@@ -2 +2,2 @@");
         assert!(run(&adjacent, None).is_some());
+    }
+
+    #[test]
+    fn typed_method_bodies_in_replayed_returns_are_not_fields() {
+        let patch =
+            "+++ b/cart.ts\n@@ -3,4 +3,5 @@\n a();\n b();\n c();\n+notify(retry(parse(raw)));\n },";
+        for signature in [
+            "save(): void",
+            "async save<T>(item: T): Promise<Result<T, Error>>",
+            "get saved(): boolean",
+            "render(): (index: number) => string",
+            "save(): { ok: boolean }",
+        ] {
+            let source = format!("return {{\n  {signature} {{\na();\nb();\nc();\nnotify(retry(parse(raw)));\n}},\n}};");
+            let tasks =
+                super::plan_with_source(patch, &DirectCalls::new(), &[], |_| Some(source.clone()));
+            assert!(
+                !tasks.iter().any(|t| t.name == "contracts"),
+                "{signature}: {tasks:?}"
+            );
+            for expected in ["recovery", "boundaries", "propagation"] {
+                assert!(
+                    tasks.iter().any(|t| t.name == expected),
+                    "{signature}: {tasks:?}"
+                );
+            }
+            let mut mask = CodeMask::new("cart.ts");
+            mask.line("return {");
+            mask.line(&format!("{signature} {{"));
+            assert!(mask.line("return {").in_return);
+            assert!(mask.line("  total,").in_return);
+            mask.line("};");
+            assert!(!mask.line("notify();").in_return);
+            mask.line("},");
+            assert!(mask.line("  total,").in_return);
+        }
+        let nested = "+++ b/cart.ts\n@@ -1,3 +1,4 @@\n return {\n   data: ready ? read() : {\n+    total,\n   },";
+        assert!(names(nested).contains(&"contracts"));
     }
 
     #[test]
