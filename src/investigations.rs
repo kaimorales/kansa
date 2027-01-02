@@ -864,18 +864,41 @@ fn rust_lifetime(after_quote: &str) -> bool {
 enum MultilineQuote {
     Template,
     JsString(char),
-    Sql { quote: char, escapes: bool },
-    CSharpVerbatim { interpolated: bool },
-    CSharpRaw { quotes: usize, dollars: usize },
+    Sql {
+        quote: char,
+        escapes: bool,
+    },
+    CSharpInterpolated,
+    CSharpVerbatim {
+        interpolated: bool,
+    },
+    CSharpRaw {
+        quotes: usize,
+        dollars: usize,
+    },
     CppRaw(String),
     GoRaw,
-    Dart { quote: char, raw: bool },
+    Dart {
+        quote: char,
+        raw: bool,
+        triple: bool,
+    },
     Java,
-    Kotlin,
-    Swift { hashes: usize },
-    Scala { interpolated: bool },
+    Kotlin {
+        triple: bool,
+    },
+    Swift {
+        hashes: usize,
+        triple: bool,
+    },
+    Scala {
+        interpolated: bool,
+        triple: bool,
+    },
     Rust,
-    RustRaw { hashes: usize },
+    RustRaw {
+        hashes: usize,
+    },
 }
 
 impl MultilineQuote {
@@ -910,6 +933,9 @@ impl MultilineQuote {
                 quotes: rest.len() - rest.trim_start_matches('"').len(),
                 dollars: prefix.len() - prefix.trim_end_matches('$').len(),
             }),
+            StringStyle::CSharp if quote == '"' && prefix.ends_with('$') => {
+                Some(Self::CSharpInterpolated)
+            }
             StringStyle::Cpp if quote == '"' && prefix.ends_with('R') => {
                 let token = prefix.rsplit(|c| !word(c)).next()?;
                 if !matches!(token, "R" | "u8R" | "uR" | "UR" | "LR") {
@@ -928,16 +954,24 @@ impl MultilineQuote {
             }
             StringStyle::Go if quote == '`' => Some(Self::GoRaw),
             StringStyle::Java if text_block() => Some(Self::Java),
-            StringStyle::Kotlin if rest.starts_with("\"\"\"") => Some(Self::Kotlin),
-            StringStyle::Swift if text_block() => Some(Self::Swift {
+            StringStyle::Kotlin if quote == '"' => Some(Self::Kotlin {
+                triple: rest.starts_with("\"\"\""),
+            }),
+            StringStyle::Swift if quote == '"' => Some(Self::Swift {
                 hashes: prefix.len() - prefix.trim_end_matches('#').len(),
+                triple: text_block(),
             }),
-            StringStyle::Scala if rest.starts_with("\"\"\"") => Some(Self::Scala {
+            StringStyle::Scala if quote == '"' => Some(Self::Scala {
                 interpolated: prefix.ends_with(word),
+                triple: rest.starts_with("\"\"\""),
             }),
-            StringStyle::Dart if rest.starts_with("'''") || rest.starts_with("\"\"\"") => {
+            StringStyle::Dart if matches!(quote, '\'' | '"') => {
                 let raw = prefix.strip_suffix('r').is_some_and(|s| !s.ends_with(word));
-                Some(Self::Dart { quote, raw })
+                Some(Self::Dart {
+                    quote,
+                    raw,
+                    triple: rest.starts_with("'''") || rest.starts_with("\"\"\""),
+                })
             }
             StringStyle::Rust if quote == '"' => {
                 let before = prefix.trim_end_matches('#');
@@ -954,6 +988,18 @@ impl MultilineQuote {
         }
     }
 
+    fn quote_width(&self) -> usize {
+        match self {
+            Self::CSharpRaw { quotes, .. } => *quotes,
+            Self::Java
+            | Self::Kotlin { triple: true }
+            | Self::Dart { triple: true, .. }
+            | Self::Scala { triple: true, .. }
+            | Self::Swift { triple: true, .. } => 3,
+            _ => 1,
+        }
+    }
+
     fn scan(
         self,
         chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
@@ -961,17 +1007,25 @@ impl MultilineQuote {
     ) -> Option<Self> {
         // Java text blocks process escapes. Kotlin raw strings instead allow
         // interpolation even when a backslash precedes the dollar sign.
-        let template = matches!(
+        let scala_template = matches!(
             self,
-            Self::Template
-                | Self::Dart { raw: false, .. }
-                | Self::Kotlin
-                | Self::Scala { interpolated: true }
+            Self::Scala {
+                interpolated: true,
+                ..
+            }
         );
+        let template = scala_template
+            || matches!(
+                self,
+                Self::Template | Self::Dart { raw: false, .. } | Self::Kotlin { .. }
+            );
         let escapes = matches!(
             self,
             Self::Template
                 | Self::JsString(_)
+                | Self::CSharpInterpolated
+                | Self::Kotlin { triple: false }
+                | Self::Scala { triple: false, .. }
                 | Self::Sql { escapes: true, .. }
                 | Self::Dart { raw: false, .. }
                 | Self::Rust
@@ -995,9 +1049,11 @@ impl MultilineQuote {
             }
             Self::Template | Self::GoRaw => ('`', '`', 0),
             Self::JsString(quote) | Self::Sql { quote, .. } => (quote, quote, 0),
-            Self::Dart { quote, .. } => (quote, quote, 2),
-            Self::Java | Self::Kotlin | Self::Scala { .. } | Self::Swift { .. } => ('"', '"', 2),
-            Self::Rust | Self::CSharpVerbatim { .. } => ('"', '"', 0),
+            Self::Dart { quote, .. } => (quote, quote, self.quote_width() - 1),
+            Self::Java | Self::Kotlin { .. } | Self::Scala { .. } | Self::Swift { .. } => {
+                ('"', '"', self.quote_width() - 1)
+            }
+            Self::Rust | Self::CSharpVerbatim { .. } | Self::CSharpInterpolated => ('"', '"', 0),
             Self::CSharpRaw { quotes, .. } => ('"', '"', quotes - 1),
             Self::RustRaw { hashes } => ('"', '#', hashes),
         };
@@ -1020,7 +1076,12 @@ impl MultilineQuote {
             }
             // C# doubles literal braces. Leave a single opening brace for
             // the expression scanner so nested braces balance correctly.
-            if c == '{' && matches!(self, Self::CSharpVerbatim { interpolated: true }) {
+            if c == '{'
+                && matches!(
+                    self,
+                    Self::CSharpInterpolated | Self::CSharpVerbatim { interpolated: true }
+                )
+            {
                 let mut pair = chars.clone();
                 pair.next();
                 if pair.next_if(|(_, x)| *x == '{').is_some() {
@@ -1031,7 +1092,7 @@ impl MultilineQuote {
                 return None;
             }
             chars.next();
-            if let Self::Swift { hashes } = self {
+            if let Self::Swift { hashes, .. } = self {
                 if c == '\\' {
                     if (0..hashes).all(|_| chars.next_if(|(_, x)| *x == '#').is_some()) {
                         if matches!(chars.peek(), Some((_, '('))) {
@@ -1043,14 +1104,11 @@ impl MultilineQuote {
                     continue;
                 }
             }
-            if matches!(self, Self::Scala { interpolated: true })
-                && c == '$'
-                && chars.next_if(|(_, x)| *x == '$').is_some()
-            {
+            if scala_template && c == '$' && chars.next_if(|(_, x)| *x == '$').is_some() {
                 continue;
             }
             if escapes && c == '\\' {
-                if chars.next().is_none() {
+                if chars.next().is_none() && matches!(self, Self::JsString(_)) {
                     return Some(self);
                 }
             } else if template && c == '$' && matches!(chars.peek(), Some((_, '{'))) {
@@ -1067,20 +1125,33 @@ impl MultilineQuote {
                 {
                     continue;
                 }
-                if let Self::Swift { hashes } = self {
+                if let Self::Swift { hashes, .. } = self {
                     if !(0..hashes).all(|_| chars.next_if(|(_, x)| *x == '#').is_some()) {
                         continue;
                     }
                 }
                 // Kotlin and Scala close at the last three quotes in a run.
-                if matches!(self, Self::Kotlin | Self::Scala { .. }) {
+                if matches!(
+                    self,
+                    Self::Kotlin { triple: true } | Self::Scala { triple: true, .. }
+                ) {
                     while chars.next_if(|(_, x)| *x == '"').is_some() {}
                 }
                 return None;
             }
         }
-        // Ordinary JS quotes cross a newline only through the escape above.
-        (!matches!(self, Self::JsString(_))).then_some(self)
+        // An interpolation may span lines, but ordinary literal text ends
+        // here. JS alone can continue via a trailing escape above.
+        (!matches!(
+            self,
+            Self::JsString(_)
+                | Self::CSharpInterpolated
+                | Self::Kotlin { triple: false }
+                | Self::Dart { triple: false, .. }
+                | Self::Swift { triple: false, .. }
+                | Self::Scala { triple: false, .. }
+        ))
+        .then_some(self)
     }
 }
 
@@ -1456,17 +1527,9 @@ impl CodeMask {
                 if let Some(literal) =
                     MultilineQuote::opener(&self.style.strings, &text[..i], rest, c)
                 {
-                    if let MultilineQuote::CSharpRaw { quotes, .. } = literal {
-                        chars.nth(quotes - 2); // First quote was already consumed.
-                    } else if matches!(
-                        literal,
-                        MultilineQuote::Dart { .. }
-                            | MultilineQuote::Java
-                            | MultilineQuote::Kotlin
-                            | MultilineQuote::Scala { .. }
-                            | MultilineQuote::Swift { .. }
-                    ) {
-                        chars.nth(1); // Consume the two remaining opening quotes.
+                    let width = literal.quote_width();
+                    if width > 1 {
+                        chars.nth(width - 2); // First quote was already consumed.
                     }
                     // A hunk can start at a template terminator with no visible opener.
                     if !matches!(literal, MultilineQuote::Template)
@@ -2768,6 +2831,89 @@ mod tests {
             assert_eq!(line.source_offset(1), source.find("Retry").unwrap());
             assert_eq!(mask.line("\"; Run();").code, "; Run();");
         }
+    }
+
+    #[test]
+    fn ordinary_interpolations_keep_nested_quotes_out_of_comment_state() {
+        for (path, source) in [
+            (
+                "Main.kt",
+                r#"val description = "Files: ${listOf("src/*.kt")}""#,
+            ),
+            ("Main.scala", r#"val text = s"${listOf("src/*.scala")}""#),
+            ("app.dart", r#"var text = "${listOf("src/*.dart")}";"#),
+            ("app.dart", r#"var text = '${listOf('src/*.dart')}';"#),
+            ("Main.swift", r#"let text = "\(listOf("src/*.swift"))""#),
+            (
+                "Main.swift",
+                r##"let text = #"\#(listOf("src/*.swift"))"#"##,
+            ),
+            ("App.cs", r#"var text = $"{listOf("src/*.cs")}";"#),
+        ] {
+            let patch = format!("+++ b/{path}\n@@ -1 +1,2 @@\n {source}\n+retry(parse(raw));");
+            let checks = names(&patch);
+            assert!(
+                checks.contains(&"recovery") && checks.contains(&"boundaries"),
+                "{source}"
+            );
+
+            let mut mask = CodeMask::new(path);
+            let line = format!("/* café */ {source}; next();");
+            let masked = mask.line(&line);
+            assert!(
+                masked.code.contains("listOf(_)"),
+                "{source}: {}",
+                masked.code
+            );
+            assert!(!masked.code.contains("src"));
+            for token in ["listOf", "next"] {
+                let offset = masked.code.find(token).unwrap();
+                assert_eq!(masked.source_offset(offset), line.find(token).unwrap());
+            }
+            assert_eq!(mask.line("run();").code, "run();");
+        }
+    }
+
+    #[test]
+    fn ordinary_interpolations_respect_escapes_and_line_boundaries() {
+        for (path, source) in [
+            ("Main.kt", r#"val text = "\${fake()} ${real()}""#),
+            (
+                "app.dart",
+                r#"var text = r"${fake()}"; print("${real()}");"#,
+            ),
+            ("Main.scala", r#"val text = s"$${fake()} ${real()}""#),
+            ("App.cs", r#"var text = $"{{fake()}} {real()}";"#),
+            ("Main.swift", r#"let text = "\\(fake()) \(real())""#),
+        ] {
+            let line = code_only_for(source, path);
+            assert!(!line.code.contains("fake"), "{source}");
+            assert!(line.code.contains("real()"), "{source}");
+            for end in ["", "\\"] {
+                let mut mask = CodeMask::new(path);
+                mask.line(&format!(
+                    "{}open{end}",
+                    &source[..=source.find('"').unwrap()]
+                ));
+                assert_eq!(mask.line("next();").code, "next();", "{path}");
+            }
+        }
+        let mut mask = CodeMask::new("Main.kt");
+        mask.line(r#"val text = "${outer("#);
+        assert!(mask
+            .line(r#""src/*.kt", /* } */ real()"#)
+            .code
+            .contains("real()"));
+        assert_eq!(mask.line(r#")} hidden()"; next()"#).code, ")}; next()");
+        let source = r#"val text = "${outer("${inner("/*.kt")}")} hidden()"; next()"#;
+        let line = mask.line(source);
+        assert!(line.code.contains("inner(_)") && line.code.contains("next()"));
+        assert!(!line.code.contains("hidden"));
+        let patch = "+++ b/Main.kt\n@@ -2 +2,2 @@\n doWork()\n+retry(parse(raw))";
+        let tasks = super::plan_with_source(patch, &DirectCalls::new(), &[], |_| {
+            Some(format!("{source}\ndoWork()\nretry(parse(raw))"))
+        });
+        assert!(tasks.iter().any(|t| t.name == "recovery"));
     }
 
     #[test]
