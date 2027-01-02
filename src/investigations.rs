@@ -736,6 +736,7 @@ enum MultilineQuote {
     Template,
     JsString(char),
     CSharpVerbatim { interpolated: bool },
+    CSharpRaw { quotes: usize, dollars: usize },
     GoRaw,
     Dart { quote: char, raw: bool },
     Java,
@@ -759,6 +760,10 @@ impl MultilineQuote {
                     interpolated: prefix.ends_with("$@") || prefix.ends_with("@$"),
                 })
             }
+            StringStyle::CSharp if rest.starts_with("\"\"\"") => Some(Self::CSharpRaw {
+                quotes: rest.len() - rest.trim_start_matches('"').len(),
+                dollars: prefix.len() - prefix.trim_end_matches('$').len(),
+            }),
             StringStyle::Go if quote == '`' => Some(Self::GoRaw),
             StringStyle::Java if rest.trim_end() == "\"\"\"" => Some(Self::Java),
             StringStyle::Kotlin if rest.starts_with("\"\"\"") => Some(Self::Kotlin),
@@ -815,9 +820,26 @@ impl MultilineQuote {
             Self::Dart { quote, .. } => (quote, quote, 2),
             Self::Java | Self::Kotlin | Self::Scala { .. } | Self::Swift { .. } => ('"', '"', 2),
             Self::Rust | Self::CSharpVerbatim { .. } => ('"', '"', 0),
+            Self::CSharpRaw { quotes, .. } => ('"', '"', quotes - 1),
             Self::RustRaw { hashes } => ('"', '#', hashes),
         };
         while let Some(&(_, c)) = chars.peek() {
+            // In C# raw strings, N dollar signs require N braces. Leave
+            // that many braces for the expression scanner to balance.
+            if let Self::CSharpRaw { dollars, .. } = self {
+                if dollars > 0 && c == '{' {
+                    let count = chars.clone().take_while(|&(_, x)| x == '{').count();
+                    if count < dollars {
+                        chars.nth(count - 1);
+                        continue;
+                    }
+                    if count > dollars {
+                        chars.nth(count - dollars - 1);
+                    }
+                    interpolations.push((self, 0));
+                    return None;
+                }
+            }
             // C# doubles literal braces. Leave a single opening brace for
             // the expression scanner so nested braces balance correctly.
             if c == '{' && matches!(self, Self::CSharpVerbatim { interpolated: true }) {
@@ -1104,7 +1126,9 @@ impl CodeMask {
                 if let Some(literal) =
                     MultilineQuote::opener(&self.style.strings, &text[..i], rest, c)
                 {
-                    if matches!(
+                    if let MultilineQuote::CSharpRaw { quotes, .. } = literal {
+                        chars.nth(quotes - 2); // First quote was already consumed.
+                    } else if matches!(
                         literal,
                         MultilineQuote::Dart { .. }
                             | MultilineQuote::Java
@@ -2066,6 +2090,39 @@ mod tests {
                 "{open}"
             );
         }
+    }
+
+    #[test]
+    fn csharp_raw_strings_match_the_opening_quote_count() {
+        for width in [3, 4, 7] {
+            let delimiter = "\"".repeat(width);
+            let open = format!("var patterns = {delimiter}");
+            let patch = format!("+++ b/App.cs\n@@ -1,3 +1,4 @@\n {open}\n assets/*.png\n {delimiter};\n+return Retry(Parse(data));");
+            let checks = names(&patch);
+            assert!(checks.contains(&"recovery") && checks.contains(&"boundaries"));
+
+            let mut mask = CodeMask::new("App.cs");
+            mask.line(&open);
+            let partial = format!("{} Fake() /*", "\"".repeat(width - 1));
+            assert!(mask.line(&partial).code.is_empty());
+            let source = format!("{delimiter}; Run();");
+            let line = mask.line(&source);
+            assert_eq!(line.code, "; Run();");
+            assert_eq!(line.source_offset(2), source.find("Run").unwrap());
+        }
+    }
+
+    #[test]
+    fn csharp_raw_interpolation_uses_the_dollar_count() {
+        let mut mask = CodeMask::new("App.cs");
+        mask.line("var text = $$\"\"\"");
+        let expr = mask.line("{Fake()} {{Checkout()}} assets/*.png");
+        assert_eq!(expr.code, "{{Checkout()}}");
+        assert_eq!(mask.line("\"\"\"; Run();").code, "; Run();");
+        assert_eq!(
+            mask.line("var s = \"\"\"/*\"\"\"; Next();").code,
+            "var s = _; Next();"
+        );
     }
 
     #[test]
