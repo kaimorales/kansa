@@ -226,29 +226,41 @@ pub(super) fn find(git: &Repo<'_>, diff: &str, paths: &[String]) -> Option<Strin
     for s in std::iter::once(&bare).chain(&wrappers).chain(&argv) {
         args.extend(["-e", s]);
     }
+    const SOURCES: [&str; 8] = [
+        "*.sh", "*.bash", "*.zsh", "*.py", "*.rb", "*.js", "*.ts", "*.dart",
+    ];
+    args.extend(["HEAD", "--"]);
+    args.extend(SOURCES);
     args.extend([
-        "HEAD",
-        "--",
-        "*.sh",
-        "*.bash",
-        "*.zsh",
-        "*.py",
-        "*.rb",
-        "*.js",
-        "*.ts",
-        "*.dart",
         ":(exclude,glob)**/vendor/**",
         ":(exclude,glob)**/node_modules/**",
         ":(exclude,glob)**/*.min.*",
     ]);
+    // Bound the argument list for large diffs. The row filter still excludes
+    // all changed paths, including any that did not fit on the command line.
+    let exclusions: Vec<_> = paths
+        .iter()
+        .filter(|path| SOURCES.iter().any(|glob| path.ends_with(&glob[1..])))
+        .filter(|path| {
+            !path.contains('\0')
+                && Path::new(path)
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+        })
+        .map(|path| format!(":(exclude,literal){path}"))
+        .scan(16 * 1024usize, |left, pattern| {
+            *left = left.checked_sub(pattern.len() + 1)?;
+            Some(pattern)
+        })
+        .collect();
+    args.extend(exclusions.iter().map(String::as_str));
+    // Keep half the shared output allowance available for checking hits
+    // against HEAD even if the remainder of Git's grep output is truncated.
+    const OUTPUT_LIMIT: usize = 128 * 1024;
     let budget = Duration::from_secs(3);
     let start = Instant::now();
-    let (hits, truncated) = git.read_with_timeout(&args, budget).ok()?;
-    let mut bytes_left = if truncated {
-        0
-    } else {
-        (128 * 1024usize).saturating_sub(hits.len())
-    };
+    let (hits, _, used) = git.read_bounded(&args, budget, OUTPUT_LIMIT / 2 - 1).ok()?;
+    let mut bytes_left = OUTPUT_LIMIT - used;
     let candidates: Vec<_> = super::grep_rows(&hits)
         .map(|(path, number, text)| (path, number, text.trim()))
         .filter(|(path, _, text)| {
@@ -479,6 +491,35 @@ mod tests {
                 "bb.ts:2:/* book('list') */ book('list');",
                 "c.ts:2:// */ book('list');",
                 "d.ts:2:// ${run(['book', 'list'])}`;",
+            ]
+        );
+    }
+
+    #[test]
+    fn noisy_grep_keeps_earlier_callers_and_excludes_changed_paths_literally() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        for path in ["a.ts", "m1.ts", "z.ts"] {
+            std::fs::write(git.dir.join(path), "// job\nbook('list');\n").unwrap();
+        }
+        std::fs::write(git.dir.join("m[1].ts"), "// book list\n".repeat(9000)).unwrap();
+        commit_files(&git);
+        let patch = "-book list\n+book list --long";
+        let noisy = find(&git, patch, &[]).unwrap();
+        assert!(noisy.contains("a.ts:2:book('list');"), "{noisy}");
+        // Excluding a changed file must also free grep space for later paths.
+        // Brackets in the changed path must not match its unchanged neighbor.
+        let changed = find(&git, patch, &["m[1].ts".into()]).unwrap();
+        assert_eq!(
+            changed.lines().skip(1).collect::<Vec<_>>(),
+            [
+                "a.ts:2:book('list');",
+                "m1.ts:2:book('list');",
+                "z.ts:2:book('list');",
             ]
         );
     }

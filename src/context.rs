@@ -27,16 +27,28 @@ impl Repo<'_> {
     }
 
     fn read_with_timeout(&self, args: &[&str], timeout: Duration) -> Result<(String, bool)> {
+        let (text, truncated, _) = self.read_bounded(args, timeout, 128 * 1024)?;
+        Ok((text, truncated))
+    }
+
+    // Charge the raw bytes consumed, including the truncation probe and any
+    // partial final line, before converting the retained lines to UTF-8.
+    fn read_bounded(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+        limit: usize,
+    ) -> Result<(String, bool, usize)> {
         let (output, truncated) = crate::process::prefix(
             Command::new(self.bin)
                 .current_dir(self.dir)
-                // Grep callers use only fixed glob patterns.
+                // Grep callers use fixed globs and literal exclusions.
                 .args((args[0] != "grep").then_some("--literal-pathspecs"))
                 .args(args)
                 .env("GIT_NO_LAZY_FETCH", "1")
                 .env("GIT_OPTIONAL_LOCKS", "0"),
             timeout,
-            128 * 1024,
+            limit as u64,
         )?;
         let status = output.status;
         ensure!(
@@ -45,10 +57,15 @@ impl Repo<'_> {
             args[0]
         );
         let mut bytes = output.stdout;
+        let used = bytes.len() + usize::from(truncated);
         if truncated {
             bytes.truncate(bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
         }
-        Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
+        Ok((
+            String::from_utf8_lossy(&bytes).into_owned(),
+            truncated,
+            used,
+        ))
     }
 }
 
