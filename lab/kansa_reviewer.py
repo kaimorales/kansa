@@ -389,7 +389,6 @@ def _observed_sessions(sessions: list):
     parents = {}
     declared_depths = {}
     declared_roles = {}
-    recorded = {}
     anonymous = {}
     known_roles = {}
     unknown_roles = {}
@@ -406,7 +405,6 @@ def _observed_sessions(sessions: list):
                 ancestors = parents.setdefault(row[6], set())
                 if row[7] is not None:
                     ancestors.add(row[7])
-                recorded.setdefault(group, []).append(_token_counters(row))
                 named.setdefault(group, set()).add(row[6])
                 known_roles.setdefault(row[0], set()).add(row[6])
     # A damaged copy cannot erase provenance supplied by another file.
@@ -449,11 +447,11 @@ def _observed_sessions(sessions: list):
     # Conflicting snapshots without a cumulative measurement provide no
     # evidence for assigning an ID. Keep the named measurement in that case.
     measured = {group: _cumulative_snapshot(rows) for group, rows in anonymous.items()}
-    counters = {key: {tuple(r[1:4]) for r in rows} for key, rows in snapshots.items()}
+    counters = {key: {_token_counters(r) for r in rows} for key, rows in snapshots.items()}
 
     def evidence(group):
         row = measured[group]
-        exact = any(tuple(row[1:4]) in counters[key] for key in candidates[group])
+        exact = any(_token_counters(row) in counters[key] for key in candidates[group])
         # Prefer identical measurements, then the largest cumulative copy.
         # A stable final key makes tied groups independent of file order.
         return exact, row[1] + row[3], row[1], row[2], repr(group)
@@ -462,7 +460,13 @@ def _observed_sessions(sessions: list):
         # An older or identical copy of a recorded role needs no inference.
         # One real snapshot must cover every counter independently.
         counts = _token_counters(row)
-        return any(all(a <= b for a, b in zip(counts, known)) for known in recorded.get(group, ()))
+        # A named ID can be recorded under several roles in damaged logs.
+        # Its cumulative counters belong to the ID and model, not the role.
+        return any(
+            all(a <= b for a, b in zip(counts, known))
+            for identity in named.get(group, ())
+            for known in counters[identity, group[0]]
+        )
 
     groups = sorted(
         (g for g, row in measured.items() if row is not None and not covered(g, row)),

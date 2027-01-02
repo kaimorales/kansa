@@ -278,6 +278,15 @@ class SessionTests(unittest.TestCase):
         for rows in permutations([root, fork, copies[0], later]):
             self.assertEqual([r[1] for r in _observed_sessions(rows)], [120])
 
+        # A recorded ID has one cumulative total per model, even when
+        # different copies report contradictory roles or a missing role.
+        for source in (fork, [*root[:5], None, "session", None, None, None]):
+            newer = ["model", 150, *source[2:]]
+            oldest = ["model", 150, *copies[0][2:]]
+            latest = ["model", 180, *copies[1][2:]]
+            for rows in permutations([root, fork, newer, oldest, latest]):
+                self.assertEqual([r[1] for r in _observed_sessions(rows)], [180])
+
     def test_metadata_free_copies_do_not_add_same_model_usage(self):
         from lab.kansa_reviewer import _observed_sessions
 
