@@ -867,6 +867,7 @@ fn rust_lifetime(after_quote: &str) -> bool {
 enum MultilineQuote {
     Template,
     JsString(char),
+    JsxAttribute(char),
     Sql {
         quote: char,
         escapes: bool,
@@ -1051,7 +1052,9 @@ impl MultilineQuote {
                 return Some(self);
             }
             Self::Template | Self::GoRaw => ('`', '`', 0),
-            Self::JsString(quote) | Self::Sql { quote, .. } => (quote, quote, 0),
+            Self::JsString(quote) | Self::JsxAttribute(quote) | Self::Sql { quote, .. } => {
+                (quote, quote, 0)
+            }
             Self::Dart { quote, .. } => (quote, quote, self.quote_width() - 1),
             Self::Java | Self::Kotlin { .. } | Self::Scala { .. } | Self::Swift { .. } => {
                 ('"', '"', self.quote_width() - 1)
@@ -1529,9 +1532,14 @@ impl CodeMask {
             } else if matches!(c, '"' | '\'' | '`') {
                 literal_starts.push(clean.len());
                 code.push('_');
-                if let Some(literal) =
+                // JSX attributes allow newlines and treat backslashes literally.
+                // Braced expressions and TSX type arguments still use JS rules.
+                let literal = if matches!(self.jsx.last(), Some(Jsx::Tag(0))) {
+                    Some(MultilineQuote::JsxAttribute(c))
+                } else {
                     MultilineQuote::opener(&self.style.strings, &text[..i], rest, c)
-                {
+                };
+                if let Some(literal) = literal {
                     let width = literal.quote_width();
                     if width > 1 {
                         chars.nth(width - 2); // First quote was already consumed.
@@ -2434,6 +2442,51 @@ mod tests {
             let line = mask.line("){render()}</T>;");
             assert!(line.code.contains("render()"), "{prefix}");
         }
+    }
+
+    #[test]
+    fn jsx_quoted_attributes_span_lines_and_end_at_the_matching_quote() {
+        for path in ["view.jsx", "view.tsx"] {
+            for (quote, other) in [('"', '\''), ('\'', '"')] {
+                let open = format!("const view = <div title={quote}first");
+                let close = format!("second{quote} />;");
+                let active = "const run = () => retry(parse(raw));";
+                let patch = format!("+++ b/{path}\n@@ -1,2 +1,3 @@\n {open}\n {close}\n+{active}");
+                let checks = names(&patch);
+                assert!(
+                    checks.contains(&"recovery") && checks.contains(&"boundaries"),
+                    "{patch}"
+                );
+
+                let example = format!("&quot; {other} /> {{retry(parse(raw))}} src/*.ts");
+                let patch = format!("+++ b/{path}\n@@ -2 +2,2 @@\n+{example}\n {close}");
+                let tasks = super::plan_with_source(&patch, &DirectCalls::new(), &[], |_| {
+                    Some(format!("{open}\n{example}\n{close}"))
+                });
+                assert!(tasks.is_empty(), "{tasks:?}");
+
+                let mut mask = CodeMask::new(path);
+                mask.line(&open);
+                assert!(mask.line(&example).code.is_empty());
+                let line = format!("café\\{quote} onClick={{() => real()}} />;");
+                let masked = mask.line(&line);
+                assert_eq!(masked.code, "onClick={() => real()} />;");
+                let offset = masked.code.find("real").unwrap();
+                assert_eq!(masked.source_offset(offset), line.find("real").unwrap());
+                assert_eq!(mask.line(active).code, active);
+            }
+            // A string inside a braced attribute still uses JS escapes.
+            let line = r#"const v = <div title={"a\" retry(fake)"} />; run();"#;
+            assert_eq!(
+                code_only_for(line, path).code,
+                "const v = <div title={_} />; run();"
+            );
+        }
+        let typed = r#"const v = <Card<"a\" retry(fake)"> value={real()} />;"#;
+        assert_eq!(
+            code_only_for(typed, "view.tsx").code,
+            "const v = <Card<_> value={real()} />;"
+        );
     }
 
     #[test]
