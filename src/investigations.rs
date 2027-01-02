@@ -244,6 +244,7 @@ enum StringStyle {
 #[derive(PartialEq)]
 struct CommentStyle {
     jsx: bool,
+    tsx: bool,
     hash: HashComments,
     line_slash: bool,
     blocks: BlockComments,
@@ -279,6 +280,7 @@ fn comment_style(path: &str) -> CommentStyle {
     };
     CommentStyle {
         jsx: matches!(ext, "js" | "jsx" | "tsx" | "mjs" | "cjs"),
+        tsx: ext == "tsx",
         hash,
         line_slash,
         blocks,
@@ -494,7 +496,36 @@ enum Jsx {
     Expression(usize),
 }
 
-fn jsx_opener(code: &str, tag: &str) -> bool {
+// A TSX function type can use a bare <T>, unlike a generic arrow value.
+// A type alias gives enough context even if the parameters span lines.
+fn tsx_function_type(code: &str, tail: &str) -> bool {
+    let Some(rest) = tail.strip_prefix('>') else {
+        return false;
+    };
+    if let Some(alias) = code.trim_end().strip_suffix('=') {
+        let (prefix, name) = js_last_word(alias);
+        if !name.is_empty() && js_last_word(prefix).1 == "type" {
+            return true;
+        }
+    }
+    // Otherwise require a complete parameter list and arrow. JSX text
+    // can also start with '(', and parameter types can nest functions.
+    let Some(params) = rest.trim_start().strip_prefix('(') else {
+        return false;
+    };
+    let mut depth = 0;
+    for (pos, c) in params.char_indices().take(1000) {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return params[pos + 1..].trim_start().starts_with("=>"),
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn jsx_opener(code: &str, tag: &str, tsx: bool) -> bool {
     if !js_expression_start(code) {
         return false;
     }
@@ -506,6 +537,9 @@ fn jsx_opener(code: &str, tag: &str) -> bool {
     }
     let suffix = tag.trim_start_matches(|c: char| c.is_alphanumeric() || "_$.-:".contains(c));
     let tail = suffix.trim_start();
+    if tsx && tsx_function_type(code, tail) {
+        return false;
+    }
     // TSX generic arrows disambiguate their type parameters with a comma,
     // constraint or default. A comparison also cannot open a tag after a value.
     suffix.is_empty()
@@ -519,7 +553,7 @@ fn jsx_opener(code: &str, tag: &str) -> bool {
 // Enter JS for balanced attribute and child expressions. In particular the
 // angle in an arrow function cannot end a tag, and child text cannot open a
 // comment, regex or template literal.
-fn jsx_markup(stack: &mut Vec<Jsx>, code: &str, rest: &str, c: char) -> bool {
+fn jsx_markup(stack: &mut Vec<Jsx>, code: &str, rest: &str, c: char, tsx: bool) -> bool {
     use Jsx::{Closing, Expression, Tag, Text};
     match stack.last_mut() {
         Some(Tag | Text) if c == '{' => {
@@ -548,7 +582,7 @@ fn jsx_markup(stack: &mut Vec<Jsx>, code: &str, rest: &str, c: char) -> bool {
             }
             true
         }
-        _ if c == '<' && jsx_opener(code, &rest[1..]) => {
+        _ if c == '<' && jsx_opener(code, &rest[1..], tsx) => {
             stack.push(Tag);
             true
         }
@@ -913,7 +947,8 @@ impl CodeMask {
                 }
                 continue;
             }
-            let markup = self.style.jsx && jsx_markup(&mut self.jsx, &code, rest, c);
+            let markup =
+                self.style.jsx && jsx_markup(&mut self.jsx, &code, rest, c, self.style.tsx);
             let slash_text = markup || self.style.strings == StringStyle::ComponentMarkup;
             if !slash_text && opener {
                 self.depth = 1;
@@ -1592,6 +1627,37 @@ mod tests {
     }
 
     #[test]
+    fn tsx_generic_function_types_keep_following_commands_visible() {
+        for declaration in [
+            "type Mapper = <T>(value: T) => T;",
+            "export type Mapper = <Item> (\n  value: Item\n) => Item;",
+            "type Mapper =\n  <T>(fn: (x: T) => T) => T;",
+            "declare const map: <T>(value: T) => T;",
+        ] {
+            let source = format!("{declaration}\n  worker('pause');\n  worker('resume');");
+            let calls = crate::syntax::parse("job.tsx", source.as_bytes())
+                .unwrap()
+                .direct_calls();
+            let count = declaration.lines().count();
+            let patch = format!(
+                "+++ b/job.tsx\n@@ -1,{count} +1,{} @@\n {}\n+  worker('pause');\n+  worker('resume');",
+                count + 2,
+                declaration.replace('\n', "\n ")
+            );
+            let tasks = super::plan(&patch, &DirectCalls::from([("job.tsx".into(), calls)]), &[]);
+            assert!(
+                tasks.iter().any(|task| task.name == "callable"),
+                "{declaration}"
+            );
+        }
+
+        // Parenthesized display text and calls inside braces can coexist.
+        let line = "const view = <T>(retry(parse(data))){render()}</T>;";
+        let masked = code_only_for(line, "job.tsx");
+        assert_eq!(masked.code, "const view = <T>{render()}</T>;");
+    }
+
+    #[test]
     fn jsx_display_text_is_not_executable() {
         for text in [
             "\"retry(parse(data))\"",
@@ -1876,6 +1942,42 @@ mod tests {
     }
 
     #[test]
+    fn csharp_verbatim_strings_keep_doubled_quotes_and_globs_opaque() {
+        let patch = "+++ b/App.cs\n@@ -1,3 +1,4 @@\n var patterns = @\"\n assets/*.png\n \";\n+return Retry(Parse(data));";
+        let checks = names(patch);
+        assert!(checks.contains(&"recovery") && checks.contains(&"boundaries"));
+
+        let mut mask = CodeMask::new("App.cs");
+        mask.line("var help = @\"");
+        assert!(mask
+            .line(r#"""Retry(fake)"" {Hidden()} /*"#)
+            .code
+            .is_empty());
+        let source = r#"// café\"; Checkout();"#;
+        let line = mask.line(source);
+        assert_eq!(line.code, "; Checkout();");
+        assert_eq!(line.source_offset(2), source.find("Checkout").unwrap());
+        assert_eq!(mask.line("Next();").code, "Next();");
+        let line = mask.line(r#"var s = @"a""b"""; Run(); /* comment"#);
+        assert_eq!(line.code, "var s = @_; Run();");
+        assert!(mask.line("Hidden();").code.is_empty());
+        assert_eq!(mask.line("*/ Done();").code, "Done();");
+    }
+
+    #[test]
+    fn csharp_verbatim_interpolation_keeps_only_real_expressions() {
+        for prefix in ["$@", "@$"] {
+            let mut mask = CodeMask::new("App.cs");
+            mask.line(&format!("var message = {prefix}\""));
+            let source = r#"{{Fake()}} ""label"" {Retry(Parse(data))} assets/*.png"#;
+            let line = mask.line(source);
+            assert_eq!(line.code, "{Retry(Parse(data))}");
+            assert_eq!(line.source_offset(1), source.find("Retry").unwrap());
+            assert_eq!(mask.line("\"; Run();").code, "; Run();");
+        }
+    }
+
+    #[test]
     fn multiline_text_blocks_keep_globs_opaque() {
         for (path, open) in [
             ("Main.java", "String assets = \"\"\""),
@@ -1931,42 +2033,6 @@ mod tests {
             assert!(!expr.code.contains("example"));
             mask.line(&format!("\"\"\"{hashes}"));
             assert_eq!(mask.line("run()").code, "run()");
-        }
-    }
-
-    #[test]
-    fn csharp_verbatim_strings_keep_doubled_quotes_and_globs_opaque() {
-        let patch = "+++ b/App.cs\n@@ -1,3 +1,4 @@\n var patterns = @\"\n assets/*.png\n \";\n+return Retry(Parse(data));";
-        let checks = names(patch);
-        assert!(checks.contains(&"recovery") && checks.contains(&"boundaries"));
-
-        let mut mask = CodeMask::new("App.cs");
-        mask.line("var help = @\"");
-        assert!(mask
-            .line(r#"""Retry(fake)"" {Hidden()} /*"#)
-            .code
-            .is_empty());
-        let source = r#"// café\"; Checkout();"#;
-        let line = mask.line(source);
-        assert_eq!(line.code, "; Checkout();");
-        assert_eq!(line.source_offset(2), source.find("Checkout").unwrap());
-        assert_eq!(mask.line("Next();").code, "Next();");
-        let line = mask.line(r#"var s = @"a""b"""; Run(); /* comment"#);
-        assert_eq!(line.code, "var s = @_; Run();");
-        assert!(mask.line("Hidden();").code.is_empty());
-        assert_eq!(mask.line("*/ Done();").code, "Done();");
-    }
-
-    #[test]
-    fn csharp_verbatim_interpolation_keeps_only_real_expressions() {
-        for prefix in ["$@", "@$"] {
-            let mut mask = CodeMask::new("App.cs");
-            mask.line(&format!("var message = {prefix}\""));
-            let source = r#"{{Fake()}} ""label"" {Retry(Parse(data))} assets/*.png"#;
-            let line = mask.line(source);
-            assert_eq!(line.code, "{Retry(Parse(data))}");
-            assert_eq!(line.source_offset(1), source.find("Retry").unwrap());
-            assert_eq!(mask.line("\"; Run();").code, "; Run();");
         }
     }
 
