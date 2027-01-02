@@ -1032,6 +1032,26 @@ enum MultilineQuote {
 }
 
 impl MultilineQuote {
+    // A macro immediately before an ordinary string can also end in R.
+    // Only a complete raw opener changes the line-splicing rules.
+    fn cpp_raw(prefix: &str, rest: &str) -> Option<Self> {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let token = prefix.rsplit(|c| !word(c)).next()?;
+        if !matches!(token, "R" | "u8R" | "uR" | "UR" | "LR") {
+            return None;
+        }
+        // A raw delimiter contains at most 16 basic source characters.
+        let delimiter = rest[1..].bytes().take(17).position(|b| b == b'(')?;
+        let tag = rest.get(1..=delimiter)?;
+        if !tag
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b')' | b'\\'))
+        {
+            return None;
+        }
+        Some(Self::CppRaw(format!("{tag}\"")))
+    }
+
     fn opener(style: &StringStyle, prefix: &str, rest: &str, quote: char) -> Option<Self> {
         let word = |c: char| c.is_alphanumeric() || c == '_';
         // Check from the opener forward so ordinary literals never
@@ -1067,23 +1087,12 @@ impl MultilineQuote {
             StringStyle::CSharp if quote == '"' && prefix.ends_with('$') => {
                 Some(Self::CSharpInterpolated)
             }
-            StringStyle::Cpp if quote == '"' && prefix.ends_with('R') => {
-                let token = prefix.rsplit(|c| !word(c)).next()?;
-                if !matches!(token, "R" | "u8R" | "uR" | "UR" | "LR") {
-                    return None;
-                }
-                // A raw delimiter contains at most 16 basic source characters.
-                let delimiter = rest[1..].bytes().take(17).position(|b| b == b'(')?;
-                let tag = rest.get(1..=delimiter)?;
-                if !tag
-                    .bytes()
-                    .all(|b| b.is_ascii_graphic() && !matches!(b, b')' | b'\\'))
-                {
-                    return None;
-                }
-                Some(Self::CppRaw(format!("{tag}\"")))
-            }
             StringStyle::C | StringStyle::Cpp if matches!(quote, '"' | '\'') => {
+                if *style == StringStyle::Cpp && quote == '"' && prefix.ends_with('R') {
+                    if let Some(raw) = Self::cpp_raw(prefix, rest) {
+                        return Some(raw);
+                    }
+                }
                 Some(Self::CQuoted {
                     quote,
                     escaped: false,
@@ -3344,6 +3353,16 @@ mod tests {
             mask.line("char slash = '\\");
             assert_eq!(mask.line("/'; real();").code, "; real();");
             mask.line("const char *partial = \"unclosed");
+            assert_eq!(mask.line("next();").code, "next();");
+        }
+    }
+
+    #[test]
+    fn cpp_macro_suffixes_do_not_disable_line_splicing() {
+        for prefix in ["BASE_DIR", "RANGE_R", "PRIuPTR"] {
+            let mut mask = CodeMask::new("main.cpp");
+            mask.line(&format!(r#"auto glob = {prefix}"assets\"#));
+            assert_eq!(mask.line(r#"/*.png"; run();"#).code, "; run();");
             assert_eq!(mask.line("next();").code, "next();");
         }
     }

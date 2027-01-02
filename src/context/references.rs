@@ -762,6 +762,10 @@ mod tests {
         };
         git.read(&["init", "-q"]).unwrap();
         for (path, source) in [
+            (
+                "macro.hpp",
+                "const char *fmt = PRIuPTR\"https:\\\n//host\"; Checkout();",
+            ),
             ("view.js", "const n = value<<bits>>1;\nCheckout();"),
             (
                 "view.cpp",
@@ -783,7 +787,11 @@ mod tests {
         );
         assert_eq!(
             find(&git, &["model.cpp"], &names).unwrap(),
-            ["view.c:2://host\"; Checkout();", "view.cpp:3:Checkout();"]
+            [
+                "macro.hpp:2://host\"; Checkout();",
+                "view.c:2://host\"; Checkout();",
+                "view.cpp:3:Checkout();"
+            ]
         );
     }
 
