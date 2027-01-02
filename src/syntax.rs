@@ -10,6 +10,8 @@ use tree_sitter::{Language, Node, ParseOptions, Parser, TreeCursor};
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Facts {
     pub definitions: Vec<Definition>,
+    /// Named public aliases, shared by declarations of the same module binding.
+    aliases: BTreeMap<String, Vec<String>>,
     pub references: Vec<Reference>,
     pub members: Vec<Member>,
     /// Line spans of returned objects, including multiline property lists.
@@ -56,6 +58,7 @@ pub struct Definition {
     pub test_only: bool,
     /// Enclosing named scopes for comparing this file with its base revision.
     pub owner_hash: u64,
+    exported: bool,
     pub body_hash: u64,
 }
 
@@ -127,7 +130,7 @@ pub fn parse(path: &str, bytes: &[u8]) -> Option<Facts> {
         )
     })?;
     let mut facts = Facts::default();
-    let exports = module_exports(tree.root_node(), source);
+    let exports = module_exports(tree.root_node(), source, &mut facts.aliases);
     let scope = Scope {
         exports: (!exports.is_empty()).then_some(&exports),
         ..Scope::default()
@@ -552,7 +555,11 @@ fn rust_inner_test(node: Node<'_>, source: &str) -> bool {
 
 // Collect public names before visiting declarations. A local export list can
 // precede or follow its bindings, and order within the list is immaterial.
-fn module_exports<'a>(root: Node<'_>, source: &'a str) -> BTreeMap<&'a str, Modifiers> {
+fn module_exports<'a>(
+    root: Node<'_>,
+    source: &'a str,
+    aliases: &mut BTreeMap<String, Vec<String>>,
+) -> BTreeMap<&'a str, Modifiers> {
     let mut exports = BTreeMap::<_, Modifiers>::new();
     if root.kind() != "program" {
         return exports;
@@ -613,6 +620,14 @@ fn module_exports<'a>(root: Node<'_>, source: &'a str) -> BTreeMap<&'a str, Modi
     }
     for (local, public) in names {
         exports.entry(local).or_default().include(public.as_bytes());
+        // Quoted exports may be arbitrary strings. Keep the same size
+        // and single-line bounds as identifiers used in index excerpts.
+        if local != public && public.len() <= 128 && !public.chars().any(char::is_control) {
+            aliases
+                .entry(local.to_owned())
+                .or_default()
+                .push(public.to_owned());
+        }
     }
     exports
 }
@@ -641,6 +656,15 @@ impl Modifiers {
 }
 
 impl Facts {
+    pub fn aliases(&self, definition: &Definition) -> &[String] {
+        if definition.exported {
+            if let Some(names) = self.aliases.get(&definition.name) {
+                return names;
+            }
+        }
+        &[]
+    }
+
     pub fn direct_calls(&self) -> BTreeSet<(u32, usize)> {
         self.references
             .iter()
@@ -759,10 +783,11 @@ impl Facts {
         };
         // Only module bindings receive the complete, normalized export set.
         // Their methods inherit it without matching unrelated namesakes.
-        if let Some(export) = exports.and_then(|map| {
+        let export = exports.and_then(|map| {
             let name = identifier(node.child_by_field_name("name")?, source)?;
             map.get(name)
-        }) {
+        });
+        if let Some(export) = export {
             modifiers = *export;
         }
         let declared = definition(node, caller.is_none());
@@ -792,6 +817,7 @@ impl Facts {
                     let end = node.end_position();
                     self.definitions.push(Definition {
                         name: name.to_owned(),
+                        exported: export.is_some(),
                         start: node.start_position().row as u32 + 1,
                         end: end.row as u32 + u32::from(end.column != 0),
                         callable,

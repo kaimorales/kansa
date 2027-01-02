@@ -243,32 +243,43 @@ fn explain_plan(root: &Path, store: &Path, options: &str) -> serde_json::Value {
 
 #[test]
 fn sibling_parity_tracks_public_bindings_when_exports_move_or_disappear() {
-    let repo = tempfile::tempdir().unwrap();
-    let root = repo.path();
-    let store = tempfile::tempdir().unwrap();
-    git(root, &["init", "-b", "main"]);
-    fs::create_dir(root.join("native")).unwrap();
     let local = "function connect() {}\nfunction query() {}\n";
     let listed = format!("{local}export {{ connect, query }};\n");
-    let client = root.join("client.js");
-    fs::write(&client, &listed).unwrap();
-    fs::write(root.join("native/client.js"), &listed).unwrap();
-    git(root, &["add", "."]);
-    git(root, &["commit", "-m", "Export both clients"]);
-    git(root, &["switch", "-c", "topic"]);
-    for (source, expected) in [
-        (local.replace("function", "export function"), false),
-        (local.to_owned(), true),
+    let direct = local.replace("function", "export function");
+    let aliased = "function dial() {}\nfunction execute() {}\n";
+    let reordered = format!("{aliased}export {{ execute as query, dial as connect }};\n");
+    for (filename, local, clause, unchanged, sibling) in [
+        ("client.js", local, "connect, query", &direct, &listed),
+        (
+            "client.ts",
+            aliased,
+            "dial as connect, execute as query",
+            &reordered,
+            &direct,
+        ),
     ] {
-        fs::write(&client, source).unwrap();
-        git(root, &["commit", "-am", "Update exports"]);
-        let plan = explain_plan(root, store.path(), "compare_base=false");
-        let checks = plan["checks"].as_array().unwrap();
-        assert_eq!(
-            checks.iter().any(|c| c["name"] == "parity"),
-            expected,
-            "{checks:?}"
-        );
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let store = tempfile::tempdir().unwrap();
+        git(root, &["init", "-b", "main"]);
+        fs::create_dir(root.join("native")).unwrap();
+        let client = root.join(filename);
+        fs::write(&client, format!("{local}export {{ {clause} }};\n")).unwrap();
+        fs::write(root.join("native").join(filename), sibling).unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "Export both clients"]);
+        git(root, &["switch", "-c", "topic"]);
+        for (source, expected) in [(unchanged.as_str(), false), (local, true)] {
+            fs::write(&client, source).unwrap();
+            git(root, &["commit", "-am", "Update exports"]);
+            let plan = explain_plan(root, store.path(), "compare_base=false");
+            let checks = plan["checks"].as_array().unwrap();
+            assert_eq!(
+                checks.iter().any(|c| c["name"] == "parity"),
+                expected,
+                "{clause}: {checks:?}"
+            );
+        }
     }
 }
 

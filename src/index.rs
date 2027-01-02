@@ -208,7 +208,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v22:{}:{}", self.grammar, self.oid)
+        format!("v23:{}:{}", self.grammar, self.oid)
     }
 }
 pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, usize)>>;
@@ -534,39 +534,49 @@ fn nearby_sibling(src: &str, sib: &str) -> bool {
 }
 
 fn runtime_callable(d: &syntax::Definition) -> bool {
-    d.callable && !d.nested && !d.test_only && d.name.len() >= 4 && !is_generic_symbol(&d.name)
+    d.callable && !d.nested && !d.test_only
 }
 
-// Compare revisions within each owner, but match siblings by bare name.
-type CallableHashes<'a> = BTreeMap<&'a str, Vec<(u64, u64)>>;
+fn sibling_names<'a>(name: &'a str, aliases: &'a [String]) -> impl Iterator<Item = &'a str> {
+    std::iter::once(name)
+        .chain(aliases.iter().map(String::as_str))
+        .filter(|name| name.len() >= 4 && !is_generic_symbol(name))
+}
+
+// Compare revisions by local binding and owner. Expand only unmatched
+// definitions into names that an independent implementation may share.
+type CallableHashes<'a> = BTreeMap<(&'a str, u64, u64), (usize, &'a [String])>;
+type EditedNames<'a> = BTreeMap<&'a str, &'a str>;
 
 fn callable_hashes(facts: &Facts) -> CallableHashes<'_> {
     let mut map = CallableHashes::new();
     for d in &facts.definitions {
         if runtime_callable(d) {
-            map.entry(d.name.as_str())
-                .or_default()
-                .push((d.owner_hash, d.body_hash));
+            let key = (d.name.as_str(), d.owner_hash, d.body_hash);
+            let (count, _) = map.entry(key).or_insert_with(|| (0, facts.aliases(d)));
+            *count += 1;
         }
-    }
-    for hashes in map.values_mut() {
-        hashes.sort_unstable();
     }
     map
 }
 
-fn changed_names<'a>(side: &CallableHashes<'a>, other: &CallableHashes<'_>) -> BTreeSet<&'a str> {
-    side.iter()
-        .filter_map(|(&name, hashes)| {
-            // Consume matches one at a time in sorted order. An extra copy
-            // on the opposite side only counts when comparing in reverse.
-            let mut remaining = other.get(name).into_iter().flatten();
-            let unmatched = hashes
-                .iter()
-                .any(|hash| remaining.find(|h| *h >= hash) != Some(hash));
-            unmatched.then_some(name)
-        })
-        .collect()
+fn changed_names<'a>(side: &CallableHashes<'a>, other: &CallableHashes<'_>) -> EditedNames<'a> {
+    let mut edited = EditedNames::new();
+    for (key, &(count, aliases)) in side {
+        if other.get(key).is_some_and(|&(copies, _)| copies >= count) {
+            continue;
+        }
+        let local = key.0;
+        for name in sibling_names(local, aliases) {
+            // An explicit public alias wins over a same-spelled local.
+            if name == local {
+                edited.entry(name).or_insert(local);
+            } else {
+                edited.insert(name, local);
+            }
+        }
+    }
+    edited
 }
 
 fn find_siblings(
@@ -591,7 +601,7 @@ fn find_siblings(
     struct Source<'a> {
         path: &'a str,
         lang: &'a str,
-        edited: BTreeSet<&'a str>,
+        edited: EditedNames<'a>,
     }
     let mut sources = Vec::new();
     for (i, file) in files.iter().enumerate().take(base_end) {
@@ -669,13 +679,17 @@ fn find_siblings(
         {
             continue;
         }
-        let mut other_defs = HashMap::<&str, u32>::new();
+        let mut other_defs = HashMap::<&str, (&str, u32)>::new();
         for d in &other.definitions {
             if runtime_callable(d) {
-                other_defs
-                    .entry(d.name.as_str())
-                    .and_modify(|line| *line = (*line).min(d.start))
-                    .or_insert(d.start);
+                for name in sibling_names(&d.name, other.aliases(d)) {
+                    let entry = other_defs.entry(name).or_insert((&d.name, d.start));
+                    if (entry.0 == name && name != d.name)
+                        || (entry.0 == d.name && d.start < entry.1)
+                    {
+                        *entry = (&d.name, d.start);
+                    }
+                }
             }
         }
         if other_defs.len() < 2 {
@@ -689,18 +703,23 @@ fn find_siblings(
             if source.lang != lang || !nearby_sibling(source.path, sib) {
                 continue;
             }
-            let mut count = 0usize;
+            let mut edited = BTreeSet::new();
+            let mut siblings = BTreeSet::new();
             let mut line = u32::MAX;
             let mut names = Vec::new();
-            for &name in &source.edited {
-                if let Some(&sib_line) = other_defs.get(name) {
-                    count += 1;
-                    if names.len() < 4 {
+            for (&name, &local) in &source.edited {
+                if let Some(&(other_local, sib_line)) = other_defs.get(name) {
+                    // Several public names for one method cannot satisfy
+                    // the two-method threshold on either side.
+                    let new_local = edited.insert(local);
+                    let new_sibling = siblings.insert(other_local);
+                    if names.len() < 4 && (new_local || new_sibling) {
                         line = line.min(sib_line);
                         names.push(name.to_owned());
                     }
                 }
             }
+            let count = edited.len().min(siblings.len());
             if count < 2 {
                 continue;
             }
@@ -2130,6 +2149,50 @@ mod tests {
     }
 
     #[test]
+    fn public_aliases_match_on_either_side_without_counting_one_method_twice() {
+        let local = "function dial() {}\nconst run = () => {};\n";
+        let listed = format!("{local}export {{ dial as connect, run as query }};");
+        let renamed = format!("{local}export {{ dial as establish, run as execute }};");
+        let direct = "function connect() {} function query() {}";
+        let diff = DiffMap::default();
+        let leads = |old, head, sib| sibling_leads("ts", Some(old), head, sib, &diff);
+        for (old, head) in [
+            (listed.as_str(), local),
+            (local, &listed),
+            (&listed, &renamed),
+        ] {
+            let matched = leads(old, head, direct);
+            assert_eq!(matched.len(), 1, "{old} -> {head}");
+            assert_eq!(matched[0].shared, ["connect", "query"]);
+        }
+        let matched = leads("", direct, &listed);
+        assert_eq!(matched[0].shared, ["connect", "query"]);
+        assert_eq!(matched[0].line, 1);
+        let swapped = format!("{direct} export {{ query as connect, connect as query }};");
+        assert_eq!(leads("", &swapped, direct).len(), 1);
+        assert_eq!(leads("", direct, &swapped).len(), 1);
+        let multiple =
+            format!("{local}export {{ dial as establish, dial as connect, run as query }};");
+        assert_eq!(leads("", &multiple, direct)[0].shared, ["connect", "query"]);
+        assert_eq!(leads("", direct, &multiple)[0].shared, ["connect", "query"]);
+        let shadowed = format!("{listed} class Api {{ dial() {{}} run() {{}} }}");
+        let edited = format!("{listed} class Api {{ dial() {{ trace(); }} run() {{ trace(); }} }}");
+        assert!(leads(&shadowed, &edited, direct).is_empty());
+        let single = format!("{local}export {{ dial as connect, dial as query }};");
+        assert!(leads(local, &single, direct).is_empty());
+        assert!(leads("", direct, &single).is_empty());
+        let default = format!("{local}export {{ dial as default, run as query }};");
+        assert!(leads(
+            local,
+            &default,
+            "export default function other() {} function query() {}"
+        )
+        .is_empty());
+        let reordered = format!("{local}export {{ run as query, dial as connect }};");
+        assert!(leads(&listed, &reordered, direct).is_empty());
+    }
+
+    #[test]
     fn sibling_threshold_requires_two_matched_edits_on_one_side() {
         let both = "function fetchUser() {} function getUser() {}";
         let one = "function fetchUser() {}";
@@ -2157,18 +2220,17 @@ mod tests {
 
     #[test]
     fn changed_names_consumes_each_matching_hash_once() {
-        let before = BTreeMap::from([("fetchUser", vec![(0, 1), (0, 2), (0, 2), (0, 3)])]);
-        let after = BTreeMap::from([("fetchUser", vec![(0, 2), (0, 3)])]);
+        let hashes = |copies| -> CallableHashes<'static> {
+            BTreeMap::from([(("fetchUser", 0, 2), (copies, &[][..]))])
+        };
+        let before = hashes(2);
+        let after = hashes(1);
         assert_eq!(
             changed_names(&before, &after),
-            BTreeSet::from(["fetchUser"])
+            BTreeMap::from([("fetchUser", "fetchUser")])
         );
         assert!(changed_names(&after, &before).is_empty());
-        let fewer = BTreeMap::from([("fetchUser", vec![(0, 1), (0, 2), (0, 3)])]);
-        assert_eq!(
-            changed_names(&before, &fewer),
-            BTreeSet::from(["fetchUser"])
-        );
+        assert!(changed_names(&before, &before).is_empty());
     }
 
     #[test]
