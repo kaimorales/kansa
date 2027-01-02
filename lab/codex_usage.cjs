@@ -41,7 +41,7 @@ async function usage(file) {
   let taskHasTurnId = false;
   let taskCounted = false;
   let complete = false;
-  let provisionalId, pendingStart, resumedId;
+  let provisionalId, pendingStart, replayThrough;
   let corrupt = false;
   let meta = null;
   let metaCorrupt = false;
@@ -64,7 +64,7 @@ async function usage(file) {
     if (turnOpen && typeof turnId === "string") closedTurns.add(turnId);
     // An untagged start resets the baseline, but the next tagged start
     // can still identify the provisional task until new work is observed.
-    resumedId = undefined;
+    replayThrough = undefined;
     pendingStart = fromTaskStart && id === undefined && provisionalId !== undefined
       ? { id: provisionalId }
       : undefined;
@@ -185,6 +185,7 @@ async function usage(file) {
       // Retain counters collected since that context, as for a late start.
       // An untagged increase only resolves the pending start while its
       // credit holds. A delayed tagged snapshot can revoke that credit.
+      const reopening = typeof id === "string" && (id === provisionalId || id === pendingStart?.id);
       if (pendingStart && id === pendingStart.id) {
         if (taskCounted) {
           pendingStart.at ??= prev;
@@ -204,6 +205,9 @@ async function usage(file) {
         }
       }
       if (!closedTurns.has(id)) startTurn(id, false);
+      // An immediate tagged restart can retain provisional credit. Its
+      // replay boundary is the previous total, independent of that credit.
+      if (reopening) replayThrough = prev;
     } else if (payload?.type === "task_complete") {
       const id = readTurnId(payload);
       if (id === pendingStart?.id) pendingStart = undefined;
@@ -249,12 +253,14 @@ async function usage(file) {
       // subsequent increase, but require the matching completion.
       // Reopening a turn does not turn repeated historical snapshots
       // at or below its baseline into decreasing active counters.
-      const wasClosed = closedTurns.has(id) || (valid && resumedId !== undefined &&
-        id === resumedId && id === turnId && covers(turnBase, counts));
+      if (valid && replayThrough && typeof id === "string" && id === turnId &&
+          covers(replayThrough, counts)) continue;
+      const wasClosed = closedTurns.has(id);
       if (pendingStart?.at && valid && wasClosed && covers(counts, pendingStart.at)) {
         complete = false;
         turnOpen = true;
-        resumedId = turnId = pendingStart.id;
+        replayThrough = counts;
+        turnId = pendingStart.id;
         taskHasTurnId = true;
         pendingStart = undefined;
         closedTurns.delete(turnId);

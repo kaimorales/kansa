@@ -888,6 +888,38 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(matched, {*list(forks)[:-1], root})
         self.assertEqual(forced, {root: key})
 
+    def test_reopened_turn_replays_preserve_observed_usage(self):
+        def event(kind, **fields):
+            return dict(type="event_msg", payload=dict(type=kind, **fields))
+
+        def count(n):
+            usage = dict(input_tokens=n, cached_input_tokens=0, output_tokens=0)
+            return event("token_count", turn_id="a", info=dict(total_token_usage=usage))
+
+        context = dict(type="turn_context", payload=dict(model="model", turn_id="a"))
+        begin = event("task_started", turn_id="a")
+        end = event("task_complete", turn_id="a")
+        start = event("task_started")
+        with tempfile.TemporaryDirectory() as directory:
+            sessions = Path(directory) / "sessions"
+            sessions.mkdir()
+            for events, expected in [
+                ([start, begin, count(20), count(12), end], (20, True)),
+                ([start, begin, count(20), count(10), count(12), end], (20, True)),
+                ([start, begin, count(12), end], (12, False)),
+                ([start, begin, count(20), count(15), end], None),
+                ([begin, count(20), count(12), end], (20, True)),
+                ([begin, count(12), end], (12, True)),
+            ]:
+                with self.subTest(events=events):
+                    rows = [context, count(12), event("task_complete"), *events]
+                    (sessions / "rollout-turns.jsonl").write_text(
+                        "".join(json.dumps(e) + "\n" for e in rows)
+                    )
+                    report = subprocess.check_output(["node", ROOT / "lab/codex_usage.cjs"], cwd=directory)
+                    row = json.loads(report)["loose"][0]
+                    self.assertEqual((row[1], row[4]) if row else None, expected)
+
     def test_turn_completion_replays_and_followups(self):
         def event(kind, **fields):
             return dict(type="event_msg", payload=dict(type=kind, **fields))
