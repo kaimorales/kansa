@@ -414,6 +414,61 @@ impl SqlClause {
     }
 }
 
+// Only AS in a routine declaration introduces executable dollar-quoted
+// text. Keep the outer delimiter separate so ordinary SQL masking applies
+// to comments and nested literals inside the body.
+#[derive(Default, PartialEq)]
+enum SqlRoutine {
+    #[default]
+    Outside,
+    Create,
+    Header,
+    As,
+    Body(Box<str>),
+}
+
+impl SqlRoutine {
+    fn close(&mut self, rest: &str) -> Option<usize> {
+        let Self::Body(delimiter) = self else {
+            return None;
+        };
+        if !rest.starts_with(delimiter.as_ref()) {
+            return None;
+        }
+        let len = delimiter.len();
+        *self = Self::Outside;
+        Some(len)
+    }
+
+    fn token(&mut self, prefix: &str, rest: &str, c: char) {
+        use SqlRoutine::*;
+        if matches!(self, Body(_)) || c.is_whitespace() {
+            return;
+        }
+        let ident = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '$');
+        if ident(c) && prefix.ends_with(ident) {
+            return;
+        }
+        let word = &rest[..rest.len() - rest.trim_start_matches(ident).len()];
+        *self = match self {
+            _ if c == ';' => Outside,
+            _ if word.eq_ignore_ascii_case("create") => Create,
+            Create if word.eq_ignore_ascii_case("or") || word.eq_ignore_ascii_case("replace") => {
+                Create
+            }
+            Create
+                if word.eq_ignore_ascii_case("function")
+                    || word.eq_ignore_ascii_case("procedure") =>
+            {
+                Header
+            }
+            Header if word.eq_ignore_ascii_case("as") => As,
+            Header => Header,
+            _ => Outside,
+        }
+    }
+}
+
 // PostgreSQL allows $$ or a case-sensitive identifier between dollars.
 // A dollar inside an unquoted identifier, or before a parameter number,
 // does not introduce a string.
@@ -1449,6 +1504,7 @@ pub(crate) struct CodeMask {
     multiline: Option<MultilineQuote>,
     missing_template_opener: bool,
     missing_sql_opener: bool,
+    sql_routine: SqlRoutine,
     js_after_value: bool,
     js_after_keyword: bool,
     // Track whether closing delimiters permit a new statement or finish a value.
@@ -1476,6 +1532,7 @@ impl CodeMask {
             multiline: None,
             missing_template_opener: false,
             missing_sql_opener: false,
+            sql_routine: SqlRoutine::default(),
             js_after_value: false,
             js_after_keyword: false,
             js_statement_start: true,
@@ -1535,6 +1592,7 @@ impl CodeMask {
             && self.multiline == other.multiline
             && self.missing_template_opener == other.missing_template_opener
             && self.missing_sql_opener == other.missing_sql_opener
+            && self.sql_routine == other.sql_routine
             && self.js_after_value == other.js_after_value
             && self.js_after_keyword == other.js_after_keyword
             && self.js_statement_start == other.js_statement_start
@@ -1911,6 +1969,16 @@ impl CodeMask {
                 gap = start.is_some();
                 continue;
             }
+            if matches!(self.style.hash, HashComments::Sql) && rest.starts_with("--") {
+                // A trailing body comment ends at the outer delimiter.
+                if let SqlRoutine::Body(delimiter) = &self.sql_routine {
+                    if let Some(end) = rest.find(delimiter.as_ref()) {
+                        while chars.next_if(|(pos, _)| *pos < i + end).is_some() {}
+                        continue;
+                    }
+                }
+                break;
+            }
             if start.is_none() {
                 if c.is_whitespace() {
                     continue;
@@ -1935,9 +2003,6 @@ impl CodeMask {
                 self.spliced_comment =
                     matches!(self.style.strings, StringStyle::C | StringStyle::Cpp)
                         && text.ends_with('\\');
-                break;
-            }
-            if matches!(self.style.hash, HashComments::Sql) && rest.starts_with("--") {
                 break;
             }
             if gap {
@@ -1993,6 +2058,9 @@ impl CodeMask {
                     _ => {}
                 }
             }
+            if self.style.strings == StringStyle::Sql && c != '$' {
+                self.sql_routine.token(&text[..i], rest, c);
+            }
             if c == '<' && self.style.strings == StringStyle::Php {
                 if let Some(label) = php_doc_label(rest) {
                     self.multiline = Some(MultilineQuote::PhpDoc(label.into()));
@@ -2031,12 +2099,19 @@ impl CodeMask {
             {
                 code.push(c);
             } else if c == '$' && self.style.strings == StringStyle::Sql {
-                if let Some(tag) = sql_dollar_tag(&text[..i], rest) {
-                    literal_starts.push(clean.len());
+                if let Some(len) = self.sql_routine.close(rest) {
+                    while chars.next_if(|(pos, _)| *pos < i + len).is_some() {}
+                    code.push('_');
+                } else if let Some(tag) = sql_dollar_tag(&text[..i], rest) {
                     code.push('_');
                     chars.nth(tag.chars().count()); // Skip the tag and its closing dollar.
-                    self.multiline = MultilineQuote::SqlDollar(tag.into())
-                        .scan(&mut chars, &mut self.interpolations);
+                    if self.sql_routine == SqlRoutine::As {
+                        self.sql_routine = SqlRoutine::Body(rest[..tag.len() + 2].into());
+                    } else {
+                        literal_starts.push(clean.len());
+                        self.multiline = MultilineQuote::SqlDollar(tag.into())
+                            .scan(&mut chars, &mut self.interpolations);
+                    }
                 } else {
                     code.push(c);
                 }
@@ -4292,6 +4367,35 @@ mod tests {
         assert_eq!(visible.column, 3);
         assert_eq!(mask.line("SELECT '/*', $$/*$$;").code, "SELECT _, _;");
         assert_eq!(mask.line("SELECT 1;").code, "SELECT 1;");
+    }
+
+    #[test]
+    fn sql_routine_bodies_expose_operations_but_dollar_quoted_values_do_not() {
+        let routine = "CREATE FUNCTION price(n numeric) RETURNS numeric LANGUAGE SQL AS $$";
+        let patch = format!(
+            "+++ b/query.sql\n@@ -1,3 +1,3 @@\n {routine}\n-SELECT round(n, 2);\n+SELECT round(n, 0);\n $$;"
+        );
+        assert!(names(&patch).contains(&"boundaries"));
+        assert!(plan(&patch.replace(routine, "SELECT $$")).is_empty());
+
+        let mut mask = CodeMask::new("query.sql");
+        mask.line("create or replace procedure adjust()");
+        mask.line("AS /* body */ $Body$");
+        assert!(mask.line("-- retry(fake)").code.is_empty());
+        assert_eq!(
+            mask.line("SELECT '/*', $$retry(fake)$$;").code,
+            "SELECT _, _;"
+        );
+        mask.line("/* example");
+        assert!(mask.line("retry(fake) */").code.is_empty());
+        assert_eq!(mask.line("SELECT round(n, 0);").code, "SELECT round(n, 0);");
+        let tail = "-- example $Body$ LANGUAGE SQL; SELECT $$retry(fake)$$;";
+        assert_eq!(mask.line(tail).code, "_ LANGUAGE SQL; SELECT _;");
+        let inline = format!("{routine}SELECT round(n, 2)$$; SELECT $$retry(fake)$$;");
+        assert!(mask
+            .line(&inline)
+            .code
+            .ends_with("_SELECT round(n, 2)_; SELECT _;"));
     }
 
     #[test]
