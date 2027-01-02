@@ -2,7 +2,7 @@
 //! language. Look for exact, bare invocations, never execute the command.
 use super::Repo;
 use crate::investigations::{code_only_for, CodeMask, MaskedLine};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -107,18 +107,47 @@ pub(super) fn comment_only(path: &str, text: &str, start: usize, hit: &str) -> b
 pub(super) fn scan_head<T: Default + Send + 'static>(
     git: &Repo<'_>,
     group: &[(&str, u32, &str)],
-    mut mask: CodeMask,
+    mask: CodeMask,
     mut visit: impl FnMut(&mut T, usize, MaskedLine) -> bool + Send + 'static,
     timeout: Duration,
     bytes_left: &mut usize,
+) -> Option<T> {
+    let targets: Vec<_> = group.iter().map(|&(_, number, _)| number).collect();
+    let mut candidate = 0;
+    scan_blob(
+        git,
+        group[0].0,
+        mask,
+        timeout,
+        bytes_left,
+        T::default(),
+        move |matched, number, masked, _| {
+            if number != targets[candidate] {
+                return Ok(false);
+            }
+            let stop = visit(matched, candidate, masked);
+            candidate += 1;
+            Ok(stop || candidate == targets.len())
+        },
+    )
+}
+
+// The visitor can consume more grep rows while this source stream is open.
+// Charge both readers against the same remaining byte count.
+fn scan_blob<T: Send + 'static>(
+    git: &Repo<'_>,
+    path: &str,
+    mut mask: CodeMask,
+    timeout: Duration,
+    bytes_left: &mut usize,
+    mut state: T,
+    mut visit: impl FnMut(&mut T, u32, MaskedLine, &mut usize) -> io::Result<bool> + Send + 'static,
 ) -> Option<T> {
     let budget = std::mem::take(bytes_left);
     let limit = budget.min(128 * 1024);
     if limit == 0 {
         return None;
     }
-    let path = group[0].0;
-    let targets: Vec<_> = group.iter().map(|&(_, number, _)| number).collect();
     let (status, (matched, used), _, stopped) = crate::process::capture_with(
         &mut git.command(&["cat-file", "blob", &format!("HEAD:{path}")]),
         None,
@@ -128,8 +157,6 @@ pub(super) fn scan_head<T: Default + Send + 'static>(
             let mut bytes = Vec::new();
             let mut stopped = true;
             let mut lookahead = 0;
-            let mut matched = T::default();
-            let mut candidate = 0;
             for number in 1.. {
                 bytes.clear();
                 if reader.read_until(b'\n', &mut bytes)? == 0 {
@@ -150,18 +177,15 @@ pub(super) fn scan_head<T: Default + Send + 'static>(
                 }
                 let line = String::from_utf8_lossy(&bytes);
                 let masked = mask.line(line.trim_end_matches(['\r', '\n']));
-                if number == targets[candidate] {
-                    if visit(&mut matched, candidate, masked) {
-                        break;
-                    }
-                    candidate += 1;
-                    if candidate == targets.len() {
-                        break;
-                    }
+                let mut remaining = reader.get_ref().limit() as usize;
+                let stop = visit(&mut state, number, masked, &mut remaining)?;
+                reader.get_mut().set_limit(remaining as u64);
+                if stop {
+                    break;
                 }
             }
             let used = limit - reader.get_ref().limit() as usize + lookahead;
-            Ok(((matched, used), stopped))
+            Ok(((state, used), stopped))
         },
     )
     .ok()?;
@@ -330,97 +354,125 @@ impl Patterns {
         }) || self.argv.iter().any(|a| matches_array(&masked, a))
     }
 
-    fn verified(
-        &self,
-        git: &Repo<'_>,
-        group: &[(&str, u32, &str)],
-        start: Instant,
-        bytes_left: &mut usize,
-    ) -> Option<usize> {
-        let (path, first, text) = group[0];
-        // No preceding lines can affect a first-line match. Use grep directly,
-        // even when later hits in the file would need an additional blob read.
-        if shell(path) || (first == 1 && self.matches_call(code_only_for(text, path))) {
-            return Some(0);
-        }
-        let skip = usize::from(first == 1);
-        let group = &group[skip..];
-        if group.is_empty() {
-            return None;
-        }
-        let mask = CodeMask::new(path);
-        let matched = if mask.has_block_comments() {
-            let patterns = self.clone();
-            scan_head(
-                git,
-                group,
-                mask,
-                move |matched: &mut Option<_>, index, line| {
-                    *matched = patterns.matches_call(line).then_some(index);
-                    matched.is_some()
-                },
-                TIMEOUT.checked_sub(start.elapsed())?,
-                bytes_left,
-            )?
-        } else {
-            group
-                .iter()
-                .position(|&(_, _, text)| self.matches_call(code_only_for(text, path)))
-        };
-        matched.map(|index| index + skip)
-    }
-
     fn collect(
         &self,
         git: &Repo<'_>,
         changed: &BTreeSet<String>,
-        mut input: impl Read,
+        input: impl Read + Send + 'static,
         start: Instant,
     ) -> io::Result<(Vec<String>, bool)> {
         let mut rows = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut bytes_left = 128 * 1024usize;
-        let mut bytes = Vec::new();
-        while bytes_left > 0 && start.elapsed() < TIMEOUT {
-            // Give earlier hits a chance to spend half the remaining budget on
-            // verification. Return unused bytes to grep for the next batch.
-            let limit = bytes_left.div_ceil(2);
-            let used = input.by_ref().take(limit as u64).read_to_end(&mut bytes)?;
-            bytes_left -= used;
-            let eof = used < limit;
-            // Carry a split row across batches, including partial UTF-8.
-            let end = if eof {
-                bytes.len()
-            } else {
-                bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)
+        let mut bytes_left = 128 * 1024;
+        let mut grep = Grep {
+            input,
+            queued: VecDeque::new(),
+            partial: Vec::new(),
+            eof: false,
+        };
+        while rows.len() < 6 && start.elapsed() < TIMEOUT {
+            let Some((path, mut target, mut text)) = grep.next(&mut bytes_left)? else {
+                return Ok((rows, !grep.eof));
             };
-            let hits = String::from_utf8_lossy(&bytes[..end]);
-            let candidates: Vec<_> = super::grep_rows(&hits)
-                .map(|(path, number, text)| (path, number, text.trim()))
-                .filter(|(path, _, text)| {
-                    path.len() + text.len() <= 200
-                        && !text.chars().any(char::is_control)
-                        && !changed.contains(*path)
-                        && !seen.contains(*path)
-                        && self.candidate(path, text)
-                })
-                .collect();
-            for group in candidates.chunk_by(|a, b| a.0 == b.0) {
-                if let Some(index) = self.verified(git, group, start, &mut bytes_left) {
-                    let (path, number, text) = group[index];
-                    rows.push(format!("{path}:{number}:{text}"));
-                    seen.insert(path.to_owned());
-                    if rows.len() == 6 {
-                        return Ok((rows, true));
-                    }
+            if changed.contains(&path) || seen.contains(&path) || !self.candidate(&path, &text) {
+                continue;
+            }
+            // A first-line hit has no preceding state to recover. Keep it
+            // even when another source read would exceed the budget.
+            let mask = CodeMask::new(&path);
+            if shell(&path) || target == 1 || !mask.has_block_comments() {
+                if shell(&path) || self.matches_call(code_only_for(&text, &path)) {
+                    rows.push(format!("{path}:{target}:{text}"));
+                    seen.insert(path);
                 }
+                continue;
             }
-            if eof {
-                return Ok((rows, false));
+            if bytes_left == 0 {
+                continue;
             }
-            bytes.drain(..end);
+            let patterns = self.clone();
+            let file = path.clone();
+            let Some((next, matched)) = scan_blob(
+                git,
+                &path,
+                mask,
+                TIMEOUT.saturating_sub(start.elapsed()),
+                &mut bytes_left,
+                (grep, None),
+                move |(grep, matched), number, line, remaining| {
+                    if number != target {
+                        return Ok(false);
+                    }
+                    if patterns.matches_call(line) {
+                        *matched = Some(format!("{file}:{number}:{text}"));
+                        return Ok(true);
+                    }
+                    // Git emits each path contiguously. Keep the mask and
+                    // source position until the first match or next file,
+                    // even when its next hit falls in a later grep batch.
+                    while let Some(row) = grep.next(remaining)? {
+                        if row.0 != file {
+                            grep.queued.push_front(row);
+                            break;
+                        }
+                        if patterns.candidate(&file, &row.2) {
+                            (_, target, text) = row;
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                },
+            ) else {
+                break;
+            };
+            grep = next;
+            if let Some(row) = matched {
+                rows.push(row);
+                seen.insert(path);
+            }
         }
         Ok((rows, true))
+    }
+}
+
+struct Grep<R> {
+    input: R,
+    queued: VecDeque<(String, u32, String)>,
+    partial: Vec<u8>,
+    eof: bool,
+}
+
+impl<R: Read> Grep<R> {
+    fn next(&mut self, bytes_left: &mut usize) -> io::Result<Option<(String, u32, String)>> {
+        while self.queued.is_empty() && *bytes_left > 0 && !self.eof {
+            // Reserve half the remaining allowance for checking the hits.
+            let limit = bytes_left.div_ceil(2);
+            let used = self
+                .input
+                .by_ref()
+                .take(limit as u64)
+                .read_to_end(&mut self.partial)?;
+            *bytes_left -= used;
+            self.eof = used < limit;
+            // Carry a split row across batches, including partial UTF-8.
+            let end = if self.eof {
+                self.partial.len()
+            } else {
+                self.partial
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(0, |i| i + 1)
+            };
+            let hits = String::from_utf8_lossy(&self.partial[..end]);
+            self.queued
+                .extend(super::grep_rows(&hits).filter_map(|(path, number, text)| {
+                    let text = text.trim();
+                    (path.len() + text.len() <= 200 && !text.chars().any(char::is_control))
+                        .then(|| (path.to_owned(), number, text.to_owned()))
+                }));
+            self.partial.drain(..end);
+        }
+        Ok(self.queued.pop_front())
     }
 }
 
@@ -608,6 +660,52 @@ mod tests {
                 "0.js:2:book('list');",
                 "b.ts:2:book('list');",
                 "z.sh:2:book list"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_split_between_grep_batches_needs_only_one_verification_prefix() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        // The first batch ends after a hit inside a block comment. Reading
+        // the 40 KiB prefix twice would leave no room for the real caller.
+        let prefix = "HEAD:a.ts:1:// book list \nHEAD:b.ts:3:book('list');\n";
+        let pad = "x".repeat(64 * 1024 - prefix.len());
+        std::fs::write(git.dir.join("a.ts"), format!("// book list {pad}\n")).unwrap();
+        std::fs::write(
+            git.dir.join("b.ts"),
+            format!(
+                "// {}\n/* notes\nbook('list');\n*/\nbook('list');\n",
+                "x".repeat(40 * 1024)
+            ),
+        )
+        .unwrap();
+        std::fs::write(git.dir.join("c.ts"), "// job\nbook('list');\n").unwrap();
+        // The second batch, read during b.ts verification, must still count.
+        // Without its 7 KiB of noise the 18 KiB prefix of d.ts would fit.
+        std::fs::write(
+            git.dir.join("d.ts"),
+            format!("// {}\nbook('list');\n", "x".repeat(18 * 1024)),
+        )
+        .unwrap();
+        std::fs::write(
+            git.dir.join("e.sh"),
+            format!("# book list {}\nbook list\n", "x".repeat(7 * 1024)),
+        )
+        .unwrap();
+        commit_files(&git);
+        let output = find(&git, "-book list\n+book list --long", &[]).unwrap();
+        assert_eq!(
+            output.lines().skip(1).collect::<Vec<_>>(),
+            [
+                "b.ts:5:book('list');",
+                "c.ts:2:book('list');",
+                "e.sh:2:book list"
             ]
         );
     }
