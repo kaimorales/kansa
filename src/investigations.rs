@@ -1057,7 +1057,7 @@ impl MultilineQuote {
 pub(crate) struct CodeMask {
     style: CommentStyle,
     depth: usize,
-    return_depth: usize,
+    return_scopes: Vec<bool>,
     multiline: Option<MultilineQuote>,
     js_after_value: bool,
     js_after_keyword: bool,
@@ -1075,7 +1075,7 @@ impl CodeMask {
         Self {
             style: comment_style(path),
             depth: 0,
-            return_depth: 0,
+            return_scopes: Vec::new(),
             multiline: None,
             js_after_value: false,
             js_after_keyword: false,
@@ -1162,23 +1162,36 @@ impl CodeMask {
     // Visit each revision's masked source, including unchanged replayed
     // lines. A closing brace in a gap matters even when no row is emitted.
     fn return_shape(&mut self, code: &str) -> bool {
-        let mut inside = self.return_depth != 0;
+        // A returned object can contain methods. Keep their executable
+        // bodies separate from the enclosing fields, but still recognize
+        // independent return objects inside those methods.
+        let mut inside = self.return_scopes.last() == Some(&true);
         for (index, brace) in code.match_indices(['{', '}']) {
             if brace == "}" {
-                self.return_depth = self.return_depth.saturating_sub(1);
-            } else {
-                let prefix = code[..index].trim_end();
-                if self.return_depth > 0
-                    || prefix.strip_suffix("return").is_some_and(|s| {
-                        !s.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'))
-                    })
-                    || prefix
-                        .strip_suffix('(')
-                        .is_some_and(|s| s.trim_end().ends_with("=>"))
+                self.return_scopes.pop();
+                if self.return_scopes.last() == Some(&true)
+                    && code[index + 1..]
+                        .trim_start()
+                        .strip_prefix(',')
+                        .is_some_and(|suffix| !suffix.trim_start().is_empty())
                 {
-                    self.return_depth += 1;
                     inside = true;
                 }
+                continue;
+            }
+            let prefix = code[..index].trim_end();
+            let returned = prefix.strip_suffix("return").is_some_and(|s| {
+                !s.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'))
+            }) || prefix
+                .strip_suffix('(')
+                .is_some_and(|s| s.trim_end().ends_with("=>"));
+            if returned || !self.return_scopes.is_empty() {
+                let field = returned
+                    || (self.return_scopes.last() == Some(&true)
+                        && !prefix.ends_with(')')
+                        && !prefix.ends_with("=>"));
+                self.return_scopes.push(field);
+                inside |= field;
             }
         }
         inside
@@ -3461,6 +3474,23 @@ mod tests {
         assert!(run(later, None).is_none());
         let adjacent = later.replace("@@ -4 +4,2 @@", "@@ -2 +2,2 @@");
         assert!(run(&adjacent, None).is_some());
+    }
+
+    #[test]
+    fn returned_methods_distinguish_body_edits_from_fields() {
+        let body =
+            "+++ b/cart.js\n@@ -1,4 +1,5 @@\n return {\n   save() {\n+    notify();\n   },\n };";
+        assert!(!names(body).contains(&"contracts"));
+        let field = body
+            .replace("   },\n", "   },\n+  total,\n")
+            .replace("+1,5", "+1,6");
+        assert!(plan(&field)[0].brief.contains("cart.js:5"));
+        for opener in ["return {", "return () => ({"] {
+            let inner = format!("+++ b/cart.js\n@@ -1,4 +1,5 @@\n return {{\n   save() {{\n     {opener}\n+      total,\n     }}");
+            assert!(names(&inner).contains(&"contracts"));
+        }
+        let nested = "+++ b/cart.js\n@@ -1,3 +1,4 @@\n return {\n   data: {\n+    total,\n   },";
+        assert!(names(nested).contains(&"contracts"));
     }
 
     #[test]
