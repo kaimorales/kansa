@@ -525,6 +525,7 @@ class SessionTests(unittest.TestCase):
         context = dict(type="turn_context", payload=dict(model="model", turn_id="a"))
         start, finish = event("task_started"), event("task_complete")
         closed = event("task_complete", turn_id="a")
+        refresh = dict(type="turn_context", payload=dict(model="model"))
         context_b = dict(type="turn_context", payload=dict(model="model", turn_id="b"))
         begin_b = event("task_started", turn_id="b")
         end_b = event("task_complete", turn_id="b")
@@ -545,6 +546,10 @@ class SessionTests(unittest.TestCase):
                 ([tokens(100), closed, begin_b, tokens(105), tokens(105, turn_id="a"), tokens(105), end_b], False),
                 ([tokens(100), closed, begin_b, tokens(105), tokens(105, turn_id="a"), tokens(106), end_b], True),
                 ([tokens(100), closed, begin_b, tokens(106), tokens(105, turn_id="a"), end_b], True),
+                ([tokens(100), closed, begin_b, tokens(105), end_b, tokens(105, turn_id="a"),
+                  refresh, tokens(110), finish], False),
+                ([tokens(100), closed, begin_b, tokens(105), end_b, tokens(105, turn_id="a"),
+                  start, tokens(110), finish], True),
                 ([tokens(100), closed, begin_b, tokens(105), end_b, tokens(105, turn_id="a")], False),
                 ([tokens(100), closed, begin_b, tokens(105), end_b, tokens(105, turn_id="b")], True),
                 ([tokens(100), closed, begin_b, tokens(105, turn_id="a"), end_b], False),

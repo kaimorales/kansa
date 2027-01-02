@@ -198,6 +198,12 @@ async function usage(file) {
         if ((turnOpen || complete) && !(complete && id === completedId) && covers(counts, turnBase)) {
           turnBase = counts;
           if (covers(counts, prev)) {
+            // Treat late revocation like a rejected completion. A context
+            // refresh alone cannot open another untagged turn.
+            if (complete) {
+              turnId = null;
+              completedId = undefined;
+            }
             taskCounted = false;
             complete = false;
           }
