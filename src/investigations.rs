@@ -290,6 +290,7 @@ enum StringStyle {
     Swift,
     Scala,
     Rust,
+    Php,
     Sql,
     Other,
 }
@@ -353,6 +354,7 @@ fn comment_style(path: &str) -> CommentStyle {
             "swift" => StringStyle::Swift,
             "scala" => StringStyle::Scala,
             "rs" => StringStyle::Rust,
+            "php" => StringStyle::Php,
             "sql" => StringStyle::Sql,
             _ => StringStyle::Other,
         },
@@ -968,11 +970,28 @@ fn rust_lifetime(after_quote: &str) -> bool {
     rest.len() != after_quote.len() && !rest.starts_with('\'')
 }
 
+fn php_label_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii()
+}
+
+fn php_doc_label(rest: &str) -> Option<&str> {
+    let mut label = rest.strip_prefix("<<<")?.trim_start_matches([' ', '\t']);
+    if let Some(quote @ ('\'' | '"')) = label.chars().next() {
+        label = label[1..].strip_suffix(quote)?;
+    }
+    (!label.is_empty()
+        && !label.as_bytes()[0].is_ascii_digit()
+        && label.chars().all(php_label_char))
+    .then_some(label)
+}
+
 #[derive(PartialEq)]
 enum MultilineQuote {
     Template,
     JsString(char),
     JsxAttribute(char),
+    Php(char),
+    PhpDoc(Box<str>),
     Sql {
         quote: char,
         escapes: bool,
@@ -1026,6 +1045,7 @@ impl MultilineQuote {
         match style {
             style if style.javascript() && quote == '`' => Some(Self::Template),
             style if style.javascript() => Some(Self::JsString(quote)),
+            StringStyle::Php => Some(Self::Php(quote)),
             StringStyle::Sql => Some(Self::Sql {
                 quote,
                 // Standard SQL doubles delimiters. PostgreSQL E'...' also
@@ -1142,6 +1162,7 @@ impl MultilineQuote {
             self,
             Self::Template
                 | Self::JsString(_)
+                | Self::Php(_)
                 | Self::CSharpInterpolated
                 | Self::Kotlin { triple: false }
                 | Self::Scala { triple: false, .. }
@@ -1151,6 +1172,20 @@ impl MultilineQuote {
                 | Self::Java
         );
         let (quote, suffix, count) = match self {
+            Self::PhpDoc(ref label) => {
+                // Heredoc and nowdoc labels close only at a line boundary.
+                // Leave punctuation and executable code after the label.
+                while chars.next_if(|(_, c)| matches!(c, ' ' | '\t')).is_some() {}
+                if label
+                    .chars()
+                    .all(|c| chars.next_if(|(_, x)| *x == c).is_some())
+                    && !chars.peek().is_some_and(|(_, c)| php_label_char(*c))
+                {
+                    return None;
+                }
+                chars.by_ref().for_each(drop);
+                return Some(self);
+            }
             Self::CQuoted { quote, mut escaped } => {
                 // C splices the final backslash and newline before decoding
                 // escapes. A preceding backslash can still escape the first
@@ -1182,9 +1217,10 @@ impl MultilineQuote {
                 return Some(self);
             }
             Self::Template | Self::GoRaw => ('`', '`', 0),
-            Self::JsString(quote) | Self::JsxAttribute(quote) | Self::Sql { quote, .. } => {
-                (quote, quote, 0)
-            }
+            Self::JsString(quote)
+            | Self::JsxAttribute(quote)
+            | Self::Php(quote)
+            | Self::Sql { quote, .. } => (quote, quote, 0),
             Self::Dart { quote, .. } => (quote, quote, self.quote_width() - 1),
             Self::Java | Self::Kotlin { .. } | Self::Scala { .. } | Self::Swift { .. } => {
                 ('"', '"', self.quote_width() - 1)
@@ -1739,6 +1775,14 @@ impl CodeMask {
                         code.push('#');
                     }
                     _ => {}
+                }
+            }
+            if c == '<' && self.style.strings == StringStyle::Php {
+                if let Some(label) = php_doc_label(rest) {
+                    self.multiline = Some(MultilineQuote::PhpDoc(label.into()));
+                    code.push('_');
+                    clean.push_str(rest);
+                    break;
                 }
             }
             // Postfix assertions and updates finish an operand. The same
@@ -3633,6 +3677,51 @@ mod tests {
         assert!(!line.code.contains("fake"));
         assert!(mask.line("src/*.js").code.is_empty());
         assert_eq!(mask.line("`; run();").code, "; run();");
+    }
+
+    #[test]
+    fn php_multiline_literals_keep_globs_and_examples_out_of_code() {
+        for (open, close) in [
+            ("\"", "\""),
+            ("'", "'"),
+            ("`", "`"),
+            ("<<<GLOB", "GLOB"),
+            ("<<< \"GLOB\"", "  GLOB"),
+            ("<<<'GLOB'", "\tGLOB"),
+        ] {
+            let patch = format!("+++ b/view.php\n@@ -1,3 +1,4 @@\n $glob = {open}\n assets/*.png\n {close};\n+retry(parse($raw));");
+            let checks = names(&patch);
+            assert!(
+                checks.contains(&"recovery") && checks.contains(&"boundaries"),
+                "{open}"
+            );
+            let mut mask = CodeMask::new("view.php");
+            mask.line(&format!("$glob = {open}"));
+            assert!(mask.line("retry(parse($raw)); // /*").code.is_empty());
+            if open.starts_with("<<<") {
+                for line in ["GLOB_more", "glob", "a GLOB;", "\"' /* #"] {
+                    assert!(mask.line(line).code.is_empty());
+                }
+            } else {
+                assert!(mask.line(&format!("\\{open} retry(fake)")).code.is_empty());
+            }
+            let end = format!("{close}; Checkout(); /* real comment");
+            let line = mask.line(&end);
+            assert_eq!(line.code, "; Checkout();");
+            assert_eq!(line.source_offset(2), end.find("Checkout").unwrap());
+            assert!(mask.line("retry(fake);").code.is_empty());
+            assert_eq!(mask.line("*/ run();").code, "run();");
+        }
+        let mut mask = CodeMask::new("view.php");
+        mask.line("$n = $value << 2; // <<<HELP");
+        mask.line("$text = '<<<HELP'; # <<<HELP");
+        assert_eq!(mask.line("run();").code, "run();");
+
+        let patch = "+++ b/view.php\n@@ -3,2 +3,3 @@\n assets/*.png\n LABEL;\n+retry(parse($raw));";
+        let tasks = super::plan_with_source(patch, &DirectCalls::new(), &[], |_| {
+            Some("<?php\n$glob = <<<LABEL\nassets/*.png\nLABEL;\nretry(parse($raw));".into())
+        });
+        assert!(tasks.iter().any(|task| task.name == "recovery"));
     }
 
     #[test]

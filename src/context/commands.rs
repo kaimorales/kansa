@@ -79,6 +79,7 @@ fn may_resume(path: &str, before: &str, prefix: &str) -> bool {
         // A quote in a plain line comment alone needs no source read.
         Some("kt" | "kts" | "scala") => before.contains('}') && prefix.contains('"'),
         Some("dart") => before.contains('}') && prefix.contains(['\'', '"']),
+        Some("php") => prefix.contains(['\'', '"']),
         Some("swift") => {
             (before.contains(')') && prefix.contains('"'))
                 || prefix

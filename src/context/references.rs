@@ -788,6 +788,39 @@ mod tests {
     }
 
     #[test]
+    fn php_multiline_strings_hide_examples_and_keep_following_callers() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        for (path, source) in [
+            (
+                "glob.php",
+                "<?php\n$glob = \"\nassets/*.png\n\";\nCheckout();",
+            ),
+            (
+                "help.php",
+                "<?php\n$help = <<<'TEXT'\nCheckout();\nTEXT;\nCheckout();",
+            ),
+            ("url.php", "<?php\n$url = 'https:\n//host'; Checkout();"),
+        ] {
+            std::fs::write(git.dir.join(path), source).unwrap();
+        }
+        commit_files(&git);
+        let names = BTreeSet::from(["Checkout".to_owned()]);
+        assert_eq!(
+            find(&git, &["model.php"], &names).unwrap(),
+            [
+                "glob.php:5:Checkout();",
+                "help.php:5:Checkout();",
+                "url.php:3://host'; Checkout();"
+            ]
+        );
+    }
+
+    #[test]
     fn multiline_js_regex_context_preserves_references() {
         let temp = tempfile::tempdir().unwrap();
         let git = Repo {
