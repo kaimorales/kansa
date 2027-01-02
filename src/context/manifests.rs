@@ -88,10 +88,10 @@ pub(super) fn find(git: &Repo<'_>, diff: &str, paths: &[String]) -> Option<Strin
         ":(exclude,glob)**/vendor/**",
         ":(exclude,glob)**/node_modules/**",
     ]);
-    let (hits, _) = git.read_with_timeout(&args, Duration::from_secs(3)).ok()?;
+    let (hits, truncated) = git.read_raw(&args, Duration::from_secs(3)).ok()?;
     let mut seen = BTreeSet::new();
     let mut rows = Vec::new();
-    for (path, number, text) in super::grep_rows(&hits) {
+    for (path, number, text) in super::grep_rows(&mut hits.as_slice(), !truncated) {
         if paths.iter().any(|p| p == path) || seen.contains(path) {
             continue;
         }

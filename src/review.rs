@@ -670,6 +670,7 @@ impl ReviewEngine {
     ) -> ReviewPlan {
         let mut syntax = None;
         let mut direct_calls = crate::index::DirectCalls::new();
+        let mut siblings = Vec::new();
         let mut memory =
             if self.cfg.reviewer.history_context && !diff_map.changed_files().is_empty() {
                 crate::context::inspect(
@@ -705,6 +706,7 @@ impl ReviewEngine {
                 ) {
                     Ok(index) => {
                         direct_calls = index.direct_calls;
+                        siblings = index.siblings;
                         syntax = Some(IndexStats {
                             parsed: index.parsed,
                             reused: index.reused,
@@ -736,7 +738,12 @@ impl ReviewEngine {
             }
         }
         let plan = if cfg.targeted_checks {
-            crate::investigations::plan(diff, &direct_calls)
+            crate::investigations::plan_with_source(
+                diff,
+                &direct_calls,
+                &siblings,
+                crate::context::hunk_prefixes(&self.cfg.github.git_bin, path),
+            )
         } else {
             vec![]
         };

@@ -215,6 +215,13 @@ echo '{"summary":"verified clean","verdict":"approve","findings":[]}'
 }
 
 fn explain(root: &Path, store: &Path, options: &str) -> String {
+    explain_plan(root, store, options)["evidence"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn explain_plan(root: &Path, store: &Path, options: &str) -> serde_json::Value {
     let cfg = store.join("inspect.toml");
     fs::write(&cfg,format!("[github]\nowners=['example']\n[storage]\ndata_dir={store:?}\n[reviewer]\nbackend='agy'\nmodel='fixture'\nbin='not-a-model'\n{options}\n")).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_kansa"))
@@ -231,7 +238,113 @@ fn explain(root: &Path, store: &Path, options: &str) -> String {
     );
     let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(result["plan"]["max_calls"], 1);
-    result["plan"]["evidence"].as_str().unwrap().to_owned()
+    result["plan"].clone()
+}
+
+#[test]
+fn sibling_parity_tracks_public_bindings_when_exports_move_or_disappear() {
+    let local = "function connect() {}\nfunction query() {}\n";
+    let listed = format!("{local}export {{ connect, query }};\n");
+    let direct = local.replace("function", "export function");
+    let aliased = "function dial() {}\nfunction execute() {}\n";
+    let reordered = format!("{aliased}export {{ execute as query, dial as connect }};\n");
+    for (filename, local, clause, unchanged, sibling) in [
+        ("client.js", local, "connect, query", &direct, &listed),
+        (
+            "client.ts",
+            aliased,
+            "dial as connect, execute as query",
+            &reordered,
+            &direct,
+        ),
+    ] {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let store = tempfile::tempdir().unwrap();
+        git(root, &["init", "-b", "main"]);
+        fs::create_dir(root.join("native")).unwrap();
+        let client = root.join(filename);
+        fs::write(&client, format!("{local}export {{ {clause} }};\n")).unwrap();
+        fs::write(root.join("native").join(filename), sibling).unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "Export both clients"]);
+        git(root, &["switch", "-c", "topic"]);
+        for (source, expected) in [(unchanged.as_str(), false), (local, true)] {
+            fs::write(&client, source).unwrap();
+            git(root, &["commit", "-am", "Update exports"]);
+            let plan = explain_plan(root, store.path(), "compare_base=false");
+            let checks = plan["checks"].as_array().unwrap();
+            assert_eq!(
+                checks.iter().any(|c| c["name"] == "parity"),
+                expected,
+                "{clause}: {checks:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn deleting_a_runtime_file_checks_the_untouched_sibling_at_head() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let store = tempfile::tempdir().unwrap();
+    git(root, &["init", "-b", "main"]);
+    fs::create_dir(root.join("native")).unwrap();
+    let client = "function connect() {}\nfunction query() {}\n";
+    fs::write(root.join("client.js"), format!("// client\n{client}")).unwrap();
+    fs::write(root.join("native/client.js"), client).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "Add both clients"]);
+    git(root, &["switch", "-c", "topic"]);
+    // A rename with a removed comment loads the old path, but keeps both methods.
+    git(root, &["mv", "client.js", "moved.js"]);
+    fs::write(root.join("moved.js"), client).unwrap();
+    git(root, &["commit", "-am", "Move the client"]);
+    let moved = explain(root, store.path(), "compare_base=false");
+    assert!(!moved.contains("parallel definitions"), "{moved}");
+
+    git(root, &["rm", "moved.js"]);
+    git(root, &["commit", "-m", "Remove the client"]);
+    for options in ["compare_base=false", "compare_base=true"] {
+        let plan = explain_plan(root, store.path(), options);
+        let evidence = plan["evidence"].as_str().unwrap();
+        assert!(
+            evidence.contains("HEAD native/client.js:1  parallel definitions (connect, query) also edited in client.js"),
+            "{evidence}"
+        );
+        let checks = plan["checks"].as_array().unwrap();
+        assert!(checks.iter().any(|c| c["name"] == "parity"), "{checks:?}");
+    }
+}
+
+#[test]
+fn hunks_inside_committed_literals_keep_only_executable_operations() {
+    for (name, statement) in [
+        ("db.go", "retry(parse(q))"),
+        ("db.ts", "return retry(parse(q))"),
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let store = tempfile::tempdir().unwrap();
+        git(root, &["init", "-b", "main"]);
+        let path = root.join(name);
+        let text = "const q = `SELECT\n one\n two\n three\n four\n LIMIT 1`\n";
+        fs::write(&path, text).unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "Query"]);
+        git(root, &["switch", "-c", "topic"]);
+        fs::write(&path, format!("{text}{statement}\n")).unwrap();
+        git(root, &["commit", "-am", "Execute query"]);
+        fs::write(&path, "uncommitted local changes\n").unwrap();
+        let plan = explain_plan(root, store.path(), "syntax_index=false");
+        let checks = plan["checks"].as_array().unwrap();
+        for expected in ["recovery", "boundaries"] {
+            assert!(
+                checks.iter().any(|c| c["name"] == expected),
+                "{name} {checks:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -790,7 +903,9 @@ fn a_shared_receiver_links_the_edited_read_to_a_unique_method_in_the_caller() {
         "def panel(board):\n    return lambda: board.cards[0]\n",
     )
     .unwrap();
-    fs::write(dir.join("screen.py"), "from view import panel\ndef screen(board, other):\n    read = panel(board)\n    other.erase()\n    board.advance()\n    return read()\n").unwrap();
+    // erase only writes the field. A read on the right-hand side would
+    // hide missing assignment-target evidence when linking the method.
+    fs::write(dir.join("screen.py"), "from view import panel\ndef screen(board, other):\n    read = panel(board)\n    other.advance()\n    board.erase()\n    return read()\n").unwrap();
     fs::write(dir.join("board.py"), "class Board:\n    def erase(self):\n        self.cards = []\n    def advance(self):\n        self.cards = self.cards[1:]\n").unwrap();
     git(dir, &["add", "."]);
     git(dir, &["commit", "-m", "Show the first card"]);
@@ -806,17 +921,17 @@ fn a_shared_receiver_links_the_edited_read_to_a_unique_method_in_the_caller() {
     let cold = read();
     let links = cold.split_once("Cross-file contracts").unwrap().1;
     assert!(
-        links.contains("board.py:4 |     def advance(self):"),
+        links.contains("board.py:2 |     def erase(self):"),
         "{links}"
     );
-    assert!(links.contains("self.cards = self.cards[1:]"));
-    assert!(!links.contains("def erase") && !links.contains("uncommitted"));
+    assert!(links.contains("self.cards = []"));
+    assert!(!links.contains("def advance") && !links.contains("uncommitted"));
     assert!(links.len() < 1800);
     assert!(read().ends_with(links));
     assert!(!explain(dir, store.path(), "syntax_index=false").contains("Possible related method"));
     fs::write(
         dir.join("second.py"),
-        "class Folder:\n    def advance(self):\n        self.cards.sort()\n",
+        "class Folder:\n    def erase(self):\n        self.cards.sort()\n",
     )
     .unwrap();
     git(dir, &["add", "second.py"]);
@@ -855,7 +970,23 @@ fn related_method_needs_real_matching_field_access_and_must_fit_whole() {
     let read = || explain(dir, store.path(), "");
     let initial = read();
     assert!(initial.contains("Possible related method"), "{initial}");
+    fs::write(
+        dir.join("cart.ts"),
+        "class Cart { refresh() { ({ total: this.total } = readTotals()); } }\n",
+    )
+    .unwrap();
+    git(
+        dir,
+        &["commit", "-am", "Assign total through destructuring"],
+    );
+    let destructured = read();
+    assert!(
+        destructured.contains("Possible related method"),
+        "{destructured}"
+    );
+    assert!(destructured.contains("({ total: this.total } = readTotals());"));
     for body in [
+        "this.total = (x => x);".to_owned(),
         "this.subtotal = 0; // this.total".to_owned(),
         format!("this.total = 1; // {}", "x".repeat(1900)),
     ] {
@@ -913,6 +1044,31 @@ fn caller_search_reaches_code_past_large_changelogs_and_literal_matches() {
 }
 
 #[test]
+fn nested_rust_comments_do_not_report_references() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let cache = tempfile::tempdir().unwrap();
+    git(root, &["init", "-b", "main"]);
+    fs::write(root.join("lib.rs"), "fn helper() {}\n").unwrap();
+    fs::write(
+        root.join("client.rs"),
+        "/* outer /* inner */ helper(); */\n/* outer\n/* inner */ helper();\n/* inner */ helper();\n*/\nfn run() { helper(); }\n",
+    )
+    .unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "Initial helpers"]);
+    git(root, &["switch", "-c", "topic"]);
+    fs::write(root.join("lib.rs"), "fn helper() { run(); }\n").unwrap();
+    git(root, &["commit", "-am", "Adjust helper"]);
+    let evidence = explain(root, cache.path(), "syntax_index=false");
+    let refs = evidence
+        .split_once("Possible callers and tests at the reviewed commit\n")
+        .unwrap()
+        .1;
+    assert_eq!(refs.trim(), "client.rs:6:fn run() { helper(); }");
+}
+
+#[test]
 fn references_cross_js_extensions_and_keep_the_committed_call_over_imports() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -927,8 +1083,15 @@ fn references_cross_js_extensions_and_keep_the_committed_call_over_imports() {
     )
     .unwrap();
     let calls = "import { calculateCart } from './cart';\nconst one = calculateCart();\nconst two = calculateCart();\n";
+    for i in 0..34 {
+        fs::write(
+            root.join(format!("src/a{i:02}_import.ts")),
+            "// header\nimport { calculateCart } from './cart';\n",
+        )
+        .unwrap();
+    }
     for path in [
-        "src/checkout view.jsx",
+        "src/z_checkout view.jsx",
         "src/vendor/vendor.js",
         "node_modules/bundle.js",
         "output.min.js",
@@ -945,13 +1108,42 @@ fn references_cross_js_extensions_and_keep_the_committed_call_over_imports() {
     )
     .unwrap();
     git(root, &["commit", "-am", "Adjust cart"]);
-    fs::write(root.join("src/checkout view.jsx"), "const one = 0;\n").unwrap();
+    fs::write(root.join("src/z_checkout view.jsx"), "const one = 0;\n").unwrap();
     let evidence = explain(root, cache.path(), "syntax_index=false");
     let refs = evidence
         .split_once("Possible callers and tests at the reviewed commit\n")
         .unwrap()
         .1;
-    assert_eq!(refs.trim(), "src/checkout view.jsx:2:const one = calculateCart();\nsrc/checkout view.jsx:3:const two = calculateCart();");
+    let lines: Vec<_> = refs.trim().lines().collect();
+    assert_eq!(
+        &lines[..2],
+        [
+            "src/z_checkout view.jsx:2:const one = calculateCart();",
+            "src/z_checkout view.jsx:3:const two = calculateCart();",
+        ]
+    );
+}
+
+#[test]
+fn trailing_block_and_line_comments_keep_a_bare_command_visible() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let store = tempfile::tempdir().unwrap();
+    git(root, &["init", "-b", "main"]);
+    let guide = root.join("guide.md");
+    fs::write(&guide, "book list\n").unwrap();
+    fs::write(
+        root.join("client.ts"),
+        "book('list') /* legacy */ // TODO\n",
+    )
+    .unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "Document the default"]);
+    git(root, &["switch", "-c", "topic"]);
+    fs::write(guide, "book list --long\n").unwrap();
+    git(root, &["commit", "-am", "Document the long option"]);
+    let evidence = explain(root, store.path(), "");
+    assert!(evidence.contains("client.ts:1:book('list')"), "{evidence}");
 }
 
 #[test]
@@ -965,6 +1157,8 @@ fn a_new_command_option_surfaces_committed_consumers_across_languages() {
     for (path, text) in [
         ("nightly.sh", "set -e\nparcel pack\n"),
         ("preview.ts", "await parcel('pack');\n"),
+        ("comment.ts", "run(/* ['parcel', 'pack'] */ ['a', 'b']);\n"),
+        ("leading.ts", "/* ['parcel', 'pack'] */ run(a, b)\n"),
         ("weekly.py", "run(['parcel', 'pack'])\n"),
         ("manual.py", "parcel('pack', '--receipt')\n"),
         (
@@ -990,7 +1184,14 @@ fn a_new_command_option_surfaces_committed_consumers_across_languages() {
     ] {
         assert!(evidence.contains(present), "{evidence}");
     }
-    for absent in ["manual.py:", "other.sh:", "notes.ts:", "guide.md:1:"] {
+    for absent in [
+        "manual.py:",
+        "other.sh:",
+        "notes.ts:",
+        "guide.md:1:",
+        "comment.ts:",
+        "leading.ts:",
+    ] {
         assert!(!evidence.contains(absent), "{evidence}");
     }
     assert!(!explain(root, store.path(), "history_context=false").contains("nightly.sh:"));

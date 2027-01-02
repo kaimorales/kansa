@@ -13,6 +13,9 @@ pub struct DiffMap {
     pub deletions: u64,
     files: Vec<String>,
     previous: HashMap<String, String>,
+    // Only an explicit /dev/null header proves a file was absent on that side.
+    pub(crate) added: HashSet<String>,
+    pub(crate) deleted: HashSet<String>,
     snippets: HashMap<String, HashMap<u32, String>>,
     citations: String,
     // Both sides matter: the removed function may no longer have a definition in HEAD.
@@ -101,12 +104,14 @@ impl DiffMap {
         };
         let mut file: Option<(String, &mut HashMap<u32, String>)> = None;
         let mut old_file: Option<String> = None;
+        let mut from_null = false;
         let mut hunk: Option<Hunk> = None;
         for line in diff.lines() {
             if let Some(paths) = line.strip_prefix("diff --git ") {
                 result.file_count += 1;
                 file = None;
                 old_file = None;
+                from_null = false;
                 hunk = None;
                 // A binary or mode-only patch may have no ---/+++ headers.
                 // If the two paths differ, wait for the rename/copy headers.
@@ -177,15 +182,25 @@ impl DiffMap {
                 hunk = None;
             }
             if let Some(raw) = line.strip_prefix("+++ ") {
+                if raw.split('\t').next() == Some("/dev/null") {
+                    if let Some(old) = &old_file {
+                        result.deleted.insert(old.clone());
+                    }
+                }
                 file = clean_diff_path(raw, "b/").map(|path| {
                     remember(path.clone());
+                    if from_null {
+                        result.added.insert(path.clone());
+                    }
                     if let Some(old) = old_file.as_ref().filter(|old| *old != &path) {
                         result.previous.insert(path.clone(), old.clone());
                     }
                     let snippets = result.snippets.entry(path.clone()).or_default();
                     (path, snippets)
                 });
+                from_null = false;
             } else if let Some(raw) = line.strip_prefix("--- ") {
+                from_null = raw.split('\t').next() == Some("/dev/null");
                 file = None;
                 old_file = clean_diff_path(raw, "a/");
                 if let Some(path) = old_file.clone() {
@@ -309,7 +324,7 @@ pub(crate) struct Hunk {
     old_remaining: u32,
     empty_old_range: bool,
     new_remaining: u32,
-    next_new: u32,
+    pub(crate) next_new: u32,
     pub(crate) next_old: u32,
 }
 
@@ -382,6 +397,15 @@ mod tests {
         }
         let new_file = DiffMap::parse("--- /dev/null\n+++ b/new.py\n@@ -0,0 +1 @@\n+added\n");
         assert!(new_file.insertion_sites.is_empty());
+        assert!(new_file.added.contains("new.py"));
+        for old in [
+            "",
+            "--- a/old.py\n",
+            "--- /dev/null\ndiff --git a/x.py b/x.py\n",
+        ] {
+            let diff = DiffMap::parse(&format!("{old}+++ b/x.py\n@@ -0,0 +1 @@\n+added"));
+            assert!(diff.added.is_empty());
+        }
     }
 
     const SAMPLE_DIFF: &str = r#"diff --git a/src/auth.rs b/src/auth.rs
@@ -419,6 +443,7 @@ new file mode 100644
             map.changed_files(),
             &["src/auth.rs", "src/deleted.rs", "src/new.rs"]
         );
+        assert_eq!(map.deleted, HashSet::from(["src/deleted.rs".to_owned()]));
         assert!(map.citations().contains("src/auth.rs:11 | let b = 3;"));
         assert!(!map.citations().contains("let b = 2;"));
         // Context line 10, added lines 11, 12, 13, context lines 14, 15
