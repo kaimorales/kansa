@@ -281,6 +281,13 @@ class SessionTests(unittest.TestCase):
         for rows in permutations([root, fork, copies[0], later]):
             self.assertEqual([r[1] for r in _observed_sessions(rows)], [120])
 
+        # Compatible updates to different recorded roles still describe
+        # just one session. Each counter must be covered by a real row.
+        for amount in (110, 120, 140):
+            update = ["model", amount, *copies[0][2:]]
+            for rows in permutations([root, fork, update, later]):
+                self.assertEqual([r[1] for r in _observed_sessions(rows)], [max(120, amount)])
+
         # Resolving the fork depth must not turn its recorded role into
         # an inferred assignment that conflicts with the root copy.
         parent = ["judge", 80, 0, 1, True, True, "parent", None, 0, "exec"]
