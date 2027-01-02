@@ -710,6 +710,20 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(sorted(r[1] for r in _observed_sessions(rows)), [extra[0][1], 200])
                 self.assertFalse(_launch_complete(dict(model="model", sessions=rows)))
 
+    def test_cycle_depth_evidence_is_independent_of_file_order(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        p = ["judge", 10, 0, 1, True, False, "p", "q", None, "exec"]
+        q = ["judge", 10, 0, 1, True, False, "q", "p", None, "exec"]
+        a = ["judge", 10, 0, 1, True, False, "a", "q", 3, "thread_spawn"]
+        b = ["judge", 10, 0, 1, True, False, "b", "p", 2, "thread_spawn"]
+        damaged = ["model", 50, 0, 1, True, None, "d", None, None, None]
+        fork = ["model", 100, 0, 1, True, False, None, "q", None, "exec"]
+        for records in permutations([p, q, a, b]):
+            rows = [*records, damaged, fork]
+            self.assertCountEqual(list(_observed_sessions(rows)), rows)
+
     def test_anonymous_forks_cannot_make_each_other_ancestors(self):
         from itertools import permutations
         from lab.kansa_reviewer import _observed_sessions

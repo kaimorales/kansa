@@ -358,10 +358,9 @@ def _parent_depths(sessions, parents, declared_depths):
         while depth and parent not in seen and parent not in fixed:
             seen.add(parent)
             depth -= 1
-            known = depths.setdefault(parent, set())
-            if depth in known:
-                break
-            known.add(depth)
+            # A prior walk may have stopped at a different point in a
+            # cycle. Only this walk's seen set proves we can stop here.
+            depths.setdefault(parent, set()).add(depth)
             ancestors = parents.get(parent, ())
             if len(ancestors) != 1:
                 break
