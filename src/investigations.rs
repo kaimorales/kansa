@@ -283,6 +283,7 @@ enum StringStyle {
     ComponentTag,
     ComponentExpression { depth: usize, in_tag: bool },
     ComponentStyle,
+    Css,
     CSharp,
     Cpp,
     Go,
@@ -344,6 +345,7 @@ fn comment_style(path: &str) -> CommentStyle {
         strings: match ext {
             _ if javascript => StringStyle::JavaScript,
             "vue" | "svelte" => StringStyle::Component,
+            "css" | "scss" => StringStyle::Css,
             "cs" => StringStyle::CSharp,
             "cc" | "cpp" | "cxx" | "hh" | "hpp" | "h" | "mm" => StringStyle::Cpp,
             "go" => StringStyle::Go,
@@ -1441,10 +1443,19 @@ impl CodeMask {
                 && !type_start
                 && self.tsx_type_depth == 0
                 && jsx_markup(&mut self.jsx, &code, rest, c, self.style.tsx);
+            let stylesheet = matches!(
+                self.style.strings,
+                StringStyle::Css | StringStyle::ComponentStyle
+            );
             let slash_text = markup || self.style.strings == StringStyle::ComponentTag;
             if !slash_text && block_slash && rest.starts_with("/*") && !escaped(&text[..i]) {
                 self.depth = 1;
                 chars.next();
+                // A CSS comment does not create a descendant combinator,
+                // but whitespace on either side of it does.
+                if stylesheet {
+                    continue;
+                }
                 // Treat surrounding whitespace as part of the comment gap.
                 clean.truncate(clean.trim_end().len());
                 code.truncate(code.trim_end().len());
@@ -1486,10 +1497,21 @@ impl CodeMask {
                 comment_gaps.push(clean.len());
                 gap = false;
             }
+            // Normalize CSS whitespace runs across comments while leaving
+            // quoted strings and the positions of following tokens intact.
+            let css_space = stylesheet && c.is_ascii_whitespace();
+            if css_space && clean.ends_with(' ') {
+                continue;
+            }
             let column = *start.get_or_insert(i);
             let shift = i - code.len();
             if shifts.last().map_or(column, |&(_, previous)| previous) != shift {
                 shifts.push((code.len(), shift));
+            }
+            if css_space {
+                clean.push(' ');
+                code.push(' ');
+                continue;
             }
             if c == '#' {
                 match self.style.hash {
@@ -3441,8 +3463,39 @@ mod tests {
             );
             assert!(names(&diff).contains(&"contracts"), "{diff}");
         }
-        let css = "--- a/main.css\n+++ b/main.css\n@@ -1 +1 @@\n-.panel .item { position: fixed; }\n+.panel/* note */.item { position: fixed; }";
-        assert!(names(css).contains(&"navigation"));
+    }
+
+    #[test]
+    fn stylesheet_comments_preserve_descendant_selectors() {
+        for path in ["main.css", "main.scss"] {
+            let check = |a: &str, b: &str, expected: &[&str]| {
+                for (old, new) in [(a, b), (b, a)] {
+                    let patch = format!(
+                        "--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-{old} {{ position: fixed; }}\n+{new} {{ position: fixed; }}"
+                    );
+                    assert_eq!(names(&patch), expected, "{patch}");
+                }
+            };
+            for descendant in [
+                ".panel /* note */ .item",
+                ".panel /* note */.item",
+                ".panel/* note */ .item",
+                ".panel/* first */ /* second */.item",
+                ".panel /* first *//* second */.item",
+                ".panel/* first *//* second */\t.item",
+            ] {
+                check(".panel.item", descendant, &["navigation"]);
+                check(".panel .item", descendant, &[]);
+            }
+            check(".panel.item", ".panel/* a *//* b */.item", &[]);
+            check(".panel .item", ".panel/* note */.item", &["navigation"]);
+
+            let src = ".panel /* café */  .item { content: 'a  b'; }";
+            let line = code_only_for(src, path);
+            assert_eq!(line.clean, ".panel .item { content: 'a  b'; }");
+            let item = line.code.find(".item").unwrap();
+            assert_eq!(line.source_offset(item), src.find(".item").unwrap());
+        }
     }
 
     #[test]
