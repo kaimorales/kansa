@@ -279,6 +279,7 @@ enum StringStyle {
     Component,
     ComponentScript,
     ComponentText,
+    ComponentComment,
     ComponentTag,
     ComponentExpression { depth: usize, in_tag: bool },
     ComponentStyle,
@@ -1124,13 +1125,14 @@ impl CodeMask {
     // from earlier lines, including mode switches within component files.
     fn same_state(&self, other: &Self) -> bool {
         use StringStyle::{
-            Component, ComponentExpression, ComponentScript, ComponentStyle, ComponentTag,
-            ComponentText,
+            Component, ComponentComment, ComponentExpression, ComponentScript, ComponentStyle,
+            ComponentTag, ComponentText,
         };
         let component = |style: &StringStyle| {
             matches!(
                 style,
                 Component
+                    | ComponentComment
                     | ComponentTag
                     | ComponentText
                     | ComponentScript
@@ -1246,7 +1248,9 @@ impl CodeMask {
         let mut continuation = block_slash
             && !matches!(
                 self.style.strings,
-                StringStyle::ComponentText | StringStyle::ComponentTag
+                StringStyle::ComponentText
+                    | StringStyle::ComponentTag
+                    | StringStyle::ComponentComment
             )
             && !matches!(self.jsx.last(), Some(Jsx::Text | Jsx::Tag(_)))
             && self.multiline.is_none()
@@ -1284,6 +1288,25 @@ impl CodeMask {
                     self.depth += 1;
                     chars.next();
                 }
+                continue;
+            }
+            // HTML comments can contain entire tags and interpolations.
+            // Resume markup on the very next byte, even on the same line.
+            if self.style.strings == StringStyle::ComponentComment {
+                if rest.starts_with("-->") {
+                    chars.nth(1);
+                    self.style.strings = StringStyle::ComponentText;
+                }
+                continue;
+            }
+            if rest.starts_with("<!--")
+                && matches!(
+                    self.style.strings,
+                    StringStyle::Component | StringStyle::ComponentText
+                )
+            {
+                chars.nth(2);
+                self.style.strings = StringStyle::ComponentComment;
                 continue;
             }
             let component_text = self.style.strings == StringStyle::ComponentText;
@@ -1913,6 +1936,57 @@ mod tests {
 
     fn names(diff: &str) -> Vec<&'static str> {
         plan(diff).into_iter().map(|t| t.name).collect()
+    }
+
+    #[test]
+    fn component_html_comments_hide_tags_and_expressions_until_the_closing_delimiter() {
+        for (path, expr) in [
+            ("App.svelte", "{retry(parse(raw))}"),
+            ("App.vue", "{{ retry(parse(raw)) }}"),
+        ] {
+            let diff = format!(
+                "+++ b/{path}\n@@ -1,2 +1,3 @@\n <template>\n+<!-- {expr} -->\n </template>"
+            );
+            assert!(plan(&diff).is_empty(), "{path}");
+            let mut mask = CodeMask::new(path);
+            let line = format!("<p><!-- {expr} --><Item /><!-- <script> -->{expr}</p>");
+            let masked = mask.line(&line);
+            assert_eq!(masked.code, format!("<p><Item />{expr}</p>"));
+            let offset = masked.code.find("retry").unwrap();
+            assert_eq!(masked.source_offset(offset), line.rfind("retry").unwrap());
+            assert!(mask.line("<!--").code.is_empty());
+            assert!(mask.line("<script>retry(parse(raw)); /*").code.is_empty());
+            assert!(mask.line(&format!("* {expr}")).code.is_empty());
+            let active = format!("<p>{expr}</p>");
+            assert_eq!(mask.line(&format!("-->{active}")).code, active);
+            assert_eq!(
+                mask.line("<script>const marker = '<!--'; run();</script>")
+                    .code,
+                "const marker = _; run();"
+            );
+
+            let patch = format!("+++ b/{path}\n@@ -4 +4,2 @@\n+{expr}\n -->");
+            let source = format!("<!--\n<code>\nexample\n{expr}\n-->");
+            let tasks =
+                super::plan_with_source(&patch, &DirectCalls::new(), &[], |_| Some(source.clone()));
+            assert!(tasks.is_empty(), "{path}: {tasks:?}");
+            let patch = format!("+++ b/{path}\n@@ -5 +5,2 @@\n -->\n+{active}");
+            let tasks =
+                super::plan_with_source(&patch, &DirectCalls::new(), &[], |_| Some(source.clone()));
+            assert!(tasks.iter().any(|t| t.name == "recovery"), "{path}");
+
+            // Removing both delimiters makes the expression in the gap live.
+            let patch = format!("--- a/{path}\n+++ b/{path}\n@@ -1,2 +1 @@\n <p>\n-<!--\n@@ -4,2 +3 @@\n--->\n </p>");
+            let tasks = super::plan_with_source(&patch, &DirectCalls::new(), &[], |_| {
+                Some(format!("<p>\n{expr}\n</p>"))
+            });
+            assert!(
+                tasks
+                    .iter()
+                    .any(|t| t.name == "boundaries" && t.brief.contains(&format!("{path}:2"))),
+                "{tasks:?}"
+            );
+        }
     }
 
     #[test]
