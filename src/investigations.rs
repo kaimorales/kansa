@@ -563,38 +563,72 @@ fn js_expression_start(prefix: &str) -> bool {
         )
 }
 
-// A declaration ends in a statement block. An expression such as
-// "const f = function () {}" ends in a value instead.
-fn js_declaration(head: &str, word: &str, keyword: &str) -> bool {
-    let mut before = if word == keyword {
-        head
-    } else if let Some(prefix) = head.strip_suffix(keyword) {
-        prefix.trim_end()
-    } else {
-        return false;
-    };
-    for modifier in ["async", "default", "export"] {
-        let (prefix, last) = js_last_word(before);
-        if last == modifier {
-            before = prefix;
+// Read the declaration from the beginning so heritage clauses don't hide
+// its keyword and assignments to function/class expressions stay values.
+fn js_header(prefix: &str) -> impl Iterator<Item = &str> {
+    prefix
+        .rsplit([';', '{', '}'])
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .skip_while(|word| {
+            matches!(
+                *word,
+                "export" | "default" | "async" | "abstract" | "declare"
+            )
+        })
+}
+
+// Constraints may themselves contain braces or nested type arguments.
+fn js_before_generics(prefix: &str) -> &str {
+    let prefix = prefix.trim_end();
+    if !prefix.ends_with('>') || prefix.ends_with("=>") {
+        return prefix;
+    }
+    let mut depth = 0;
+    for (i, c) in prefix.char_indices().rev() {
+        match c {
+            '>' if !prefix[..i].ends_with('=') => depth += 1,
+            '<' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &prefix[..i];
+                }
+            }
+            _ => {}
         }
     }
-    before.is_empty() || before.ends_with([';', '{', '}'])
+    prefix
 }
 
 fn js_control_keyword(prefix: &str) -> bool {
-    let (head, word) = js_last_word(prefix);
+    let (head, word) = js_last_word(js_before_generics(prefix));
     match word {
         "if" | "while" | "for" | "with" | "switch" | "catch" => !head.ends_with('.'),
         "await" => head.ends_with("for"),
-        _ => js_declaration(head.trim_end_matches('*').trim_end(), word, "function"),
+        "function" => js_header(head).next().is_none(),
+        _ => head
+            .trim_end_matches('*')
+            .trim_end()
+            .strip_suffix("function")
+            .is_some_and(|before| js_header(before).next().is_none()),
     }
 }
 
 fn js_block_keyword(prefix: &str) -> bool {
     let (head, word) = js_last_word(prefix);
-    (!head.ends_with('.') && matches!(word, "else" | "do" | "try" | "catch" | "finally"))
-        || js_declaration(head, word, "class")
+    if !head.ends_with('.') && matches!(word, "else" | "do" | "try" | "catch" | "finally") {
+        return true;
+    }
+    let mut words = js_header(js_before_generics(prefix));
+    match words.next() {
+        Some("class") => true,
+        Some("interface" | "enum" | "namespace") => words.next().is_some_and(|name| {
+            name.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '$'))
+        }),
+        Some("const") => words.next() == Some("enum"),
+        _ => false,
+    }
 }
 
 // A line break alone does not end a JS expression.
@@ -1538,8 +1572,8 @@ pub(crate) struct CodeMask {
     js_statement_start: bool,
     js_parens: Vec<bool>,
     js_blocks: Vec<bool>,
-    // Brace depth at the start of a declaration's return annotation.
-    js_return_type: Option<usize>,
+    // Declaration brace depth and whether the type still expects an operand.
+    js_return_type: Option<(usize, bool)>,
     jsx: Vec<Jsx>,
     tsx_pending: TsxContinuation,
     tsx_delimiters: Vec<char>,
@@ -2240,18 +2274,21 @@ impl CodeMask {
                 }
                 statement_start = match c {
                     ')' => self.js_parens.pop().unwrap_or(false),
+                    // A static module specifier can end a statement without
+                    // a semicolon. Dynamic import(...) still ends in a value.
+                    '\'' | '"' => {
+                        let (head, word) = js_last_word(&clean);
+                        !head.ends_with('.') && matches!(word, "import" | "from")
+                    }
                     // Only a declaration's parameter list can be followed
                     // by both a return type and a statement block.
                     ':' if statement_start && clean.trim_end().ends_with(')') => {
-                        self.js_return_type = Some(self.js_blocks.len());
+                        self.js_return_type = Some((self.js_blocks.len(), true));
                         false
                     }
                     '{' => {
                         // An object type inside the annotation isn't the body.
-                        let typed_body = self.js_return_type == Some(self.js_blocks.len())
-                            && !clean
-                                .trim_end()
-                                .ends_with([':', '<', ',', '|', '&', '(', '[']);
+                        let typed_body = self.js_return_type == Some((self.js_blocks.len(), false));
                         if typed_body {
                             self.js_return_type = None;
                         }
@@ -2261,13 +2298,22 @@ impl CodeMask {
                     }
                     '}' => self.js_blocks.pop().unwrap_or(true),
                     ';' => {
-                        if self.js_return_type == Some(self.js_blocks.len()) {
+                        if self
+                            .js_return_type
+                            .is_some_and(|(depth, _)| depth == self.js_blocks.len())
+                        {
                             self.js_return_type = None; // Overload signature.
                         }
                         true
                     }
                     _ => false,
                 };
+                if let Some((depth, pending)) = &mut self.js_return_type {
+                    if *depth == self.js_blocks.len() {
+                        *pending = matches!(c, ':' | '<' | ',' | '|' | '&' | '(' | '[')
+                            || (c == '>' && clean.ends_with('='));
+                    }
+                }
             }
             let end = chars.peek().map_or(text.len(), |&(pos, _)| pos);
             clean.push_str(&text[i..end]);
@@ -4719,6 +4765,51 @@ mod tests {
     }
 
     #[test]
+    fn js_static_imports_and_declarations_allow_following_regexes() {
+        for (file, declaration) in [
+            ("app.js", "import './setup'"),
+            ("app.js", "import { setup } from \"./setup\" // setup"),
+            ("app.js", "import {\n  setup,\n} from './setup'"),
+            ("app.js", "class Sub extends Base {\n  run() {}\n}"),
+            ("app.ts", "function setup<T>(x: T): void {}"),
+            (
+                "app.ts",
+                "export async function setup<T extends Map<K, V>>() {}",
+            ),
+            ("app.ts", "class Store<T> {}"),
+            ("app.ts", "class Store<T extends { id: string }> {}"),
+            (
+                "app.ts",
+                "export default abstract class Store<T> extends Base implements Reader<T> {}",
+            ),
+            ("app.ts", "interface Config { path: string }"),
+            ("app.ts", "enum Mode { Fast }"),
+            ("app.ts", "declare namespace App { const ready: boolean }"),
+            (
+                "app.ts",
+                "function setup():\n  { ok: boolean } | null\n{ return null; }",
+            ),
+            (
+                "app.ts",
+                "function setup(): Result |\n  { ok: boolean } | null\n{ return null; }",
+            ),
+        ] {
+            let n = declaration.lines().count() + 1;
+            let patch = format!(
+                "+++ b/{file}\n@@ -{n} +{n},2 @@\n /[/*]/.test(path);\n+const value = retry(parse(raw));"
+            );
+            let tasks = super::plan_with_source(&patch, &DirectCalls::new(), &[], |_| {
+                Some(format!(
+                    "{declaration}\n/[/*]/.test(path);\nconst value = retry(parse(raw));"
+                ))
+            });
+            for check in ["recovery", "boundaries"] {
+                assert!(tasks.iter().any(|task| task.name == check), "{declaration}");
+            }
+        }
+    }
+
+    #[test]
     fn ts_return_annotations_keep_declared_bodies_in_statement_context() {
         let patch =
             "+++ b/app.ts\n@@ -2 +2,2 @@\n /[/*]/.test(path);\n+const value = retry(parse(raw));";
@@ -4777,6 +4868,13 @@ mod tests {
             "function setup(): void;\nconst result = {}",
             "const result = ready ? read() : {}",
             "const result = class Store {}",
+            "const result = class Store<T> extends Base {}",
+            "const result = function setup<T>(x: T): number { return 1; }",
+            "const result = import('./setup')",
+            "import('./setup')",
+            "import.meta.url",
+            "const result = './setup'",
+            "const result = { from: './setup' }",
         ] {
             for gap in [" ", "\n"] {
                 let mut mask = CodeMask::new("app.js");
