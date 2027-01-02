@@ -660,6 +660,32 @@ class SessionTests(unittest.TestCase):
         valid = [*spawn[:8], 2, "thread_spawn"]
         self.assertCountEqual(list(_observed_sessions([edge, damaged, valid])), [edge, valid])
 
+    def test_invalid_recorded_depths_cannot_anchor_an_inferred_edge(self):
+        from lab.kansa_reviewer import _observed_sessions
+
+        def child(name, parent, depth):
+            kind = "exec" if depth is None else "thread_spawn"
+            return ["judge", 10, 0, 1, True, parent is None, name, parent, depth, kind]
+
+        damaged = ["model", 50, 0, 1, True, None, "e", None, None, None]
+        fork = ["model", 100, 0, 1, True, False, None, "p", None, "exec"]
+        for anchor in (child("c", "d", 1), child("d", None, 0)):
+            records = [anchor, child("d", "e", None)]
+            for identity, parent in (("e", "p"), ("p", "e")):
+                partial = [*damaged[:6], identity, *damaged[7:]]
+                copy = [*fork[:7], parent, *fork[8:]]
+                rows = [*records, partial, copy]
+                with self.subTest(rows=rows):
+                    self.assertCountEqual([r for r in _observed_sessions(rows) if r[0] == "model"], [partial, copy])
+
+        other = ["other", *damaged[1:6], "p", *damaged[7:]]
+        root = ["other", 100, 0, 1, True, True, None, None, 0, "exec"]
+        for a, b in ((2, 3), (3, 2)):
+            rows = [child("y1", "e", a), child("y2", "e", b), damaged, fork, other, root]
+            with self.subTest(depths=(a, b)):
+                observed = [r for r in _observed_sessions(rows) if r[0] != "judge"]
+                self.assertCountEqual(observed, [damaged, fork, root])
+
     def test_declared_depth_takes_priority_over_child_depth(self):
         from itertools import permutations
         from lab.kansa_reviewer import _observed_sessions

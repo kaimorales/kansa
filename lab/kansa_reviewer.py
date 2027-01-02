@@ -360,11 +360,15 @@ def _parent_depths(sessions, parents, declared_depths):
         if row is None or row[7] is None:
             continue
         parent, depth = row[7:9]
+        if depth is None and len(known := fixed.get(row[6], ())) == 1:
+            depth = next(iter(known))
         depths.setdefault(parent, set())
         # Follow unambiguous forks one level at a time. Stop at a declared
         # depth so a corrupt child cannot change the parent or its ancestors.
         seen = set()
-        while depth and parent not in seen and parent not in fixed:
+        # Preserve impossible negative levels as evidence against
+        # inference. Stopping at zero would leave higher ancestors free.
+        while depth is not None and parent not in seen and parent not in fixed:
             seen.add(parent)
             depth -= 1
             # A prior walk may have stopped at a different point in a
@@ -394,7 +398,7 @@ def _fork_depth(parent, parents, depths):
 
 def _compatible_parent(depths, root, parent, minimum, depth):
     # A standalone subagent cannot be an ancestor of another session.
-    if not root and parent is None:
+    if (not root and parent is None) or len(depths) > 1:
         return False
     return all(
         root == (level == 0) and level >= minimum and (depth is None or depth == level)
@@ -474,7 +478,7 @@ def _observed_sessions(sessions: list):
                 depth -= 1
             levels = depths.get(parent)
             if levels:
-                if len(levels) > 1 or (depth is not None and depth not in levels):
+                if len(levels) > 1 or min(levels) < 0 or (depth is not None and depth not in levels):
                     return None
                 depth = next(iter(levels))
             # More than one recorded parent implies conflicting roles above.
