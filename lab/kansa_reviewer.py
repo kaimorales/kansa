@@ -566,8 +566,10 @@ def _observed_sessions(sessions: list):
     by_model = {}
     for key in snapshots:
         by_model.setdefault(key[1], []).append(key)
-    # Even a role with conflicting counters needs its own session.
-    roles = Counter(group[0] for group in anonymous)
+    # Covered copies already belong to recorded sessions. Only unresolved
+    # groups, including those without a consistent total, add ambiguity.
+    roles = Counter(group[0] for group in groups)
+    roles.update(group[0] for group, row in measured.items() if row is None)
     for model, rows in unidentified.items():
         if roles[model] > 1:
             continue

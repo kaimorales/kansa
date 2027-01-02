@@ -267,6 +267,13 @@ class SessionTests(unittest.TestCase):
         root = ["model", 100, 2, 4, True, True, "session", None, 0, "exec"]
         fork = [*root[:5], False, "session", "parent", None, "exec"]
         copies = [[*row[:6], None, *row[7:]] for row in (root, fork)]
+        # Fully covered role copies must not make a unique ID ambiguous.
+        missing = ["model", 150, 2, 4, True, None, None, None, None, None]
+        for amount in (90, 100, 120):
+            anon = [[row[0], amount, *row[2:]] for row in copies]
+            for rows in permutations([root, fork, *anon, missing]):
+                self.assertEqual(list(_observed_sessions(rows)), [missing])
+
         for counters, expected in [
             ((100, 2, 4), [100]),
             ((90, 1, 3), [100]),
