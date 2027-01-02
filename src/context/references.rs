@@ -767,6 +767,10 @@ mod tests {
                 "if (\n  enabled\n) /[/*]/.test(value) && Checkout();",
             ),
             (
+                "delimiter.ts",
+                "if (\n  enabled\n) /[*/][//]/.test(value) && Checkout();",
+            ),
+            (
                 "division.tsx",
                 "const ratio = total\n  / count && /[//]/.test(value) && Checkout();",
             ),
@@ -791,6 +795,7 @@ mod tests {
             find(&git, &["index.ts"], &names).unwrap(),
             [
                 "condition.ts:3:) /[/*]/.test(value) && Checkout();",
+                "delimiter.ts:3:) /[*/][//]/.test(value) && Checkout();",
                 "division.tsx:2:/ count && /[//]/.test(value) && Checkout();",
                 r"escaped.mjs:2:enabled) /https?:\/\//.test(value) && Checkout();",
                 "wrapped.vue:3:(ready) /[/*]/.test(value) && Checkout();",
@@ -993,7 +998,8 @@ mod tests {
                 git.dir.join(path),
                 format!(
                     "// setup\nCheckoutHelper();{gap}Checkout();\n\
-                     log(\"{filler}\"); CheckoutHelper(); Checkout();\n"
+                     log(\"{filler}\"); CheckoutHelper(); Checkout();\n\
+                     /* old */ // Checkout();\n"
                 ),
             )
             .unwrap();

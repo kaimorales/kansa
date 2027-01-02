@@ -46,8 +46,7 @@ fn change<'a>(old: &str, new: &'a str) -> Option<Invocation<'a>> {
 // or block comment from an earlier line ends before it, or an expression
 // starts inside that literal. Check resume markers only after the opener.
 fn may_resume(path: &str, before: &str, prefix: &str) -> bool {
-    if prefix.contains("*/")
-        || prefix.contains("${")
+    if prefix.contains("${")
         || prefix.contains('`')
         || prefix.contains("\"\"\"")
         || prefix.contains("'''")
@@ -59,11 +58,17 @@ fn may_resume(path: &str, before: &str, prefix: &str) -> bool {
     // can contain the apparent comment opener. Its last slash can even
     // be part of that opener, as in /https?:\/\//.
     let ambiguous_regex = || {
-        before.trim_start().starts_with('/')
-            || before.split(')').skip(1).any(|tail| {
-                tail.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '!' | '+' | '-'))
-                    .starts_with('/')
-            })
+        let possible_regex =
+            |s: &str| s.starts_with('/') && !s.starts_with("/*") && !s.starts_with("//");
+        // A regex can span an apparent block terminator, or start after it.
+        before.split("*/").any(|part| {
+            possible_regex(part.trim_start())
+                || part.split(')').skip(1).any(|tail| {
+                    possible_regex(tail.trim_start_matches(|c: char| {
+                        c.is_whitespace() || matches!(c, '!' | '+' | '-')
+                    }))
+                })
+        })
     };
     match path.rsplit('.').next() {
         Some("rs" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "h" | "mm") => prefix.contains('"'),
@@ -84,23 +89,27 @@ fn may_resume(path: &str, before: &str, prefix: &str) -> bool {
 
 pub(super) fn comment_only(path: &str, text: &str, start: usize, hit: &str) -> bool {
     let prefix = &text[..start];
-    // A brace before the comment (e.g. a function body in JS) cannot
-    // resume code inside it. Keep ambiguous markers after the first opener.
-    let Some(open) = prefix
-        .as_bytes()
+    // A block from an earlier line can end here. Only a fresh opener
+    // after the last possible terminator can still hide this occurrence.
+    let resume = prefix.rfind("*/").map_or(0, |end| end + 2);
+    let Some(open) = prefix.as_bytes()[resume..]
         .windows(2)
         .position(|pair| matches!(pair, b"//" | b"/*"))
     else {
         return false;
     };
+    let open = resume + open;
     if may_resume(path, &prefix[..open], &prefix[open..]) {
         return false;
     }
-    // Include this occurrence but no later ones. The clean text retains
-    // literals and regexes, whose interpretation can depend on earlier lines.
-    !code_only_for(&text[..start + hit.len()], path)
-        .clean
-        .ends_with(hit)
+    // The clean text retains literals and regexes. Require both the
+    // full line and the possible continuation to mask this exact hit.
+    let hidden = |from| {
+        !code_only_for(&text[from..start + hit.len()], path)
+            .clean
+            .ends_with(hit)
+    };
+    hidden(0) && (resume == 0 || hidden(resume))
 }
 
 // Scan the committed lines once, until the visitor has enough evidence or
@@ -612,6 +621,14 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
+            git.dir.join("000.ts"),
+            format!(
+                "// {}\n/* old */ // book('list');\n",
+                "x".repeat(129 * 1024)
+            ),
+        )
+        .unwrap();
+        std::fs::write(
             git.dir.join("a.ts"),
             format!(
                 "// job\nbook('list');\n// {}\n/* example */ book('list');\n",
@@ -631,6 +648,11 @@ mod tests {
             "const note = `example\n// ${run(['book', 'list'])}`;\n",
         )
         .unwrap();
+        std::fs::write(
+            git.dir.join("e.ts"),
+            "/* notes\n// */ const ok = /[//]/.test(value) && book('list');\n",
+        )
+        .unwrap();
         commit_files(&git);
         let output = find(&git, "-book list\n+book list --long", &[]).unwrap();
         assert_eq!(
@@ -641,6 +663,7 @@ mod tests {
                 "bb.ts:2:/* book('list') */ book('list');",
                 "c.ts:2:// */ book('list');",
                 "d.ts:2:// ${run(['book', 'list'])}`;",
+                "e.ts:2:// */ const ok = /[//]/.test(value) && book('list');",
             ]
         );
     }
@@ -885,7 +908,14 @@ mod tests {
     #[test]
     fn ordinary_comments_after_wrapped_conditions_still_skip_source_reads() {
         let pattern = "['parcel', 'pack']";
-        for prefix in [") // docs / ", "  enabled) /* ", "  check(flag)) // "] {
+        for prefix in [
+            ") // docs / ",
+            "  enabled) /* ",
+            "  check(flag)) // ",
+            "  check(flag)) /* old */ // ",
+            "/* old */ /* more */ /* ",
+            "// */ // ",
+        ] {
             let text = format!("{prefix}{pattern}");
             assert!(!array_candidate(&text, "task.js", pattern), "{text}");
         }
