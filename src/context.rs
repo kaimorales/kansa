@@ -6,6 +6,7 @@ mod ownership;
 mod references;
 use anyhow::{ensure, Context, Result};
 use references::symbols;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
@@ -39,6 +40,14 @@ impl Repo<'_> {
     }
 
     fn read_with_timeout(&self, args: &[&str], timeout: Duration) -> Result<(String, bool)> {
+        let (mut bytes, truncated) = self.read_raw(args, timeout)?;
+        if truncated {
+            bytes.truncate(bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
+        }
+        Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
+    }
+
+    fn read_raw(&self, args: &[&str], timeout: Duration) -> Result<(Vec<u8>, bool)> {
         let (output, truncated) =
             crate::process::prefix(&mut self.command(args), timeout, 128 * 1024)?;
         let status = output.status;
@@ -47,22 +56,48 @@ impl Repo<'_> {
             "git {} failed while gathering repository context",
             args[0]
         );
-        let mut bytes = output.stdout;
-        if truncated {
-            bytes.truncate(bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
-        }
-        Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
+        Ok((output.stdout, truncated))
     }
 }
 
-// Parse `git grep -n -z HEAD` with NUL separators, including paths with colons.
-fn grep_rows(hits: &str) -> impl Iterator<Item = (&str, u32, &str)> {
-    hits.lines().filter_map(|line| {
-        let (path, rest) = line.strip_prefix("HEAD:")?.split_once('\0')?;
-        let (line, text) = rest.split_once('\0')?;
-        let number = line.parse::<u32>().ok()?;
-        (number > 0 && !path.chars().any(char::is_control) && text.len() <= 2048)
-            .then_some((path, number, text))
+fn split_field(bytes: &[u8], delimiter: u8) -> Option<(&[u8], &[u8])> {
+    let end = bytes.iter().position(|&b| b == delimiter)?;
+    Some((&bytes[..end], &bytes[end + 1..]))
+}
+
+// Git grep -n -z separates paths and numbers with NUL. Only source text
+// ends at a newline. Leave any partial record for the next batch.
+fn grep_rows<'a, 'b>(
+    hits: &'b mut &'a [u8],
+    eof: bool,
+) -> impl Iterator<Item = (&'a str, u32, Cow<'a, str>)> + 'b {
+    std::iter::from_fn(move || loop {
+        let (path, rest) = split_field(hits, 0)?;
+        let (number, rest) = split_field(rest, 0)?;
+        let (text, next) = split_field(rest, b'\n').or_else(|| eof.then_some((rest, &[][..])))?;
+        *hits = next;
+
+        // Lossy path decoding could select a different blob at HEAD.
+        let Some(path) = path
+            .strip_prefix(b"HEAD:")
+            .and_then(|p| std::str::from_utf8(p).ok())
+        else {
+            continue;
+        };
+        let Some(number) = std::str::from_utf8(number)
+            .ok()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(text.strip_suffix(b"\r").unwrap_or(text));
+        if number > 0
+            && !path.is_empty()
+            && !path.chars().any(char::is_control)
+            && text.len() <= 2048
+        {
+            return Some((path, number, text));
+        }
     })
 }
 
@@ -498,6 +533,78 @@ pub fn inspect(
         lines.extend(refs);
     }
     Ok(lines.join("\n"))
+}
+
+#[test]
+fn grep_rows_keep_complete_records_and_validate_the_entire_path() {
+    // A newline in a filename cannot introduce a second HEAD: record.
+    let mut bytes = b"HEAD:bad\nHEAD:fake.ts\x001\x00Checkout();\n".to_vec();
+    let complete = "HEAD:src/界:view.ts\x0012\x00Checkout();\r\n".as_bytes();
+    bytes.extend_from_slice(complete);
+    let last = b"HEAD:next.ts\x002\x00Checkout(); // \xff";
+    bytes.extend_from_slice(last);
+    let mut input = bytes.as_slice();
+    let rows: Vec<_> = grep_rows(&mut input, false).collect();
+    assert_eq!(rows, [("src/界:view.ts", 12, Cow::Borrowed("Checkout();"))]);
+    assert_eq!(input, last);
+    let rows: Vec<_> = grep_rows(&mut input, true).collect();
+    assert_eq!(
+        rows,
+        [("next.ts", 2, Cow::Borrowed("Checkout(); // \u{fffd}"))]
+    );
+    assert!(input.is_empty());
+
+    // A batch boundary may also split a path, line number or UTF-8 sequence.
+    for split in 0..complete.len() {
+        let mut part = &complete[..split];
+        assert!(grep_rows(&mut part, false).next().is_none());
+        assert_eq!(part, &complete[..split]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn lossy_grep_paths_cannot_borrow_evidence_from_another_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Produce raw Git records without requiring the local filesystem to
+    // support a filename containing an invalid UTF-8 byte.
+    let temp = tempfile::tempdir().unwrap();
+    let bin = temp.path().join("git");
+    std::fs::write(
+        &bin,
+        r#"#!/bin/sh
+case "$*" in
+    "grep "*Checkout*)
+        printf 'HEAD:a\200.ts\000%s\000log("Checkout()");\n' 2
+        printf 'HEAD:a�.ts\000%s\000Checkout();\n' 2 ;;
+    "grep "*pnpm*)
+        printf 'HEAD:Dockerfile\200\000%s\000RUN pnpm wrong\n' 1
+        printf 'HEAD:Dockerfile�\000%s\000RUN pnpm install\n' 1 ;;
+    "--literal-pathspecs cat-file blob HEAD:a�.ts")
+        printf '// job\nCheckout();\n' ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let git = Repo {
+        bin: bin.to_str().unwrap(),
+        dir: temp.path(),
+    };
+    let names = BTreeSet::from(["Checkout".to_owned()]);
+    assert_eq!(
+        references::find(&git, &["model.ts"], &names).unwrap(),
+        ["a�.ts:2:Checkout();"]
+    );
+    let ci = manifests::find(
+        &git,
+        "+++ b/package.json\n+pnpm\n",
+        &["package.json".into()],
+    )
+    .unwrap();
+    assert_eq!(ci.lines().last(), Some("Dockerfile�:1:RUN pnpm install"));
 }
 
 #[test]

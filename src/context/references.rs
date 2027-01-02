@@ -296,8 +296,8 @@ pub(super) fn find(
         ":(exclude,glob)**/*.min.*",
     ]);
     let start = Instant::now();
-    let hits = git.read(&args)?;
-    let rows: Vec<_> = super::grep_rows(&hits)
+    let (hits, truncated) = git.read_raw(&args, Duration::from_secs(20))?;
+    let rows: Vec<_> = super::grep_rows(&mut hits.as_slice(), !truncated)
         .filter(|(path, _, _)| !targets.contains(path))
         .collect();
     // Allocate the bounded HEAD reads in the same order as the directory
@@ -331,7 +331,8 @@ pub(super) fn find(
         let mut snippets = Vec::new();
         let mut best = 0;
         let before = candidates.len();
-        for &(_, number, text) in group {
+        for (_, number, text) in group {
+            let (number, text) = (*number, text.as_ref());
             let prefix = format!("{path}:{number}:");
             let (snippet, end) = excerpt(text, 170usize.saturating_sub(prefix.chars().count()));
             // Tokenize before clipping so a truncated identifier cannot

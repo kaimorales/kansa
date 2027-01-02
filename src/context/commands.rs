@@ -476,31 +476,16 @@ impl<R: Read> Grep<R> {
                 .read_to_end(&mut self.partial)?;
             *bytes_left -= used;
             self.eof = used < limit;
-            // Carry a split row across batches, including partial UTF-8.
-            let end = if self.eof {
-                self.partial.len()
-            } else {
-                self.partial
-                    .iter()
-                    .rposition(|&b| b == b'\n')
-                    .map_or(0, |i| i + 1)
-            };
-            self.queued.extend(
-                self.partial[..end]
-                    .split(|&b| b == b'\n')
-                    .filter_map(|line| {
-                        // A lossy filename can resolve to a different HEAD blob.
-                        // Only source text can safely use replacement characters.
-                        let nul = line.iter().position(|&b| b == 0)?;
-                        std::str::from_utf8(&line[..nul]).ok()?;
-                        let line = String::from_utf8_lossy(line);
-                        let (path, number, text) = super::grep_rows(&line).next()?;
+            let mut pending = self.partial.as_slice();
+            self.queued
+                .extend(super::grep_rows(&mut pending, self.eof).filter_map(
+                    |(path, number, text)| {
                         let text = text.trim();
                         (path.len() + text.len() <= 200 && !text.chars().any(char::is_control))
                             .then(|| (path.to_owned(), number, text.to_owned()))
-                    }),
-            );
-            self.partial.drain(..end);
+                    },
+                ));
+            self.partial.drain(..self.partial.len() - pending.len());
         }
         Ok(self.queued.pop_front())
     }
