@@ -211,7 +211,7 @@ def _assignment_conflict(owners, parents, depths):
                 return list(dict.fromkeys(proposals[c] for c in conflict))
 
 
-def _overlaps(candidates, parents, depths, excluded=(), target=None):
+def _overlaps(candidates, parents, find_conflict, excluded=(), target=None):
     """Find a maximum acyclic matching, favoring earlier groups on ties."""
     # If every possible parent is also a candidate ID, assigning every
     # ID would necessarily close a cycle. Reserve at least one root.
@@ -257,7 +257,7 @@ def _overlaps(candidates, parents, depths, excluded=(), target=None):
             first = next((g for g in candidates if g in changed), None)
             if first not in current:
                 continue
-        conflict = _assignment_conflict(owners, parents, depths)
+        conflict = find_conflict(owners)
         if not conflict:
             if target is not None:
                 return owners
@@ -269,9 +269,9 @@ def _overlaps(candidates, parents, depths, excluded=(), target=None):
     return best
 
 
-def _match_component(candidates: dict, parents=None, depths=None) -> tuple[set, dict]:
+def _match_component(candidates: dict, parents, find_conflict) -> tuple[set, dict]:
     """Prefer stronger overlap evidence, but update only uniquely assigned IDs."""
-    owners = _overlaps(candidates, parents, depths)
+    owners = _overlaps(candidates, parents, find_conflict)
     if owners is None:
         # On ambiguity keep named measurements and unquestionably distinct
         # anonymous groups, without crediting possible copies twice.
@@ -284,20 +284,29 @@ def _match_component(candidates: dict, parents=None, depths=None) -> tuple[set, 
         del alternative[key]
         excluded = [(group, key)]
         if _augment(candidates, alternative, [group, *unmatched], excluded):
-            if not _assignment_conflict(alternative, parents, depths):
+            if not find_conflict(alternative):
                 continue
             # The first replacement was invalid. Search for another of
             # the same size before attributing this update to a single ID.
-            other = _overlaps(candidates, parents, depths, excluded, len(owners))
+            other = _overlaps(candidates, parents, find_conflict, excluded, len(owners))
             if other is None or len(other) >= len(owners):
                 continue
         forced[group] = key
     return matched, forced
 
 
-def _match_sessions(candidates: dict, parents=None, depths=None) -> tuple[set, dict]:
+def _match_sessions(candidates: dict, parents=None, depths=None, recorded=None) -> tuple[set, dict]:
+    def find_conflict(owners):
+        # Exact copies occupy a slot but introduce no new constraints.
+        # In particular, a fork depth derived from its parent is not an
+        # independent declaration about an ID with conflicting records.
+        if recorded:
+            owners = {key: group for key, group in owners.items()
+                      if key[0] not in recorded.get(group, ())}
+        return _assignment_conflict(owners, parents, depths)
+
     if parents is None:
-        return _match_component(candidates)
+        return _match_component(candidates, parents, find_conflict)
 
     # Resolve disconnected families separately. A badly damaged family
     # cannot consume the search budget for a different model's clean copy.
@@ -323,7 +332,7 @@ def _match_sessions(candidates: dict, parents=None, depths=None) -> tuple[set, d
             components.setdefault(families[group], {})[group] = keys
     matched, forced = set(), {}
     for component in components.values():
-        moves, fixed = _match_component(component, parents, depths)
+        moves, fixed = _match_component(component, parents, find_conflict)
         matched.update(moves)
         forced.update(fixed)
     return matched, forced
@@ -501,7 +510,7 @@ def _observed_sessions(sessions: list):
         (g for g, row in measured.items() if row is not None and not covered(g, row)),
         key=evidence, reverse=True,
     )
-    matched, forced = _match_sessions({g: candidates[g] for g in groups}, parents, depths)
+    matched, forced = _match_sessions({g: candidates[g] for g in groups}, parents, depths, named)
     for group in groups:
         if group not in matched:
             snapshots[group, group[0]] = anonymous[group]

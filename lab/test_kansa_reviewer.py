@@ -281,6 +281,12 @@ class SessionTests(unittest.TestCase):
         for rows in permutations([root, fork, copies[0], later]):
             self.assertEqual([r[1] for r in _observed_sessions(rows)], [120])
 
+        # Resolving the fork depth must not turn its recorded role into
+        # an inferred assignment that conflicts with the root copy.
+        parent = ["judge", 80, 0, 1, True, True, "parent", None, 0, "exec"]
+        for rows in permutations([parent, root, fork, later]):
+            self.assertCountEqual(list(_observed_sessions(rows)), [parent, later])
+
         # A recorded ID has one cumulative total per model, even when
         # different copies report contradictory roles or a missing role.
         for source in (fork, [*root[:5], None, "session", None, None, None]):
@@ -551,6 +557,10 @@ class SessionTests(unittest.TestCase):
             exact = [[row[0], 50, *row[2:]] for row in copies]
             self.assertCountEqual(list(_observed_sessions([*named, *exact])), named)
             self.assertCountEqual(list(_observed_sessions([*named, *copies])), copies)
+            root = ["judge", 80, 0, 1, True, True, "p", None, 0, "exec"]
+            child = ["judge", 10, 0, 1, True, False, "q", "p", 1, "thread_spawn"]
+            rows = [root, child, *named, *copies]
+            self.assertCountEqual(list(_observed_sessions(rows)), [root, child, *copies])
             damaged = ["c", 50, 0, 1, True, None, "x", None, None, None]
             extra = ["c", *copies[0][1:]]
             rows = [*named, damaged, extra]
