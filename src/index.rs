@@ -208,7 +208,7 @@ struct File {
 }
 impl File {
     fn key(&self) -> String {
-        format!("v30:{}:{}", self.grammar, self.oid)
+        format!("v31:{}:{}", self.grammar, self.oid)
     }
 }
 pub type DirectCalls = BTreeMap<String, BTreeSet<(u32, usize)>>;
@@ -2482,7 +2482,10 @@ mod tests {
         let frozen = |name: &str, n| {
             format!("const {name} = Object.freeze({{ connect() {{ return {n}; }}, query() {{ return {n}; }} }});")
         };
-        for adapter in [class as fn(&str, i32) -> String, frozen] {
+        let conditional = |name: &str, n| {
+            format!("const {name} = enabled ? {{ connect() {{ return {n}; }}, query() {{ return {n}; }} }} : null;")
+        };
+        for adapter in [class as fn(&str, i32) -> String, frozen, conditional] {
             let source = |live, sandbox| {
                 format!("{}\n{}", adapter("live", live), adapter("sandbox", sandbox))
             };
@@ -2527,6 +2530,59 @@ mod tests {
             assert!(leads(&format!("# note\n{reordered}")).is_empty(), "{old}");
             assert!(leads(&old.replacen("return 1", "return 3", 1)).is_empty());
         }
+        // TYPE_CHECKING-only declarations are not runtime siblings, while else branches are.
+        let edited_old = "def connect(): return 1\ndef query(): return 1\n";
+        let edited_head = "def connect(): return 2\ndef query(): return 2\n";
+        let files = [
+            "lib/client.py",
+            "lib/client.py",
+            "lib/native/client.py",
+            "lib/fallback.py",
+        ]
+        .map(|path| File {
+            path: path.to_owned(),
+            oid: String::new(),
+            grammar: "python",
+            size: 0,
+        });
+        let type_only = "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    def connect(): pass\n    def query(): pass\n";
+        let runtime_else = "import typing\nif typing.TYPE_CHECKING:\n    def connect(): pass\n    def query(): pass\nelse:\n    def connect(): return 1\n    def query(): return 1\n";
+        let fallback = "def connect(): return 1\ndef query(): return 1\n";
+        let facts = [
+            syntax::parse("lib/client.py", edited_old.as_bytes()),
+            syntax::parse("lib/client.py", edited_head.as_bytes()),
+            syntax::parse("lib/native/client.py", type_only.as_bytes()),
+            syntax::parse("lib/fallback.py", fallback.as_bytes()),
+        ];
+        let changed = BTreeSet::from(["lib/client.py"]);
+        let leads = find_siblings(
+            &files,
+            &facts,
+            1,
+            2,
+            &changed,
+            &DiffMap::default(),
+            Instant::now(),
+        );
+        assert_eq!(leads.len(), 1);
+        assert_eq!(leads[0].path, "lib/fallback.py");
+        let facts_else = [
+            syntax::parse("lib/client.py", edited_old.as_bytes()),
+            syntax::parse("lib/client.py", edited_head.as_bytes()),
+            syntax::parse("lib/native/client.py", runtime_else.as_bytes()),
+            syntax::parse("lib/fallback.py", fallback.as_bytes()),
+        ];
+        let leads_else = find_siblings(
+            &files,
+            &facts_else,
+            1,
+            2,
+            &changed,
+            &DiffMap::default(),
+            Instant::now(),
+        );
+        assert_eq!(leads_else[0].path, "lib/native/client.py");
+        assert_eq!(leads_else[0].line, Some(6));
     }
 
     #[test]

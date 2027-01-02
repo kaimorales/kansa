@@ -343,8 +343,8 @@ fn comment_style(path: &str) -> CommentStyle {
         blocks,
         strings: match ext {
             _ if javascript => StringStyle::JavaScript,
-            "vue" | "svelte" => StringStyle::Component,
-            "html" | "htm" => StringStyle::ComponentText,
+            "vue" => StringStyle::Component,
+            "svelte" | "html" | "htm" => StringStyle::ComponentText,
             "css" | "scss" => StringStyle::Css,
             "c" | "m" => StringStyle::C,
             "cs" => StringStyle::CSharp,
@@ -1765,7 +1765,7 @@ impl CodeMask {
         let mut mask = Self::new(path);
         mask.missing_template_opener = true;
         mask.missing_sql_opener = mask.style.strings == StringStyle::Sql;
-        if mask.style.html {
+        if mask.style.html || mask.style.svelte {
             // A hunk without its prefix can begin inside a script.
             mask.style.strings = StringStyle::Component;
         } else if mask.style.strings == StringStyle::PhpMarkup {
@@ -3191,12 +3191,12 @@ mod tests {
 
     #[test]
     fn continued_svelte_templates_keep_interpolation_braces_in_script() {
-        let mut mask = CodeMask::new("Banner.svelte");
+        let mut mask = CodeMask::after_gap("Banner.svelte");
         mask.line("const s = `");
         // A malformed source fragment must not underflow the brace counter.
         mask.line("${/if}<script>}</script>");
 
-        let mut mask = CodeMask::new("Banner.svelte");
+        let mut mask = CodeMask::after_gap("Banner.svelte");
         mask.line("const s = `");
         let line = mask.line("${/if}/.test(value)} hidden()`; live();");
         assert_eq!(line.code, "{_.test(value)}; live();");
@@ -3210,7 +3210,7 @@ mod tests {
                 "<limit && limit>0 && live()} hidden()`;",
             ),
         ] {
-            let mut mask = CodeMask::new("Banner.svelte");
+            let mut mask = CodeMask::after_gap("Banner.svelte");
             mask.line(prefix);
             let line = mask.line(tail);
             assert!(
@@ -3294,6 +3294,16 @@ mod tests {
         mask.line("  option: '}', // }");
         assert_eq!(mask.line("})} text()").code, "})}");
         assert_eq!(mask.line("{:else} text() {/if}").code, "{:else}");
+        // Leading plain text before any tag must not open a JS block comment.
+        let leading_text = "See src/*.js\n{retry(parse(raw))}\n";
+        let leading_patch =
+            "+++ b/Banner.svelte\n@@ -1 +1,2 @@\n See src/*.js\n+{retry(parse(raw))}";
+        let tasks = super::plan_with_source(leading_patch, &DirectCalls::new(), &[], |_| {
+            Some(leading_text.into())
+        });
+        assert!(tasks.iter().any(|t| t.name == "recovery"));
+        assert!(tasks.iter().any(|t| t.name == "boundaries"));
+
         // A script hunk can contain JS blocks without its opening tag.
         for line in [
             "{/* note */}",
@@ -3301,7 +3311,7 @@ mod tests {
             "{/path/.test(value);}",
             "class Banner {#value;}",
         ] {
-            let mut mask = CodeMask::new("Banner.svelte");
+            let mut mask = CodeMask::after_gap("Banner.svelte");
             mask.line(line);
             assert_eq!(mask.line("live();").code, "live();", "{line}");
         }
@@ -3408,7 +3418,7 @@ mod tests {
             assert_eq!(wrapped.line(markup).code, active);
 
             // A clipped hunk can begin after the script tag.
-            let mut partial = CodeMask::new(path);
+            let mut partial = CodeMask::after_gap(path);
             partial.line("const small = a < b;");
             partial.line("const pattern = /[/*]/;");
             assert_eq!(partial.line("run()").code, "run()");

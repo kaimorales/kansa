@@ -1083,8 +1083,15 @@ fn references_cross_js_extensions_and_keep_the_committed_call_over_imports() {
     )
     .unwrap();
     let calls = "import { calculateCart } from './cart';\nconst one = calculateCart();\nconst two = calculateCart();\n";
+    for i in 0..34 {
+        fs::write(
+            root.join(format!("src/a{i:02}_import.ts")),
+            "// header\nimport { calculateCart } from './cart';\n",
+        )
+        .unwrap();
+    }
     for path in [
-        "src/checkout view.jsx",
+        "src/z_checkout view.jsx",
         "src/vendor/vendor.js",
         "node_modules/bundle.js",
         "output.min.js",
@@ -1101,13 +1108,20 @@ fn references_cross_js_extensions_and_keep_the_committed_call_over_imports() {
     )
     .unwrap();
     git(root, &["commit", "-am", "Adjust cart"]);
-    fs::write(root.join("src/checkout view.jsx"), "const one = 0;\n").unwrap();
+    fs::write(root.join("src/z_checkout view.jsx"), "const one = 0;\n").unwrap();
     let evidence = explain(root, cache.path(), "syntax_index=false");
     let refs = evidence
         .split_once("Possible callers and tests at the reviewed commit\n")
         .unwrap()
         .1;
-    assert_eq!(refs.trim(), "src/checkout view.jsx:2:const one = calculateCart();\nsrc/checkout view.jsx:3:const two = calculateCart();");
+    let lines: Vec<_> = refs.trim().lines().collect();
+    assert_eq!(
+        &lines[..2],
+        [
+            "src/z_checkout view.jsx:2:const one = calculateCart();",
+            "src/z_checkout view.jsx:3:const two = calculateCart();",
+        ]
+    );
 }
 
 #[test]

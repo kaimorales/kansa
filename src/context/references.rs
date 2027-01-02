@@ -309,16 +309,29 @@ pub(super) fn find(
         .filter(|(path, _, _)| !targets.contains(path))
         .collect();
     // Allocate the bounded HEAD reads in the same order as the directory
-    // preference below. Keep Git's file and line order for equal scores.
+    // preference below, prioritizing files with potential direct calls.
+    // Preserve Git's file and line order for equal final scores.
     let mut groups: Vec<_> = rows
         .chunk_by(|a, b| a.0 == b.0)
-        .map(|group| {
-            let parent = Path::new(group[0].0).parent();
+        .enumerate()
+        .map(|(order, group)| {
+            let path = group[0].0;
+            let parent = Path::new(path).parent();
             let nearby = targets.iter().any(|t| Path::new(t).parent() == parent);
-            (nearby, group)
+            let has_call = group.iter().any(|(_, number, text)| {
+                let prefix_len = path.chars().count() + number.to_string().len() + 2;
+                let (_, end) = excerpt(text, 170usize.saturating_sub(prefix_len));
+                let line = if *number > 1 {
+                    CodeMask::after_gap(path).line(text)
+                } else {
+                    code_only_for(text, path)
+                };
+                score(&line, end, &names).is_some_and(|(is_call, _)| is_call)
+            });
+            (nearby, has_call, order, group)
         })
         .collect();
-    groups.sort_by_key(|(nearby, _)| !nearby);
+    groups.sort_by_key(|(nearby, has_call, _, _)| (!nearby, !has_call));
 
     let highest = (
         true,
@@ -329,7 +342,7 @@ pub(super) fn find(
     let mut candidates = Vec::new();
     let mut nearby_rows = 0;
     let mut perfect_rows = 0;
-    for (nearby, group) in groups {
+    for (nearby, _, order, group) in groups {
         if (!nearby && nearby_rows >= 12) || perfect_rows >= 12 {
             break;
         }
@@ -364,7 +377,7 @@ pub(super) fn find(
             if let Some(rank) = score(&line, end, &names) {
                 best += usize::from(rank == highest);
                 candidates.push((
-                    std::cmp::Reverse((nearby, rank)),
+                    (std::cmp::Reverse((nearby, rank)), order),
                     path,
                     format!("{prefix}{snippet}"),
                 ));
@@ -401,7 +414,7 @@ pub(super) fn find(
                 let number = pending[index].1;
                 best += usize::from(rank == highest);
                 candidates.push((
-                    std::cmp::Reverse((nearby, rank)),
+                    (std::cmp::Reverse((nearby, rank)), order),
                     path,
                     format!("{path}:{number}:{snippet}"),
                 ));

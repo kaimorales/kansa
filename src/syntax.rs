@@ -570,11 +570,111 @@ fn wrapped_object<'a>(value: Node<'a>, source: &str) -> Option<Node<'a>> {
 }
 
 fn introduces_owner(value: Node<'_>, source: &str) -> bool {
-    let mut value = unwrap_initializer(value);
-    while let Some(inner) = wrapped_object(value, source) {
-        value = unwrap_initializer(inner);
+    let mut stack = vec![value];
+    let mut seen = 0usize;
+    while let Some(mut node) = stack.pop() {
+        seen += 1;
+        if seen > 64 {
+            return false;
+        }
+        node = unwrap_initializer(node);
+        while let Some(inner) = wrapped_object(node, source) {
+            node = unwrap_initializer(inner);
+        }
+        match node.kind() {
+            "object" | "class" => return true,
+            "ternary_expression" | "conditional_expression" => {
+                if let Some(c) = node.child_by_field_name("consequence") {
+                    stack.push(c);
+                }
+                if let Some(a) = node.child_by_field_name("alternative") {
+                    stack.push(a);
+                }
+            }
+            "binary_expression" | "logical_expression" => {
+                if let Some(l) = node.child_by_field_name("left") {
+                    stack.push(l);
+                }
+                if let Some(r) = node.child_by_field_name("right") {
+                    stack.push(r);
+                }
+            }
+            _ => {}
+        }
     }
-    matches!(value.kind(), "object" | "class")
+    false
+}
+
+fn is_type_checking_expr(node: Node<'_>, source: &str) -> bool {
+    let mut stack = vec![node];
+    let mut seen = 0usize;
+    while let Some(current) = stack.pop() {
+        seen += 1;
+        if seen > 64 {
+            return false;
+        }
+        match current.kind() {
+            "parenthesized_expression" => {
+                if let Some(inner) = current.named_child(0) {
+                    stack.push(inner);
+                }
+            }
+            "identifier" => {
+                if source.get(current.byte_range()) == Some("TYPE_CHECKING") {
+                    return true;
+                }
+            }
+            "attribute" => {
+                let obj = current
+                    .child_by_field_name("object")
+                    .and_then(|n| identifier(n, source));
+                let attr = current
+                    .child_by_field_name("attribute")
+                    .and_then(|n| identifier(n, source));
+                if obj == Some("typing") && attr == Some("TYPE_CHECKING") {
+                    return true;
+                }
+            }
+            "boolean_operator" => {
+                let op = current
+                    .child_by_field_name("operator")
+                    .and_then(|n| source.get(n.byte_range()));
+                if op == Some("and") {
+                    if let Some(left) = current.child_by_field_name("left") {
+                        stack.push(left);
+                    }
+                    if let Some(right) = current.child_by_field_name("right") {
+                        stack.push(right);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn python_type_checking_guard(node: Node<'_>, source: &str) -> Option<bool> {
+    if !node
+        .child_by_field_name("consequence")
+        .is_some_and(|n| n.kind() == "block")
+    {
+        return None;
+    }
+    let mut cond = node.child_by_field_name("condition")?;
+    while cond.kind() == "parenthesized_expression" {
+        cond = cond.named_child(0)?;
+    }
+    if is_type_checking_expr(cond, source) {
+        return Some(true);
+    }
+    if cond.kind() == "not_operator" {
+        let arg = cond.child_by_field_name("argument")?;
+        if is_type_checking_expr(arg, source) {
+            return Some(false);
+        }
+    }
+    None
 }
 
 // Fold only scope identifiers into the path. Hashing a whole class would
@@ -1119,6 +1219,12 @@ impl Facts {
                 }
                 None => None,
             };
+            let type_checking = matches!(kind, "if_statement" | "elif_clause")
+                .then(|| python_type_checking_guard(node, source))
+                .flatten();
+            let consequence_id = type_checking
+                .and_then(|_| node.child_by_field_name("consequence"))
+                .map(|n| n.id());
             // Rust outer attributes are siblings of the declaration they govern.
             // Keep stacked attributes across comments, then consume them once.
             // Inner attributes precede the contents of their enclosing scope.
@@ -1140,12 +1246,20 @@ impl Facts {
                     "attribute_item" => pending.apply_rust_attribute(child, source),
                     "line_comment" | "block_comment" => {}
                     _ => {
+                        let mut child_modifiers = pending;
+                        if let Some(positive) = type_checking {
+                            if (positive && Some(child.id()) == consequence_id)
+                                || (!positive && child.kind() == "else_clause")
+                            {
+                                child_modifiers.test_only = true;
+                            }
+                        }
                         let child_scope = Scope {
                             owner_hash,
                             binding_owner_hash,
                             caller: next_caller,
                             in_callable: next_in_callable,
-                            modifiers: pending,
+                            modifiers: child_modifiers,
                             exports,
                         };
                         pending = enclosing;
