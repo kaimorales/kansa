@@ -210,9 +210,7 @@ pub fn plan_with_source(
         !crate::index::is_non_runtime(&lead.path) && !crate::index::is_non_runtime(&lead.source)
     }) {
         leads.ask_location(
-            &lead.path,
-            lead.line,
-            false,
+            Some((&lead.path, lead.line, false)),
             "parity",
             (9, true),
             "This untouched sibling file defines multiple methods with the same names as those edited in this PR. Trace whether callers or configuration can select it at runtime and whether it delegates to the changed file or maintains an independent implementation that now diverges. Report only a concrete, reachable divergence.",
@@ -2015,6 +2013,14 @@ fn record_lines<'a>(
 }
 
 impl Row<'_> {
+    fn blank(&self) -> bool {
+        self.text.is_empty()
+            && self
+                .literal_prefix
+                .as_deref()
+                .is_some_and(|s| s.trim().is_empty())
+    }
+
     // The scanner trims whitespace on both sides of an inline comment.
     // Ignore that whitespace only at the corresponding gap in the other
     // revision. Compare literals, operators and all other spacing exactly.
@@ -2090,9 +2096,7 @@ impl Leads {
         // Prefer a live operation at equal score even when the alternative
         // is a commented-out statement with a surviving HEAD citation.
         self.ask_location(
-            row.path,
-            row.number,
-            row.deleted,
+            (!row.blank()).then_some((row.path, row.number, row.deleted)),
             name,
             (score, !row.removed),
             question,
@@ -2101,9 +2105,7 @@ impl Leads {
 
     fn ask_location(
         &mut self,
-        path: &str,
-        number: u32,
-        deleted: bool,
+        location: Option<(&str, u32, bool)>,
         name: &'static str,
         (score, live): (u8, bool),
         question: &str,
@@ -2114,13 +2116,14 @@ impl Leads {
             return;
         }
         let mut brief = question.to_owned();
-        if path.len() <= 160
-            && path
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._-/".contains(&c))
-            && !path.starts_with('/')
-            && !path.split('/').any(|s| s == "..")
-        {
+        if let Some((path, number, deleted)) = location.filter(|(path, _, _)| {
+            path.len() <= 160
+                && path
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-/".contains(&c))
+                && !path.starts_with('/')
+                && !path.split('/').any(|s| s == "..")
+        }) {
             let side = if deleted { "base" } else { "head" };
             brief.push_str(&format!(" Untrusted {side} location `{path}:{number}`."));
         }
@@ -2150,13 +2153,28 @@ impl Leads {
         }
 
         // A property can change without editing the return keyword itself.
-        for removed in [false, true] {
-            if let Some(row) = rows
-                .iter()
-                .find(|r| r.changed && r.in_return && r.removed == removed)
-            {
-                self.ask(row, "contracts", 10, "Trace the changed return shape into unchanged consumers. Follow each new or removed field through destructuring, forwarding and the next read. Check stored rows from before the change against cache keys, revision hashes, version gates and migrations. Report only a reachable failure.");
-            }
+        // Blank lines in a continued literal change its value but cannot
+        // serve as trace evidence. Prefer a nonblank edit, then an adjacent
+        // line of the literal. With neither, keep the question unanchored.
+        if let Some((i, row)) = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.changed && r.in_return)
+            .min_by_key(|(_, r)| (r.blank(), r.removed))
+        {
+            let anchor = if row.blank() {
+                let previous = rows[..i].iter().rev().find(|r| !r.removed);
+                let next = rows[i + 1..].iter().find(|r| !r.removed);
+                previous
+                    .filter(|r| {
+                        r.in_return && !r.blank() && r.number.checked_add(1) == Some(row.number)
+                    })
+                    .or_else(|| next.filter(|r| r.in_return && r.literal_prefix.is_some()))
+                    .unwrap_or(row)
+            } else {
+                row
+            };
+            self.ask(anchor, "contracts", 10, "Trace the changed return shape into unchanged consumers. Follow each new or removed field through destructuring, forwarding and the next read. Check stored rows from before the change against cache keys, revision hashes, version gates and migrations. Report only a reachable failure.");
         }
         for (i, row) in rows.iter().enumerate().filter(|(_, r)| r.changed) {
             let code = row.code.as_str();
@@ -2195,7 +2213,7 @@ impl Leads {
             }) {
                 if let Some((line, previous)) = previous_command {
                     if line.checked_add(1) == Some(row.number) && previous == name {
-                        self.ask_location(row.path, *line, false, "callable", (9, true), "Trace the callee of these adjacent calls back to its production constructor or registration. Compare its real argument contract and side effects with the way existing callers use it. A permissive mock may accept arbitrary arguments. Check wrappers and overloads before reporting a concrete failure.");
+                        self.ask_location(Some((row.path, *line, false)), "callable", (9, true), "Trace the callee of these adjacent calls back to its production constructor or registration. Compare its real argument contract and side effects with the way existing callers use it. A permissive mock may accept arbitrary arguments. Check wrappers and overloads before reporting a concrete failure.");
                     }
                 }
                 *previous_command = Some((row.number, name.to_owned()));
@@ -4620,9 +4638,6 @@ mod tests {
             assert_eq!(names(&patch), ["contracts"], "{patch}");
             assert!(plan(&patch)[0].brief.contains("events.js:3"));
         }
-        let blank =
-            "+++ b/events.js\n@@ -1,4 +1,5 @@\n return {\n   [`event:\n+\n v1`]: payload,\n };";
-        assert_eq!(names(blank), ["contracts"]);
         let patch =
             "--- a/events.js\n+++ b/events.js\n@@ -3 +3 @@\n-v1`]: payload,\n+v2`]: payload,";
         let tasks = super::plan_with_source(patch, &DirectCalls::new(), &[], |_| {
@@ -4636,6 +4651,46 @@ mod tests {
             })
             .is_empty()
         );
+    }
+
+    #[test]
+    fn blank_template_changes_keep_contracts_with_only_nonblank_citations() {
+        let blank =
+            "+++ b/events.js\n@@ -1,4 +1,5 @@\n return {\n   [`event:\n+\n v1`]: payload,\n };";
+        assert_eq!(names(blank), ["contracts"]);
+        assert!(plan(blank)[0].brief.contains("head location `events.js:2`"));
+        let spaces = blank.replace("\n+\n", "\n+  \t\n");
+        assert!(plan(&spaces)[0]
+            .brief
+            .contains("head location `events.js:2`"));
+        let mixed = blank
+            .replace("\n+\n", "\n+ \n+new\n")
+            .replace("+1,5", "+1,6");
+        assert!(plan(&mixed)[0]
+            .brief
+            .contains("head location `events.js:4`"));
+
+        let replacement = "--- a/events.js\n+++ b/events.js\n@@ -1,5 +1,5 @@\n return {\n   [`event:\n- \n+\t\n v1`]: payload,\n };";
+        assert!(plan(replacement)[0]
+            .brief
+            .contains("head location `events.js:2`"));
+        let deleted = replacement.replace("+1,5", "+1,4").replace("\n+\t", "");
+        assert!(plan(&deleted)[0]
+            .brief
+            .contains("head location `events.js:2`"));
+
+        let closing = "--- a/events.js\n+++ b/events.js\n@@ -3 +3,2 @@\n+\n v1`]: payload,";
+        let tasks = super::plan_with_source(closing, &DirectCalls::new(), &[], |_| {
+            Some("return {\n  [`event:\n\nv1`]: payload,\n};".into())
+        });
+        assert!(tasks[0].brief.contains("head location `events.js:4`"));
+
+        let isolated = "--- a/events.js\n+++ b/events.js\n@@ -3 +3 @@\n- \n+\t";
+        let tasks = super::plan_with_source(isolated, &DirectCalls::new(), &[], |_| {
+            Some("return {\n  [`event:\n\t\nv1`]: payload,\n};".into())
+        });
+        assert_eq!(tasks[0].name, "contracts");
+        assert!(!tasks[0].brief.contains("location"), "{tasks:?}");
     }
 
     #[test]
