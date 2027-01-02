@@ -278,8 +278,9 @@ enum StringStyle {
     // A component hunk may begin in script code without an opening tag.
     Component,
     ComponentScript,
-    ComponentMarkup,
-    ComponentExpression(usize),
+    ComponentText,
+    ComponentTag,
+    ComponentExpression { depth: usize, in_tag: bool },
     ComponentStyle,
     CSharp,
     Cpp,
@@ -506,7 +507,7 @@ impl StringStyle {
             Self::JavaScript
                 | Self::Component
                 | Self::ComponentScript
-                | Self::ComponentExpression(_)
+                | Self::ComponentExpression { .. }
         )
     }
 
@@ -514,7 +515,7 @@ impl StringStyle {
     // of a Vue interpolation, along with nested object and template braces.
     fn component_brace(&mut self, rest: &str, svelte: bool) {
         match self {
-            Self::ComponentMarkup
+            Self::ComponentText | Self::ComponentTag
                 if rest.starts_with('{') && (svelte || rest.starts_with("{{")) =>
             {
                 // A Svelte closing directive is markup, not a JS regex.
@@ -525,15 +526,22 @@ impl StringStyle {
                 }) {
                     return;
                 }
-                *self = Self::ComponentExpression(1);
+                *self = Self::ComponentExpression {
+                    depth: 1,
+                    in_tag: matches!(self, Self::ComponentTag),
+                };
             }
-            Self::ComponentExpression(depth) if rest.starts_with('{') => {
+            Self::ComponentExpression { depth, .. } if rest.starts_with('{') => {
                 *depth += 1;
             }
-            Self::ComponentExpression(depth) if rest.starts_with('}') => {
+            Self::ComponentExpression { depth, in_tag } if rest.starts_with('}') => {
                 *depth -= 1;
                 if *depth == 0 {
-                    *self = Self::ComponentMarkup;
+                    *self = if *in_tag {
+                        Self::ComponentTag
+                    } else {
+                        Self::ComponentText
+                    };
                 }
             }
             _ => {}
@@ -543,7 +551,9 @@ impl StringStyle {
     // Only switch languages outside literals and comments. A complete script
     // tag starts a fresh JS expression context, even on the same line.
     fn component_tag(&mut self, rest: &str, at_start: bool) -> Option<usize> {
-        use StringStyle::{Component, ComponentMarkup, ComponentScript, ComponentStyle};
+        use StringStyle::{
+            Component, ComponentScript, ComponentStyle, ComponentTag, ComponentText,
+        };
         let tag = |name: &str| {
             rest.get(..name.len())
                 .is_some_and(|s| s.eq_ignore_ascii_case(name))
@@ -551,14 +561,15 @@ impl StringStyle {
                     || rest[name.len()..].starts_with(|c: char| c == '>' || c.is_whitespace()))
         };
         *self = match self {
-            Component | ComponentMarkup if tag("<script") => ComponentScript,
-            Component | ComponentMarkup if tag("<style") => ComponentStyle,
-            ComponentScript if tag("</script") => ComponentMarkup,
-            ComponentStyle if tag("</style") => ComponentMarkup,
-            Component
-                if at_start && rest[1..].starts_with(|c: char| c.is_alphabetic() || c == '/') =>
+            Component | ComponentText if tag("<script") => ComponentScript,
+            Component | ComponentText if tag("<style") => ComponentStyle,
+            ComponentScript if tag("</script") => ComponentText,
+            ComponentStyle if tag("</style") => ComponentText,
+            Component | ComponentText
+                if (at_start || *self == ComponentText)
+                    && rest[1..].starts_with(|c: char| c.is_alphabetic() || c == '/') =>
             {
-                *self = ComponentMarkup;
+                *self = ComponentTag;
                 return None;
             }
             _ => return None,
@@ -1113,16 +1124,18 @@ impl CodeMask {
     // from earlier lines, including mode switches within component files.
     fn same_state(&self, other: &Self) -> bool {
         use StringStyle::{
-            Component, ComponentExpression, ComponentMarkup, ComponentScript, ComponentStyle,
+            Component, ComponentExpression, ComponentScript, ComponentStyle, ComponentTag,
+            ComponentText,
         };
         let component = |style: &StringStyle| {
             matches!(
                 style,
                 Component
-                    | ComponentMarkup
+                    | ComponentTag
+                    | ComponentText
                     | ComponentScript
                     | ComponentStyle
-                    | ComponentExpression(_)
+                    | ComponentExpression { .. }
             )
         };
         self.depth == other.depth
@@ -1220,7 +1233,10 @@ impl CodeMask {
         let trimmed = text.trim_start();
         // Only real openers persist across lines, not a guessed continuation at a hunk edge.
         let mut continuation = block_slash
-            && self.style.strings != StringStyle::ComponentMarkup
+            && !matches!(
+                self.style.strings,
+                StringStyle::ComponentText | StringStyle::ComponentTag
+            )
             && !matches!(self.jsx.last(), Some(Jsx::Text | Jsx::Tag(_)))
             && self.multiline.is_none()
             && self.depth == 0
@@ -1259,6 +1275,7 @@ impl CodeMask {
                 }
                 continue;
             }
+            let component_text = self.style.strings == StringStyle::ComponentText;
             if matches!(c, '<' | '{' | '}') {
                 let tag = if c == '<' {
                     self.style.strings.component_tag(rest, start.is_none())
@@ -1282,11 +1299,16 @@ impl CodeMask {
             }
             // Rendered child text belongs in the original statement, never in
             // the token stream used to score references and investigations.
-            if matches!(self.jsx.last(), Some(Jsx::Text)) && !matches!(c, '<' | '{') {
-                if start.is_some() {
+            if (component_text && self.style.strings == StringStyle::ComponentText)
+                || (matches!(self.jsx.last(), Some(Jsx::Text)) && !matches!(c, '<' | '{'))
+            {
+                if component_text || start.is_some() {
                     clean.push(c);
                 }
                 continue;
+            }
+            if c == '>' && self.style.strings == StringStyle::ComponentTag {
+                self.style.strings = StringStyle::ComponentText;
             }
             // Interface members and object-type fields may wrap after <T>(.
             // Count only executable braces so strings and comments cannot
@@ -1307,7 +1329,7 @@ impl CodeMask {
                 && !type_start
                 && self.tsx_type_depth == 0
                 && jsx_markup(&mut self.jsx, &code, rest, c, self.style.tsx);
-            let slash_text = markup || self.style.strings == StringStyle::ComponentMarkup;
+            let slash_text = markup || self.style.strings == StringStyle::ComponentTag;
             if !slash_text && block_slash && rest.starts_with("/*") && !escaped(&text[..i]) {
                 self.depth = 1;
                 chars.next();
@@ -1878,6 +1900,37 @@ mod tests {
     }
 
     #[test]
+    fn component_child_text_never_schedules_executable_checks() {
+        for (path, expr) in [
+            ("App.svelte", "{retry(parse(raw))}"),
+            ("App.vue", "{{retry(parse(raw))}}"),
+        ] {
+            let diff = format!("+++ b/{path}\n@@ -0,0 +1 @@\n+<code>// retry(parse(raw))</code>");
+            assert!(plan(&diff).is_empty(), "{path}");
+            let active = diff.replace("// retry(parse(raw))", expr);
+            let checks = names(&active);
+            assert!(checks.contains(&"recovery") && checks.contains(&"boundaries"));
+
+            let mut mask = CodeMask::new(path);
+            mask.line("<template><code>");
+            assert!(mask.line("retry(parse(raw))").code.is_empty());
+            let line = format!("</code> it's // <Checkout /> src/*.ts {expr} retry(fake)");
+            let masked = mask.line(&line);
+            assert_eq!(masked.clean, line);
+            assert_eq!(masked.code, format!("</code><Checkout />{expr}"));
+            let offset = masked.code.find("retry").unwrap();
+            assert_eq!(masked.source_offset(offset), line.find("retry").unwrap());
+            assert_eq!(mask.line("<script>run()</script>").code, "run()");
+        }
+
+        let mut mask = CodeMask::new("App.svelte");
+        mask.line("<button");
+        let attr = "onclick={() => retry(parse(raw))}>";
+        let line = format!("{attr}retry(parse(fake))</button>");
+        assert_eq!(mask.line(&line).code, format!("{attr}</button>"));
+    }
+
+    #[test]
     fn component_markup_expressions_apply_js_comment_and_literal_rules() {
         for (path, open, close) in [("App.svelte", "{", "}"), ("App.vue", "{{", "}}")] {
             let diff = format!(
@@ -1897,12 +1950,19 @@ mod tests {
             mask.line("`, valid: /[}/*]/.test(value), /* }");
             assert!(mask.line("retry(parse(raw))").code.is_empty());
             let end = format!("*/ value: real() }}){close} https://docs/<span>src/*.ts</span></p>");
-            assert_eq!(mask.line(&end).code, &end[3..]);
-            assert_eq!(mask.line("<p>src/*.ts</p>").code, "<p>src/*.ts</p>");
+            let masked = mask.line(&end);
+            assert_eq!(masked.clean, &end[3..]);
+            assert_eq!(
+                masked.code,
+                format!("value: real() }}){close}<span></span></p>")
+            );
+            assert_eq!(mask.line("<p>src/*.ts</p>").code, "<p></p>");
             assert_eq!(mask.line("<script>run()</script>").code, "run()");
         }
         let text = "<p>{sample /* text */} https://docs/ src/*.ts</p>";
-        assert_eq!(code_only_for(text, "App.vue").code, text);
+        let masked = code_only_for(text, "App.vue");
+        assert_eq!(masked.clean, text);
+        assert_eq!(masked.code, "<p></p>");
     }
 
     #[test]
@@ -1932,10 +1992,23 @@ mod tests {
             assert!(mask.line("hidden()").code.is_empty());
             mask.line("*/");
             mask.line("</script>");
-            let markup = "<p>{/if}{retry(parse(data))}</p>";
-            assert_eq!(mask.line(markup).code, markup);
+            let (markup, active) = if path.ends_with(".svelte") {
+                (
+                    "<p>{/if}{retry(parse(data))}</p>",
+                    "<p>{retry(parse(data))}</p>",
+                )
+            } else {
+                (
+                    "<p>{{retry(parse(data))}}</p>",
+                    "<p>{{retry(parse(data))}}</p>",
+                )
+            };
+            let masked = mask.line(markup);
+            assert_eq!(masked.clean, markup);
+            assert_eq!(masked.code, active);
             mask.line("<script>const re = /[/*]/;</script>");
-            assert_eq!(mask.line("run()").code, "run()");
+            assert!(mask.line("run()").code.is_empty());
+            assert_eq!(mask.line("<script>run()</script>").code, "run()");
 
             let mut wrapped = CodeMask::new(path);
             wrapped.line("<script");
@@ -1949,13 +2022,13 @@ mod tests {
             assert_eq!(wrapped.line("Checkout()").code, "Checkout()");
             wrapped.line("</script");
             wrapped.line(">");
-            assert_eq!(wrapped.line(markup).code, markup);
+            assert_eq!(wrapped.line(markup).code, active);
             wrapped.line("<style");
             wrapped.line("  lang='scss'>");
             assert!(wrapped.line("/* Checkout() */").code.is_empty());
             wrapped.line("</style");
             wrapped.line(">");
-            assert_eq!(wrapped.line(markup).code, markup);
+            assert_eq!(wrapped.line(markup).code, active);
 
             // A clipped hunk can begin after the script tag.
             let mut partial = CodeMask::new(path);
