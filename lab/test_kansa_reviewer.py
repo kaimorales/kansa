@@ -519,6 +519,21 @@ class SessionTests(unittest.TestCase):
         same = ["model", 120, 0, 1, True, False, None, None, None, "review"]
         self.assertCountEqual(list(_observed_sessions([review, damaged, same])), [review, same])
 
+    def test_standalone_subagents_cannot_anchor_inferred_forks(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        standalone = ["judge", 20, 0, 1, True, False, "p", None, None, "review"]
+        intermediate = ["judge", 10, 0, 1, True, False, "q", "p", None, "exec"]
+        damaged = ["model", 50, 0, 1, True, None, "d", None, None, None]
+        for chain in ([standalone], [standalone, intermediate]):
+            for depth, kind in [(None, "exec"), (len(chain), "thread_spawn")]:
+                copy = ["model", 100, 0, 1, True, False, None, chain[-1][6], depth, kind]
+                for rows in permutations([*chain, damaged, copy]):
+                    self.assertCountEqual(list(_observed_sessions(rows)), rows)
+                named = [*copy[:1], 50, *copy[2:6], "d", *copy[7:]]
+                self.assertCountEqual(list(_observed_sessions([*chain, named, copy])), [*chain, copy])
+
     def test_subagent_kind_is_consistent_across_models(self):
         from itertools import permutations
         from lab.kansa_reviewer import _observed_sessions
@@ -615,6 +630,35 @@ class SessionTests(unittest.TestCase):
             for order in permutations(facts):
                 rows = [*order, damaged, copy]
                 self.assertCountEqual([r for r in _observed_sessions(rows) if r[0] == "model"], [damaged, copy])
+
+    def test_inferred_fork_must_fit_the_entire_recorded_chain(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        def named(name, parent, depth):
+            kind = "exec" if parent is None or depth is None else "thread_spawn"
+            return ["judge", 10, 0, 1, True, parent is None, name, parent, depth, kind]
+
+        damaged = ["model", 50, 0, 1, True, None, "d", None, None, None]
+        spawn = ["model", 100, 0, 1, True, False, None, "p", 1, "thread_spawn"]
+        fork = [*spawn[:8], None, "exec"]
+        edge = named("p", "q", None)
+        for records, copy in [
+            ([edge], spawn),
+            ([edge, named("c", "p", 1), named("v", "d", 2)], fork),
+            ([edge, named("p", None, 0), named("q", None, 0)], fork),
+            ([named("p", "q", 1), named("q", "r", 1)], fork),
+            ([edge, named("q", "p", None)], fork),
+        ]:
+            for order in permutations(records):
+                rows = [*order, damaged, copy]
+                with self.subTest(rows=rows):
+                    observed = list(_observed_sessions(rows))
+                    self.assertCountEqual([r for r in observed if r[0] == "model"], [damaged, copy])
+                    self.assertCountEqual([r[6] for r in observed if r[0] == "judge"], {r[6] for r in records})
+        # A missing root record is fine when the known edges fit.
+        valid = [*spawn[:8], 2, "thread_spawn"]
+        self.assertCountEqual(list(_observed_sessions([edge, damaged, valid])), [edge, valid])
 
     def test_declared_depth_takes_priority_over_child_depth(self):
         from itertools import permutations

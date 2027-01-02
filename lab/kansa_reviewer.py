@@ -457,12 +457,32 @@ def _observed_sessions(sessions: list):
             named.setdefault(session_group(row), set()).add(identity)
         snapshots.setdefault((identity, row[0]), []).append(row)
 
+    def parent_chain(parent, depth):
+        """Validate the entire recorded chain before adding a new link."""
+        seen = set()
+        while parent is not None:
+            roles = declared_roles.get(parent, ())
+            if parent in seen or len(roles) > 1:
+                return None
+            # A standalone subagent cannot anchor a launch tree.
+            if any(not root and ancestor is None for root, ancestor, _ in roles):
+                return None
+            seen.add(parent)
+            if depth is not None:
+                if depth <= 0:
+                    return None
+                depth -= 1
+            levels = depths.get(parent)
+            if levels:
+                if len(levels) > 1 or (depth is not None and depth not in levels):
+                    return None
+                depth = next(iter(levels))
+            # More than one recorded parent implies conflicting roles above.
+            parent = next(iter(parents.get(parent, ())), None)
+        return seen
+
     # Resolve anonymous groups together. An ID with damaged provenance
     # can account for at most one distinct role, even across several logs.
-    # Ambiguous ancestry should not supply evidence for a new edge.
-    # Exact recorded roles are still usable, even in a damaged family.
-    ambiguous = {node for node, ids in parents.items() if len(ids) > 1}
-    ambiguous.update(node for node, levels in depths.items() if len(levels) > 1)
     candidates = {}
     for group in anonymous:
         model, root, parent, depth, *_ = group
@@ -471,12 +491,11 @@ def _observed_sessions(sessions: list):
             minimum, depth = _fork_depth(parent, parents, depths)
         # Only inferred identities can introduce a new ancestry cycle.
         # Preserve roles already recorded even in an invalid launch.
-        ancestors = _ancestors(parent, parents)
+        ancestors = parent_chain(parent, depth)
         role = _session_role(group)
         matches = named.get(group, set()) | {
             identity for identity in unknown_roles.get(model, ())
-            if identity not in ancestors
-            and (parent in parents.get(identity, ()) or ancestors.isdisjoint(ambiguous))
+            if ancestors is not None and identity not in ancestors
             and (identity not in declared_roles or declared_roles[identity] == {role})
             and (identity not in depths or _compatible_parent(depths[identity], root, parent, minimum, depth))
         }
