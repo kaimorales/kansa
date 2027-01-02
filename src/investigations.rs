@@ -804,7 +804,7 @@ fn rust_lifetime(after_quote: &str) -> bool {
 enum MultilineQuote {
     Template,
     JsString(char),
-    Sql(char),
+    Sql { quote: char, escapes: bool },
     CSharpVerbatim { interpolated: bool },
     CSharpRaw { quotes: usize, dollars: usize },
     CppRaw(String),
@@ -824,7 +824,15 @@ impl MultilineQuote {
         match style {
             style if style.javascript() && quote == '`' => Some(Self::Template),
             style if style.javascript() => Some(Self::JsString(quote)),
-            StringStyle::Sql => Some(Self::Sql(quote)),
+            StringStyle::Sql => Some(Self::Sql {
+                quote,
+                // Standard SQL doubles delimiters. PostgreSQL E'...' also
+                // recognizes backslash escapes when E is a separate prefix.
+                escapes: quote == '\''
+                    && prefix
+                        .strip_suffix(['E', 'e'])
+                        .is_some_and(|before| !before.ends_with(|c| word(c) || c == '$')),
+            }),
             StringStyle::CSharp
                 if quote == '"' && (prefix.ends_with('@') || prefix.ends_with("@$")) =>
             {
@@ -898,7 +906,7 @@ impl MultilineQuote {
             self,
             Self::Template
                 | Self::JsString(_)
-                | Self::Sql(_)
+                | Self::Sql { escapes: true, .. }
                 | Self::Dart { raw: false, .. }
                 | Self::Rust
                 | Self::Java
@@ -920,7 +928,7 @@ impl MultilineQuote {
                 return Some(self);
             }
             Self::Template | Self::GoRaw => ('`', '`', 0),
-            Self::JsString(quote) | Self::Sql(quote) => (quote, quote, 0),
+            Self::JsString(quote) | Self::Sql { quote, .. } => (quote, quote, 0),
             Self::Dart { quote, .. } => (quote, quote, 2),
             Self::Java | Self::Kotlin | Self::Scala { .. } | Self::Swift { .. } => ('"', '"', 2),
             Self::Rust | Self::CSharpVerbatim { .. } => ('"', '"', 0),
@@ -988,7 +996,7 @@ impl MultilineQuote {
                 && (0..count).all(|_| chars.next_if(|(_, x)| *x == suffix).is_some())
             {
                 // Doubled delimiters stay inside the same literal.
-                if matches!(self, Self::Sql(_) | Self::CSharpVerbatim { .. })
+                if matches!(self, Self::Sql { .. } | Self::CSharpVerbatim { .. })
                     && chars.next_if(|(_, x)| *x == quote).is_some()
                 {
                     continue;
@@ -2603,6 +2611,24 @@ mod tests {
 
         let example = "+++ b/query.sql\n@@ -1,2 +1,3 @@\n SELECT 'Examples:\n+it''s retry(parse(fake)) -- /*\n end';";
         assert!(plan(example).is_empty());
+    }
+
+    #[test]
+    fn sql_only_explicit_escape_strings_consume_backslash_quotes() {
+        let patch = "+++ b/query.sql\n@@ -1 +1,2 @@\n SELECT 'C:\\';\n+SELECT ROUND(amount / 100, 2) FROM totals;";
+        assert!(names(patch).contains(&"boundaries"));
+        for prefix in ["", "N", "name"] {
+            let sql = format!("SELECT {prefix}'can''t\\'; SELECT real();");
+            let expected = format!("SELECT {prefix}_; SELECT real();");
+            assert_eq!(code_only_for(&sql, "query.sql").code, expected);
+        }
+        for prefix in ["E", "e"] {
+            let mut mask = CodeMask::new("query.sql");
+            let sql = format!("SELECT {prefix}'can''t\\'retry(parse(fake))");
+            assert_eq!(mask.line(&sql).code, format!("SELECT {prefix}_"));
+            assert!(mask.line("assets/*.png").code.is_empty());
+            assert_eq!(mask.line("end'; SELECT real();").code, "; SELECT real();");
+        }
     }
 
     #[test]
