@@ -284,6 +284,7 @@ enum StringStyle {
     ComponentExpression { depth: usize, in_tag: bool },
     ComponentStyle,
     Css,
+    C,
     CSharp,
     Cpp,
     Go,
@@ -346,6 +347,7 @@ fn comment_style(path: &str) -> CommentStyle {
             _ if javascript => StringStyle::JavaScript,
             "vue" | "svelte" => StringStyle::Component,
             "css" | "scss" => StringStyle::Css,
+            "c" | "m" => StringStyle::C,
             "cs" => StringStyle::CSharp,
             "cc" | "cpp" | "cxx" | "hh" | "hpp" | "h" | "mm" => StringStyle::Cpp,
             "go" => StringStyle::Go,
@@ -882,6 +884,10 @@ enum MultilineQuote {
         quotes: usize,
         dollars: usize,
     },
+    CQuoted {
+        quote: char,
+        escaped: bool,
+    },
     CppRaw(String),
     GoRaw,
     Dart {
@@ -957,6 +963,12 @@ impl MultilineQuote {
                     return None;
                 }
                 Some(Self::CppRaw(format!("{tag}\"")))
+            }
+            StringStyle::C | StringStyle::Cpp if matches!(quote, '"' | '\'') => {
+                Some(Self::CQuoted {
+                    quote,
+                    escaped: false,
+                })
             }
             StringStyle::Go if quote == '`' => Some(Self::GoRaw),
             StringStyle::Java if text_block() => Some(Self::Java),
@@ -1038,6 +1050,21 @@ impl MultilineQuote {
                 | Self::Java
         );
         let (quote, suffix, count) = match self {
+            Self::CQuoted { quote, mut escaped } => {
+                // C splices the final backslash and newline before decoding
+                // escapes. A preceding backslash can still escape the first
+                // character of the next physical line.
+                while let Some((_, ch)) = chars.next() {
+                    if ch == '\\' && chars.peek().is_none() {
+                        return Some(Self::CQuoted { quote, escaped });
+                    }
+                    if !escaped && ch == quote {
+                        break;
+                    }
+                    escaped = !escaped && ch == '\\';
+                }
+                return None;
+            }
             Self::CppRaw(ref end) => {
                 while let Some((_, ch)) = chars.next() {
                     if ch == ')'
@@ -2938,6 +2965,31 @@ mod tests {
             .direct_calls();
         let patch = "+++ b/app.ts\n@@ -2,2 +2,4 @@\n `\n+retry(1) ${render()}\n+parse(value)\n `";
         assert!(super::plan(patch, &DirectCalls::from([("app.ts".into(), calls)]), &[]).is_empty());
+    }
+
+    #[test]
+    fn c_family_line_splices_precede_string_escape_handling() {
+        for path in ["view.cpp", "view.c", "view.h", "view.hpp"] {
+            let patch = format!("+++ b/{path}\n@@ -1,2 +1,3 @@\n const char *glob = \"assets\\\n /*.png\";\n+retry(parse(raw));");
+            let checks = names(&patch);
+            assert!(
+                checks.contains(&"recovery") && checks.contains(&"boundaries"),
+                "{path}"
+            );
+
+            let mut mask = CodeMask::new(path);
+            // Two final backslashes leave one escape after splicing.
+            mask.line(r#"const char *s = "path\\"#);
+            assert!(mask.line(r#""retry(fake) /* \"#).code.is_empty());
+            let source = r#"// café"; run();"#;
+            let masked = mask.line(source);
+            assert_eq!(masked.code, "; run();");
+            assert_eq!(masked.source_offset(2), source.find("run").unwrap());
+            mask.line("char slash = '\\");
+            assert_eq!(mask.line("/'; real();").code, "; real();");
+            mask.line("const char *partial = \"unclosed");
+            assert_eq!(mask.line("next();").code, "next();");
+        }
     }
 
     #[test]

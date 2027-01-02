@@ -71,7 +71,9 @@ fn may_resume(path: &str, before: &str, prefix: &str) -> bool {
         })
     };
     match path.rsplit('.').next() {
-        Some("rs" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "h" | "mm") => prefix.contains('"'),
+        Some("rs" | "c" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "h" | "m" | "mm") => {
+            prefix.contains('"')
+        }
         // Ordinary strings can cross lines inside an interpolation. Its
         // closing delimiter must precede a URL or glob in resumed text.
         // A quote in a plain line comment alone needs no source read.

@@ -754,6 +754,40 @@ mod tests {
     }
 
     #[test]
+    fn shifts_and_line_splices_preserve_later_callers() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = Repo {
+            bin: "git",
+            dir: temp.path(),
+        };
+        git.read(&["init", "-q"]).unwrap();
+        for (path, source) in [
+            ("view.js", "const n = value<<bits>>1;\nCheckout();"),
+            (
+                "view.cpp",
+                "const char *glob = \"assets\\\n/*.png\";\nCheckout();",
+            ),
+            (
+                "view.c",
+                "const char *url = \"https:\\\n//host\"; Checkout();",
+            ),
+            ("inert.c", "const char *text = \"example:\\\nCheckout();\";"),
+        ] {
+            std::fs::write(git.dir.join(path), source).unwrap();
+        }
+        commit_files(&git);
+        let names = BTreeSet::from(["Checkout".to_owned()]);
+        assert_eq!(
+            find(&git, &["model.js"], &names).unwrap(),
+            ["view.js:2:Checkout();"]
+        );
+        assert_eq!(
+            find(&git, &["model.cpp"], &names).unwrap(),
+            ["view.c:2://host\"; Checkout();", "view.cpp:3:Checkout();"]
+        );
+    }
+
+    #[test]
     fn multiline_js_regex_context_preserves_references() {
         let temp = tempfile::tempdir().unwrap();
         let git = Repo {
