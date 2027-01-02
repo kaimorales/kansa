@@ -624,6 +624,26 @@ mod tests {
     }
 
     #[test]
+    fn trimmed_component_gaps_keep_calls_at_their_source_offsets() {
+        let names = BTreeSet::from(["Checkout".to_owned()]);
+        for prefix in [
+            r#"<p title="Checkout">a</p>            <script>"#,
+            r#"<script>log("Checkout");            </script><script setup>"#,
+        ] {
+            let text = format!("{prefix} /* {} */ Checkout()</script>", "x".repeat(200));
+            let line = code_only_for(&text, "Page.vue");
+            let call = line.code.find("Checkout").unwrap();
+            assert_eq!(
+                line.source_offset(call),
+                text.rfind("Checkout").unwrap(),
+                "{prefix}"
+            );
+            assert_eq!(score(&line, excerpt(&text, 160).1, &names), None);
+            assert_eq!(score(&line, text.len(), &names), Some((true, 8)));
+        }
+    }
+
+    #[test]
     fn clipped_identifiers_cannot_become_names_or_declaration_keywords() {
         let names = BTreeSet::from(["Checkout".to_owned()]);
         let rank = |prefix: &str, rest: &str| {

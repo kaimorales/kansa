@@ -1336,6 +1336,11 @@ impl CodeMask {
                 // Treat surrounding whitespace as part of the comment gap.
                 clean.truncate(clean.trim_end().len());
                 code.truncate(code.trim_end().len());
+                // Skipped component tags can shift even whitespace. Discard
+                // its offsets before appending tokens at the shorter position.
+                while shifts.last().is_some_and(|&(pos, _)| pos >= code.len()) {
+                    shifts.pop();
+                }
                 gap = start.is_some();
                 continue;
             }
