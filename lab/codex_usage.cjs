@@ -164,7 +164,8 @@ async function usage(file) {
       }
       // A completion without an ID cannot finish or invalidate a tagged
       // task. A replay from a previous turn can arrive before its real end.
-      if (id === undefined && (taskHasTurnId || (complete && !turnOpen))) continue;
+      const pendingContext = turnOpen && typeof turnId === "string" && !taskCounted;
+      if (id === undefined && (taskHasTurnId || pendingContext || (complete && !turnOpen))) continue;
       const idMatches =
         id !== null &&
         turnId !== null &&
