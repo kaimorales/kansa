@@ -1487,7 +1487,7 @@ impl CodeMask {
         }
     }
 
-    fn after_gap(path: &str) -> Self {
+    pub(crate) fn after_gap(path: &str) -> Self {
         let mut mask = Self::new(path);
         mask.missing_template_opener = true;
         mask.missing_sql_opener = mask.style.strings == StringStyle::Sql;

@@ -127,7 +127,15 @@ pub(super) fn symbols_with_source(
                 let searchable = pathless || before_path.is_some() || after_path.is_some();
                 if searchable {
                     let path = after_path.or(before_path).unwrap_or_default();
-                    record(&mut headers, line, CodeMask::new(path).line(line).code);
+                    // Git's section label is a source fragment, often the
+                    // only declaration in the patch. It lacks the file prefix.
+                    if let Some((_, label)) = line[2..].split_once("@@") {
+                        record(
+                            &mut headers,
+                            line,
+                            CodeMask::after_gap(path).line(label).code,
+                        );
+                    }
                     if headers.len() == 10 {
                         return headers;
                     }
@@ -796,6 +804,24 @@ mod tests {
     }
 
     #[test]
+    fn php_hunk_labels_recover_declarations_without_treating_markup_as_code() {
+        let source = "<?php\nfunction calculateTotal($cart) {\n    return 2;\n}";
+        let patch = "--- a/cart.php\n+++ b/cart.php\n@@ -3 +3 @@ function calculateTotal($cart) {\n-    return 1;\n+    return 2;";
+        let names = symbols_with_source(patch, "", |_| Some(source.into()));
+        assert_eq!(names, BTreeSet::from(["calculateTotal".to_owned()]));
+        assert_eq!(symbols(patch, ""), names);
+        for label in [
+            "<p>function example()</p>",
+            "// function example()",
+            "/* function example() */",
+        ] {
+            let example = patch.replace("function calculateTotal($cart) {", label);
+            assert!(symbols(&example, "").is_empty(), "{label}");
+        }
+        assert!(symbols("function example() {}", "cart.php").is_empty());
+    }
+
+    #[test]
     fn php_markup_does_not_hide_or_invent_callers() {
         let temp = tempfile::tempdir().unwrap();
         let git = Repo {
@@ -825,7 +851,10 @@ mod tests {
             std::fs::write(git.dir.join(path), source).unwrap();
         }
         commit_files(&git);
-        let names = BTreeSet::from(["Checkout".to_owned()]);
+        let names = symbols(
+            "--- a/model.php\n+++ b/model.php\n@@ -5 +5 @@ public function Checkout() {\n-old();\n+new();",
+            "",
+        );
         assert_eq!(
             find(&git, &["model.php"], &names).unwrap(),
             [
