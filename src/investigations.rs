@@ -230,6 +230,7 @@ enum StringStyle {
     ComponentScript,
     ComponentMarkup,
     ComponentStyle,
+    CSharp,
     Go,
     Dart,
     Java,
@@ -284,6 +285,7 @@ fn comment_style(path: &str) -> CommentStyle {
         strings: match ext {
             _ if javascript => StringStyle::JavaScript,
             "vue" | "svelte" => StringStyle::Component,
+            "cs" => StringStyle::CSharp,
             "go" => StringStyle::Go,
             "dart" => StringStyle::Dart,
             "java" => StringStyle::Java,
@@ -633,6 +635,7 @@ fn rust_lifetime(after_quote: &str) -> bool {
 enum MultilineQuote {
     Template,
     JsString(char),
+    CSharpVerbatim { interpolated: bool },
     GoRaw,
     Dart { quote: char, raw: bool },
     Java,
@@ -649,6 +652,13 @@ impl MultilineQuote {
         match style {
             style if style.javascript() && quote == '`' => Some(Self::Template),
             style if style.javascript() => Some(Self::JsString(quote)),
+            StringStyle::CSharp
+                if quote == '"' && (prefix.ends_with('@') || prefix.ends_with("@$")) =>
+            {
+                Some(Self::CSharpVerbatim {
+                    interpolated: prefix.ends_with("$@") || prefix.ends_with("@$"),
+                })
+            }
             StringStyle::Go if quote == '`' => Some(Self::GoRaw),
             StringStyle::Java if rest.trim_end() == "\"\"\"" => Some(Self::Java),
             StringStyle::Kotlin if rest.starts_with("\"\"\"") => Some(Self::Kotlin),
@@ -704,10 +714,23 @@ impl MultilineQuote {
             Self::JsString(quote) => (quote, quote, 0),
             Self::Dart { quote, .. } => (quote, quote, 2),
             Self::Java | Self::Kotlin | Self::Scala { .. } | Self::Swift { .. } => ('"', '"', 2),
-            Self::Rust => ('"', '"', 0),
+            Self::Rust | Self::CSharpVerbatim { .. } => ('"', '"', 0),
             Self::RustRaw { hashes } => ('"', '#', hashes),
         };
-        while let Some((_, c)) = chars.next() {
+        while let Some(&(_, c)) = chars.peek() {
+            // C# doubles literal braces. Leave a single opening brace for
+            // the expression scanner so nested braces balance correctly.
+            if c == '{' && matches!(self, Self::CSharpVerbatim { interpolated: true }) {
+                let mut pair = chars.clone();
+                pair.next();
+                if pair.next_if(|(_, x)| *x == '{').is_some() {
+                    *chars = pair;
+                    continue;
+                }
+                interpolations.push((self, 0));
+                return None;
+            }
+            chars.next();
             if let Self::Swift { hashes } = self {
                 if c == '\\' {
                     if (0..hashes).all(|_| chars.next_if(|(_, x)| *x == '#').is_some()) {
@@ -738,6 +761,11 @@ impl MultilineQuote {
             } else if c == quote
                 && (0..count).all(|_| chars.next_if(|(_, x)| *x == suffix).is_some())
             {
+                if matches!(self, Self::CSharpVerbatim { .. })
+                    && chars.next_if(|(_, x)| *x == '"').is_some()
+                {
+                    continue;
+                }
                 if let Self::Swift { hashes } = self {
                     if !(0..hashes).all(|_| chars.next_if(|(_, x)| *x == '#').is_some()) {
                         continue;
@@ -1903,6 +1931,42 @@ mod tests {
             assert!(!expr.code.contains("example"));
             mask.line(&format!("\"\"\"{hashes}"));
             assert_eq!(mask.line("run()").code, "run()");
+        }
+    }
+
+    #[test]
+    fn csharp_verbatim_strings_keep_doubled_quotes_and_globs_opaque() {
+        let patch = "+++ b/App.cs\n@@ -1,3 +1,4 @@\n var patterns = @\"\n assets/*.png\n \";\n+return Retry(Parse(data));";
+        let checks = names(patch);
+        assert!(checks.contains(&"recovery") && checks.contains(&"boundaries"));
+
+        let mut mask = CodeMask::new("App.cs");
+        mask.line("var help = @\"");
+        assert!(mask
+            .line(r#"""Retry(fake)"" {Hidden()} /*"#)
+            .code
+            .is_empty());
+        let source = r#"// café\"; Checkout();"#;
+        let line = mask.line(source);
+        assert_eq!(line.code, "; Checkout();");
+        assert_eq!(line.source_offset(2), source.find("Checkout").unwrap());
+        assert_eq!(mask.line("Next();").code, "Next();");
+        let line = mask.line(r#"var s = @"a""b"""; Run(); /* comment"#);
+        assert_eq!(line.code, "var s = @_; Run();");
+        assert!(mask.line("Hidden();").code.is_empty());
+        assert_eq!(mask.line("*/ Done();").code, "Done();");
+    }
+
+    #[test]
+    fn csharp_verbatim_interpolation_keeps_only_real_expressions() {
+        for prefix in ["$@", "@$"] {
+            let mut mask = CodeMask::new("App.cs");
+            mask.line(&format!("var message = {prefix}\""));
+            let source = r#"{{Fake()}} ""label"" {Retry(Parse(data))} assets/*.png"#;
+            let line = mask.line(source);
+            assert_eq!(line.code, "{Retry(Parse(data))}");
+            assert_eq!(line.source_offset(1), source.find("Retry").unwrap());
+            assert_eq!(mask.line("\"; Run();").code, "; Run();");
         }
     }
 
