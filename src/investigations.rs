@@ -858,6 +858,12 @@ enum MultilineQuote {
 impl MultilineQuote {
     fn opener(style: &StringStyle, prefix: &str, rest: &str, quote: char) -> Option<Self> {
         let word = |c: char| c.is_alphanumeric() || c == '_';
+        // Check from the opener forward so ordinary literals never
+        // rescan the same trailing whitespace on a long generated line.
+        let text_block = || {
+            rest.strip_prefix("\"\"\"")
+                .is_some_and(|tail| tail.trim_start().is_empty())
+        };
         match style {
             style if style.javascript() && quote == '`' => Some(Self::Template),
             style if style.javascript() => Some(Self::JsString(quote)),
@@ -898,9 +904,9 @@ impl MultilineQuote {
                 Some(Self::CppRaw(format!("{tag}\"")))
             }
             StringStyle::Go if quote == '`' => Some(Self::GoRaw),
-            StringStyle::Java if rest.trim_end() == "\"\"\"" => Some(Self::Java),
+            StringStyle::Java if text_block() => Some(Self::Java),
             StringStyle::Kotlin if rest.starts_with("\"\"\"") => Some(Self::Kotlin),
-            StringStyle::Swift if rest.trim_end() == "\"\"\"" => Some(Self::Swift {
+            StringStyle::Swift if text_block() => Some(Self::Swift {
                 hashes: prefix.len() - prefix.trim_end_matches('#').len(),
             }),
             StringStyle::Scala if rest.starts_with("\"\"\"") => Some(Self::Scala {
@@ -2600,6 +2606,18 @@ mod tests {
                 checks.contains(&"recovery") && checks.contains(&"boundaries"),
                 "{path}"
             );
+        }
+    }
+
+    #[test]
+    fn ordinary_quotes_before_long_whitespace_leave_following_code_visible() {
+        let line = format!("{}{}", "\"\" ,".repeat(4000), " ".repeat(20000));
+        for path in ["Main.java", "Main.swift"] {
+            let mut mask = CodeMask::new(path);
+            mask.line(&line);
+            assert!(mask.line("run();").code.contains("run()"));
+            mask.line("\"\"\"   \t");
+            assert!(mask.line("hidden()").code.is_empty());
         }
     }
 
