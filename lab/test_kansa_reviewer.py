@@ -452,6 +452,18 @@ class SessionTests(unittest.TestCase):
             for order in permutations(rows):
                 self.assertCountEqual(list(_observed_sessions(order)), [root, fork, copy] if depth == 1 else rows)
 
+    def test_parentless_roles_cannot_overlap_a_known_child_without_depth(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        fork = ["judge", 20, 0, 1, True, False, "a", "root", None, "exec"]
+        damaged = ["model", 100, 0, 1, True, None, "a", None, None, None]
+        for root, depth, kind in [(True, 0, "exec"), (False, None, "review")]:
+            copy = ["model", 120, 0, 1, True, root, None, None, depth, kind]
+            for order in permutations([fork, damaged, copy]):
+                self.assertCountEqual(list(_observed_sessions(order)), [fork, damaged, copy])
+            self.assertEqual(list(_observed_sessions([damaged, copy])), [copy])
+
     def test_shared_id_cannot_have_two_inferred_depths(self):
         from itertools import permutations
         from lab.kansa_reviewer import _observed_sessions

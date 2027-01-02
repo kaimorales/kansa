@@ -422,9 +422,10 @@ def _observed_sessions(sessions: list):
         ancestors = _ancestors(parent, parents)
         matches = named.get(group, set()) | {
             identity for identity in unknown_roles.get(model, ())
-            if identity not in ancestors and (
-                identity not in depths or _compatible_parent(depths[identity], root, parent, minimum, depth)
-            )
+            if identity not in ancestors
+            # A named fork has a parent even if its depth is unknown.
+            and (parent is not None or identity not in parents)
+            and (identity not in depths or _compatible_parent(depths[identity], root, parent, minimum, depth))
         }
         candidates[group] = sorted((identity, model) for identity in matches)
 
