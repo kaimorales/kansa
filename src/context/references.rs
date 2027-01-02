@@ -238,20 +238,26 @@ fn excerpt(text: &str, width: usize) -> (String, usize) {
 }
 
 fn score(line: &MaskedLine, end: usize, names: &BTreeSet<String>) -> Option<(bool, usize)> {
-    let code = line.code.as_str();
+    // Clip once in original source coordinates so declaration keywords,
+    // names and call syntax all come from the same visible excerpt.
+    let cut = line
+        .code
+        .char_indices()
+        .find(|(offset, _)| line.source_offset(*offset) >= end)
+        .map_or(line.code.len(), |(offset, _)| offset);
+    let (code, hidden) = line.code.split_at(cut);
+    // A clipped word is neither a complete identifier nor a keyword.
+    let word_char = |c| !separator(c);
+    let code = if hidden.starts_with(word_char) {
+        code.trim_end_matches(word_char)
+    } else {
+        code
+    };
     let declared = declaration(code);
-    let visible = |tail: &str| line.source_offset(code.len() - tail.len() - 1) < end;
-    let is_override = words(code).any(|(word, tail)| word == "override" && visible(tail));
+    let is_override = words(code).any(|(word, _)| word == "override");
     words(code)
-        .filter(|(word, tail)| {
-            names.contains(*word) && visible(tail) && (declared != Some(*word) || is_override)
-        })
-        .map(|(word, tail)| {
-            // A visible name alone is a reference. Only a visible opening
-            // parenthesis earns the higher invocation score.
-            let call = tail.trim_start().strip_prefix('(').is_some_and(visible);
-            (call, word.len())
-        })
+        .filter(|(word, _)| names.contains(*word) && (declared != Some(*word) || is_override))
+        .map(|(word, tail)| (tail.trim_start().starts_with('('), word.len()))
         .max()
 }
 
@@ -618,6 +624,21 @@ mod tests {
     }
 
     #[test]
+    fn clipped_identifiers_cannot_become_names_or_declaration_keywords() {
+        let names = BTreeSet::from(["Checkout".to_owned()]);
+        let rank = |prefix: &str, rest: &str| {
+            let text = format!("{prefix}{rest}");
+            score(&code_only_for(&text, "view.js"), prefix.len(), &names)
+        };
+        assert_eq!(rank("Checkout", "Helper();"), None);
+        assert_eq!(
+            rank("Checkout({ virtual", "ized: true });"),
+            Some((true, 8))
+        );
+        assert_eq!(rank("class Checkout { override", "Value = true; }"), None);
+    }
+
+    #[test]
     fn clipped_examples_cannot_displace_visible_executable_calls() {
         let temp = tempfile::tempdir().unwrap();
         let git = Repo {
@@ -674,13 +695,19 @@ mod tests {
             format!("\tlog(\"{}\");\tCheckout(); // {long}\n", "界".repeat(120)),
         )
         .unwrap();
+        std::fs::write(
+            git.dir.join("c.js"),
+            format!("Checkout(\"{long}\", {{ override: true }});\n"),
+        )
+        .unwrap();
         commit_files(&git);
         let names = BTreeSet::from(["Checkout".to_owned()]);
         let rows = find(&git, &["index.ts"], &names).unwrap();
-        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows.len(), 4, "{rows:?}");
         assert!(rows[0].starts_with("a.ts:3:log(\"Checkout\"); Checkout();"));
         assert_eq!(rows[1], "a.ts:4:Checkout();");
         assert!(rows[2].starts_with("b.ts:1:") && rows[2].contains("Checkout();"));
+        assert!(rows[3].starts_with("c.js:1:Checkout(") && !rows[3].contains("override"));
         assert!(rows.iter().all(|row| row.chars().count() <= 170));
     }
 
