@@ -310,6 +310,27 @@ class SessionTests(unittest.TestCase):
             for rows in permutations([root, fork, newer, oldest, latest]):
                 self.assertEqual([r[1] for r in _observed_sessions(rows)], [180])
 
+    def test_recorded_role_updates_can_share_an_id_beside_a_damaged_session(self):
+        from itertools import permutations
+        from lab.kansa_reviewer import _observed_sessions
+
+        review = ["model", 100, 2, 4, True, False, "x", None, None, "review"]
+        compact = [*review[:-1], "compact"]
+        damaged = ["model", 50, 2, 4, True, None, "y", None, None, None]
+        root = [*damaged[:5], True, None, None, 0, "exec"]
+        update = ["model", 120, 2, 4, True, False, None, None, None, "review"]
+        for amount in (120, 110, 140):
+            other = ["model", amount, *update[2:-1], "compact"]
+            for rows in permutations([review, compact, damaged, root, update, other]):
+                observed = sorted(row[1] for row in _observed_sessions(rows))
+                self.assertEqual(observed, [50, max(120, amount)])
+
+        # No sharing across unrecorded roles or incomparable counters.
+        for other in ([*update[:-1], "other"], ["model", 110, 4, *update[3:-1], "compact"]):
+            rows = [review, compact, damaged, root, update, other]
+            for order in (rows, rows[::-1]):
+                self.assertEqual(len(list(_observed_sessions(order))), 3)
+
     def test_unique_recorded_updates_cover_shared_child_snapshots(self):
         from itertools import permutations
         from lab.kansa_reviewer import _observed_sessions

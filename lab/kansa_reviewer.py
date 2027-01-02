@@ -573,12 +573,34 @@ def _observed_sessions(sessions: list):
             snapshots[key].append(latest)
             counters[key].add(_token_counters(latest))
     groups = [g for g in groups if not covered(g, measured[g])]
-    matched, forced = _match_sessions({g: candidates[g] for g in groups}, parents, depths, named)
+    # A damaged ID can explain only one inferred role. An ID already
+    # recorded in several roles can explain all their updates if one
+    # actual snapshot covers the combined counters. Give each such role
+    # a matching slot, but credit all of them to the same ID and model.
+    recorded = {}
     for group in groups:
-        if group not in matched:
+        for identity in named.get(group, ()):
+            recorded.setdefault((identity, group[0]), []).append(group)
+    shared = {
+        key for key, roles in recorded.items()
+        if len(roles) > 1
+        and _cumulative_snapshot([*snapshots[key], *(measured[g] for g in roles)]) is not None
+    }
+    slots = {
+        g: [(*key, g) if key in shared else key for key in candidates[g]]
+        for g in groups
+    }
+    matched, forced = _match_sessions(slots, parents, depths, named)
+    for group, slot in forced.items():
+        snapshots[slot[:2]].extend(anonymous[group])
+    # Recheck coverage only after all updates to each ID are in place.
+    for key in {slot[:2] for slot in forced.values()}:
+        latest = _cumulative_snapshot(snapshots[key])
+        if latest is not None:
+            counters[key].add(_token_counters(latest))
+    for group in groups:
+        if group not in matched and not covered(group, measured[group]):
             snapshots[group, group[0]] = anonymous[group]
-        elif group in forced:
-            snapshots[forced[group]].extend(anonymous[group])
 
     # Conflicting counters cannot advance a named session, but a distinct
     # role still rules out attributing a metadata-free copy to that session.
