@@ -77,9 +77,9 @@ async function usage(file) {
     }
   };
   const startTurn = (id, isContext) => {
-    // After a rejected completion an untagged context refresh alone
-    // cannot establish a new turn. Wait for an actual start or fresh ID.
-    if (isContext && !turnOpen && turnId === null && id === undefined) return;
+    // An untagged refresh cannot recover a rejected completion or
+    // displace a provisional one before its tagged start or end arrives.
+    if (isContext && !turnOpen && id === undefined && (turnId === null || provisional)) return;
     // Context can precede task_started. An explicit start for the same
     // turn strengthens the completion requirement without resetting usage.
     if (turnOpen && typeof id === "string" && turnId === id) {
