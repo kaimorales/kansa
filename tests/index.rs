@@ -964,7 +964,10 @@ fn related_method_needs_real_matching_field_access_and_must_fit_whole() {
         "class Cart { refresh() { ({ total: this.total } = readTotals()); } }\n",
     )
     .unwrap();
-    git(dir, &["commit", "-am", "Assign total through destructuring"]);
+    git(
+        dir,
+        &["commit", "-am", "Assign total through destructuring"],
+    );
     let destructured = read();
     assert!(
         destructured.contains("Possible related method"),

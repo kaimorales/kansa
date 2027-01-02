@@ -1446,13 +1446,14 @@ impl Request {
                 .iter()
                 .map(|m| (m.receiver.as_str(), m.name.as_str(), m.call))
                 .collect();
-            assert_eq!(members, [("this", "total", false), ("this", "price", false)]);
-            assert!(
-                !facts
-                    .references
-                    .iter()
-                    .any(|r| matches!(r.name.as_str(), "total" | "price" | "query"))
+            assert_eq!(
+                members,
+                [("this", "total", false), ("this", "price", false)]
             );
+            assert!(!facts
+                .references
+                .iter()
+                .any(|r| matches!(r.name.as_str(), "total" | "price" | "query")));
             assert_eq!(
                 calls(&facts),
                 [
